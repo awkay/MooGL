@@ -279,6 +279,20 @@ typedef struct {
 }
 @end
 
+// Pixels on their way out of a framebuffer: the copy has been recorded, and
+// the bytes are in `staging` once `commandBuffer` has run
+@interface MGLReadback : NSObject
+@property (nonatomic, strong) id<MTLBuffer> staging;
+@property (nonatomic, strong) id<MTLCommandBuffer> commandBuffer;
+@property (nonatomic) NSUInteger pitch;
+@property (nonatomic) NSUInteger width;
+@property (nonatomic) NSUInteger height;
+@property (nonatomic) MGLNativeFormat native;
+@end
+
+@implementation MGLReadback
+@end
+
 @implementation MGLGsBatchItem
 @end
 
@@ -366,6 +380,8 @@ typedef struct {
     // FRONT and BACK are one surface here, so a read has to come from
     // whichever texture the last default-framebuffer pass drew into
     id<MTLTexture> _lastDefaultTarget;
+    // Metal samplers by the GL parameters they were made from
+    NSMutableDictionary<NSData *, id<MTLSamplerState>> *_samplerCache;
     bool          _blitFlipY;
 
     // Metal allows one encoder at a time on a command buffer, so this and
@@ -3053,6 +3069,23 @@ static bool isRGB32BufferFormat(GLenum f)
 {
     MTLSamplerDescriptor *samplerDescriptor;
 
+    // A texture asks again whenever its parameters or its storage change, and
+    // few settings are ever in use. Making the descriptor and asking the
+    // driver each time was an eighth of Project Zomboid's render thread.
+    struct { TextureParameter params; GLuint target; GLuint bindless; } key;
+
+    memset(&key, 0, sizeof key);
+    key.params = *tex_param;
+    key.params.mtl_data = NULL;
+    key.target = target;
+    key.bindless = _makingBindlessSampler;
+
+    NSData *cache_key = [NSData dataWithBytes: &key length: sizeof key];
+    id<MTLSamplerState> made = _samplerCache[cache_key];
+
+    if (made)
+        return made;
+
     samplerDescriptor = [MTLSamplerDescriptor new];
     MTL_CHECK_RETURN_VALUE(samplerDescriptor, GL_OUT_OF_MEMORY, nil);
 
@@ -3266,6 +3299,15 @@ static bool isRGB32BufferFormat(GLenum f)
 
     id<MTLSamplerState> sampler = [_device newSamplerStateWithDescriptor:samplerDescriptor];
     MTL_CHECK_RETURN_VALUE(sampler, GL_OUT_OF_MEMORY, nil);
+
+    ctx->stats.samplers_built++;
+
+    if (_samplerCache == nil)
+        _samplerCache = [NSMutableDictionary new];
+    // a LOD range animated through every value should not keep them all
+    if (_samplerCache.count >= 512)
+        [_samplerCache removeAllObjects];
+    _samplerCache[cache_key] = sampler;
 
     return sampler;
 }
@@ -15443,15 +15485,13 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
     return true;
 }
 
--(void) mtlReadPixels:(GLMContext) glm_ctx
-           pixelBytes:(void *)pixelBytes
-          bytesPerRow:(NSUInteger)bytesPerRow
-               format:(GLenum)format
-                 type:(GLenum)type
-           fromRegion:(MTLRegion)region
+// Records the copy of a region of the read framebuffer into a staging buffer.
+// Nothing is sent or waited for: endReadPixels does that, when the bytes are
+// wanted. Nil with nothing to read, or after raising a GL error.
+- (MGLReadback *) beginReadPixels: (GLMContext) glm_ctx format: (GLenum) format fromRegion: (MTLRegion) region
 {
-    if (!pixelBytes || region.size.width == 0 || region.size.height == 0)
-        return;
+    if (region.size.width == 0 || region.size.height == 0)
+        return nil;
 
     // glClear only sets a bitmask, so force the pass through first
     [self applyPendingClears];
@@ -15463,7 +15503,7 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
 
 
     if (src == nil)
-        return;
+        return nil;
 
     MGLNativeFormat nf = nativeFormatForMTL(src.pixelFormat);
 
@@ -15471,7 +15511,7 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
     {
         MGL_NSINFO(@"MGL: cannot read back MTLPixelFormat %lu", (unsigned long)src.pixelFormat);
         ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
-        return;
+        return nil;
     }
 
     NSUInteger x = region.origin.x;
@@ -15479,7 +15519,7 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
     NSUInteger h = region.size.height;
 
     if (x >= src.width || region.origin.y >= (NSInteger)src.height)
-        return;
+        return nil;
 
     if (x + w > src.width)  w = src.width - x;
     if (region.origin.y + h > src.height) h = src.height - region.origin.y;
@@ -15499,14 +15539,26 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
     if (!staging)
     {
         ctx->error_func(ctx, __FUNCTION__, GL_OUT_OF_MEMORY);
-        return;
+        return nil;
     }
+
+    MGLReadback *rb = [MGLReadback new];
+
+    rb.staging = staging;
+    rb.pitch = staging_pitch;
+    rb.width = w;
+    rb.height = h;
+    rb.native = nf;
 
     if (isCombinedDepthStencil(src.pixelFormat))
     {
         if (![self readDepthStencil: src slice: 0 level: 0 origin: MTLOriginMake(x, flipped_y, 0)
                               width: w height: h into: staging pitch: staging_pitch bpp: bpp])
-            return;
+            return nil;
+
+        // that read sent its command buffer and waited for it
+        if (_currentCommandBuffer == nil)
+            [self newCommandBuffer];
     }
     else
     {
@@ -15527,19 +15579,57 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
 
         [blit endEncoding];
 
-        [_currentCommandBuffer commit];
-        [_currentCommandBuffer waitUntilCompleted];
-        _currentCommandBuffer = nil;
+        rb.commandBuffer = _currentCommandBuffer;
     }
 
-    if (!mglConvertPixels([staging contents], staging_pitch, nf,
+    return rb;
+}
+
+// The bytes of a read begun earlier, converted to what the caller asked for.
+// Waits only for the command buffer the copy is in, and only if it has not
+// finished: a read into a pixel pack buffer is usually collected a frame later.
+- (void) endReadPixels: (MGLReadback *) rb
+            pixelBytes: (void *) pixelBytes
+           bytesPerRow: (NSUInteger) bytesPerRow
+                format: (GLenum) format
+                  type: (GLenum) type
+{
+    id<MTLCommandBuffer> cb = rb.commandBuffer;
+
+    // still being recorded into: draws may have followed the copy, so it is
+    // sent the way any flush is, with its encoders ended
+    if (cb && cb == _currentCommandBuffer && cb.status < MTLCommandBufferStatusCommitted)
+        [self flushCommandBuffer: true];
+
+    if (cb && cb.status >= MTLCommandBufferStatusCommitted && cb.status < MTLCommandBufferStatusCompleted)
+    {
+        ctx->stats.gpu_waits++;
+        [cb waitUntilCompleted];
+    }
+
+    // rows are in GL's order already: a framebuffer is rasterised flipped
+    if (!mglConvertPixels([rb.staging contents], rb.pitch, rb.native,
                           pixelBytes, bytesPerRow, format, type,
-                          (GLsizei)w, (GLsizei)h, src_is_flipped ? GL_FALSE : GL_TRUE))
+                          (GLsizei)rb.width, (GLsizei)rb.height, GL_FALSE))
     {
         ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
     }
+}
 
-    [self newCommandBuffer];
+-(void) mtlReadPixels:(GLMContext) glm_ctx
+           pixelBytes:(void *)pixelBytes
+          bytesPerRow:(NSUInteger)bytesPerRow
+               format:(GLenum)format
+                 type:(GLenum)type
+           fromRegion:(MTLRegion)region
+{
+    if (!pixelBytes)
+        return;
+
+    MGLReadback *rb = [self beginReadPixels: glm_ctx format: format fromRegion: region];
+
+    if (rb)
+        [self endReadPixels: rb pixelBytes: pixelBytes bytesPerRow: bytesPerRow format: format type: type];
 }
 
 #pragma mark C interface to mtlGetTexImage
@@ -15706,6 +15796,28 @@ void mtlReadPixels(GLMContext glm_ctx, void *pixelBytes, GLuint bytesPerRow, GLe
 {
     @autoreleasepool {
         [(__bridge id) glm_ctx->mtl_funcs.mtlObj mtlReadPixels:glm_ctx pixelBytes:pixelBytes bytesPerRow:bytesPerRow format:format type:type fromRegion:MTLRegionMake2D(x,y,width,height)];
+    }
+}
+
+void *mtlReadPixelsBegin(GLMContext glm_ctx, GLenum format, GLint x, GLint y, GLsizei width, GLsizei height)
+{
+    @autoreleasepool {
+        MGLReadback *rb = [(__bridge id) glm_ctx->mtl_funcs.mtlObj beginReadPixels: glm_ctx format: format
+                                                                       fromRegion: MTLRegionMake2D(x, y, width, height)];
+
+        return rb ? (void *)CFBridgingRetain(rb) : NULL;
+    }
+}
+
+// pixelBytes NULL lets the read go without collecting it
+void mtlReadPixelsEnd(GLMContext glm_ctx, void *handle, void *pixelBytes, GLuint bytesPerRow, GLenum format, GLenum type)
+{
+    @autoreleasepool {
+        MGLReadback *rb = CFBridgingRelease(handle);
+
+        if (rb && pixelBytes)
+            [(__bridge id) glm_ctx->mtl_funcs.mtlObj endReadPixels: rb pixelBytes: pixelBytes bytesPerRow: bytesPerRow
+                                                             format: format type: type];
     }
 }
 
@@ -17433,6 +17545,8 @@ void mtlMultiDrawElementsIndirect(GLMContext glm_ctx, GLenum mode, GLenum type, 
     glm_ctx->mtl_funcs.mtlCopyImageSubData = mtlCopyImageSubData;
 
     glm_ctx->mtl_funcs.mtlReadPixels = mtlReadPixels;
+    glm_ctx->mtl_funcs.mtlReadPixelsBegin = mtlReadPixelsBegin;
+    glm_ctx->mtl_funcs.mtlReadPixelsEnd = mtlReadPixelsEnd;
     glm_ctx->mtl_funcs.mtlGetTexImage = mtlGetTexImage;
     glm_ctx->mtl_funcs.mtlAllowFormatViews = mtlAllowFormatViews;
     

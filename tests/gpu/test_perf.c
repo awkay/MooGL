@@ -234,6 +234,254 @@ GPU_TEST(perf, a_partial_buffer_update_after_a_draw_does_not_wait)
     mgl_target_destroy(&t);
 }
 
+// A buffer a buffer texture views cannot be swapped for a new one, so a write
+// into it after a draw waited for the GPU. Project Zomboid's Viewpoint mod
+// streams its per-frame data through one 8 MB buffer of this kind, and the
+// render thread spent a third of its time in those waits.
+GPU_TEST(perf, a_write_into_a_buffer_textures_buffer_after_a_draw_does_not_wait)
+{
+    static const char *FS_TBO =
+        "#version 460 core\n"
+        "uniform samplerBuffer colours;\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = texelFetch(colours, 0); }\n";
+    static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, buf, tex;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_TBO, log, sizeof log);
+    CHECK_MSG(p, "buffer texture shader did not build: %s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_TEXTURE_BUFFER, buf);
+    glBufferStorage(GL_TEXTURE_BUFFER, 1 << 20, NULL, GL_DYNAMIC_STORAGE_BIT);
+    glBufferSubData(GL_TEXTURE_BUFFER, 0, sizeof red, red);
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glTexBufferRange(GL_TEXTURE_BUFFER, GL_RGBA32F, buf, 0, 4096);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glUniform1i(glGetUniformLocation(p, "colours"), 0);
+
+    GLuint waits = stat(MGL_STAT_GPU_WAITS);
+
+    glViewport(0, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBufferSubData(GL_TEXTURE_BUFFER, 0, sizeof green, green);
+    glViewport(W / 2, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    CHECK_EQ_UINT(stat(MGL_STAT_GPU_WAITS) - waits, 0);
+
+    // each draw read what the buffer held when it was made
+    pixel(&t, W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 1, 0, 0), "first draw gave %d,%d,%d, want red", c[0], c[1], c[2]);
+    pixel(&t, 3 * W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "second draw gave %d,%d,%d, want green", c[0], c[1], c[2]);
+
+    // and the CPU reads the new bytes back
+    float now[4] = { 0 };
+    glGetBufferSubData(GL_TEXTURE_BUFFER, 0, sizeof now, now);
+    CHECK(now[1] == 1.0f && now[0] == 0.0f);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(1, &buf);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// Project Zomboid sets a texture's filters every time it binds one. Each call
+// threw the texture's Metal sampler away, and the next draw made another.
+GPU_TEST(perf, setting_a_texture_parameter_to_what_it_is_makes_no_sampler)
+{
+    static const unsigned char red[4] = { 255, 0, 0, 255 };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, tex;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_TEX, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    tex = solidTexture(red);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    GLuint built = stat(MGL_STAT_SAMPLERS_BUILT);
+
+    for (int i = 0; i < 8; i++)
+    {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    CHECK_EQ_UINT(stat(MGL_STAT_SAMPLERS_BUILT) - built, 0);
+
+    // a filter that does change is one new sampler at most (none if an
+    // earlier texture had the same settings), and going back is none
+    for (int i = 0; i < 8; i++)
+    {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, i & 1 ? GL_NEAREST : GL_LINEAR);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    CHECK_MSG(stat(MGL_STAT_SAMPLERS_BUILT) - built <= 1, "going back and forth between two filters made %u samplers",
+              stat(MGL_STAT_SAMPLERS_BUILT) - built);
+
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 1, 0, 0), "drew %d,%d,%d, want red", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteTextures(1, &tex);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// glReadPixels into a pixel pack buffer is how an application reads pixels
+// without stopping for them; it collects the bytes a frame or two later.
+// Every such read waited for the GPU, several times a frame in Project
+// Zomboid's Viewpoint mod.
+GPU_TEST(perf, reading_pixels_into_a_pack_buffer_does_not_wait)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, pbo;
+    unsigned char got[8] = { 0 };
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 64, NULL, GL_STREAM_READ);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glViewport(0, 0, W, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    GLuint waits = stat(MGL_STAT_GPU_WAITS);
+
+    glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+
+    // what is drawn afterwards is not what was read
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)4);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+
+    CHECK_EQ_UINT(stat(MGL_STAT_GPU_WAITS) - waits, 0);
+
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, sizeof got, got);
+    CHECK_MSG(got[0] == 0 && got[1] == 255 && got[2] == 0 && got[3] == 255,
+              "first read gave %d,%d,%d,%d, want green", got[0], got[1], got[2], got[3]);
+    CHECK_MSG(got[4] == 0 && got[5] == 0 && got[6] == 255 && got[7] == 255,
+              "second read gave %d,%d,%d,%d, want blue", got[4], got[5], got[6], got[7]);
+
+    // a write made after a read is what the buffer holds
+    static const unsigned char mark[4] = { 1, 2, 3, 4 };
+    glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+    glBufferSubData(GL_PIXEL_PACK_BUFFER, 0, sizeof mark, mark);
+    glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, 4, got);
+    CHECK_MSG(memcmp(got, mark, 4) == 0, "a write after a read left %d,%d,%d,%d", got[0], got[1], got[2], got[3]);
+
+    // and mapping it shows a read too
+    glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)8);
+    const unsigned char *m = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 8, 4, GL_MAP_READ_BIT);
+    CHECK(m != NULL);
+    if (m)
+        CHECK_MSG(m[0] == 0 && m[1] == 0 && m[2] == 255 && m[3] == 255,
+                  "the mapped read gave %d,%d,%d,%d, want blue", m[0], m[1], m[2], m[3]);
+    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+
+    // new storage forgets reads that were never collected
+    glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 64, NULL, GL_STREAM_READ);
+    glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteBuffers(1, &pbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A pack buffer that is also bound for the GPU to use has to hold the pixels
+// before the next draw, so a read into one is still made at once.
+GPU_TEST(perf, a_pack_buffer_bound_elsewhere_gets_its_pixels_at_once)
+{
+    static const char *FS_UBO_BYTES =
+        "#version 460 core\n"
+        "layout(std140, binding = 0) uniform Colour { uint packed; };\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = unpackUnorm4x8(packed); }\n";
+    MGLTestTarget t, out;
+    char log[1024];
+    GLuint green, show, vao, vbo, pbo;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    if (!mgl_target_create(&out, W, H, GL_RGBA8, 0)) SKIP("no target");
+    green = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(green);
+    show = mgl_build_program(VS, FS_UBO_BYTES, log, sizeof log);
+    CHECK_MSG(show, "uniform block shader did not build: %s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 16, NULL, GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, pbo);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(green);
+    glViewport(0, 0, W, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+
+    // the next draw reads the pixel through the uniform block
+    mgl_target_bind(&out);
+    glUseProgram(show);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+
+    pixel(&out, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "the draw read %d,%d,%d from the buffer, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(green);
+    glDeleteProgram(show);
+    glDeleteBuffers(1, &pbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+    mgl_target_destroy(&out);
+}
+
 /* ---------- 3. deleting objects ---------- */
 
 // Deleting a GL object committed the command buffer, ending the render pass.

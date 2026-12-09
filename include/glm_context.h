@@ -304,6 +304,8 @@ typedef struct BufferData_t {
     GLboolean       gpu_written;
     // a buffer texture views this storage
     GLboolean       texture_view;
+    // a buffer texture reads a copy of it: Metal has no three-channel ones
+    GLboolean       texture_copied;
     // goes up whenever the CPU changes the contents
     uint32_t        version;
     // whether an index range held the restart index, as of version
@@ -346,6 +348,11 @@ typedef struct Buffer_t {
     GLuint storage_flags; // GL_BUFFER_STORAGE_FLAGS
     GLsizeiptr mapped_offset;
     GLsizeiptr mapped_length;
+    // bound somewhere other than GL_PIXEL_PACK_BUFFER, or named directly: the
+    // GPU or another call may use its contents at any time
+    GLboolean beyond_pack;
+    // glReadPixels calls whose bytes have not been copied in yet, oldest first
+    struct PendingRead_t *pending_reads;
     BufferData data;
 } Buffer;
 
@@ -1902,6 +1909,9 @@ struct GLMMetalFuncs {
     void (*mtlFlushBufferRange)(GLMContext glm_ctx, Buffer *buf, GLintptr offset, GLsizeiptr length);
 
     void (*mtlReadPixels)(GLMContext glm_ctx, void *pixelBytes, GLuint bytesPerRow, GLenum format, GLenum type, GLint x, GLint y, GLsizei width, GLsizei height);
+    // a read recorded now and collected later; End with no pixels drops it
+    void *(*mtlReadPixelsBegin)(GLMContext glm_ctx, GLenum format, GLint x, GLint y, GLsizei width, GLsizei height);
+    void (*mtlReadPixelsEnd)(GLMContext glm_ctx, void *handle, void *pixelBytes, GLuint bytesPerRow, GLenum format, GLenum type);
     void (*mtlGetTexImage)(GLMContext glm_ctx, Texture *tex, void *pixelBytes, GLuint bytesPerRow, GLenum format, GLenum type, GLint x, GLint y, GLsizei width, GLsizei height, GLuint level, GLuint slice);
     // the texture may be viewed as another format of its size from now on
     void (*mtlAllowFormatViews)(GLMContext glm_ctx, Texture *tex);
@@ -2022,6 +2032,7 @@ typedef struct GLMContextRec_t {
         GLuint program_rebuilds;
         GLuint attrib_conversions;
         GLuint frames_presented;
+        GLuint samplers_built;
     } stats;
 
     void (* error_func)(GLMContext ctx, const char *func, GLenum type);
@@ -2075,7 +2086,8 @@ enum {
     MGL_STAT_CPU_EXPANSIONS,        // draws whose indices were expanded on the CPU
     MGL_STAT_PROGRAM_REBUILDS,      // times a program's Metal functions were remade
     MGL_STAT_ATTRIB_CONVERSIONS,    // vertex attributes converted to a format Metal reads
-    MGL_STAT_FRAMES_PRESENTED       // swaps that showed a frame in the window
+    MGL_STAT_FRAMES_PRESENTED,      // swaps that showed a frame in the window
+    MGL_STAT_SAMPLERS_BUILT         // Metal samplers made
 };
 
 #define MGL_CONTEXT_ES_PROFILE_BIT 0x00000004

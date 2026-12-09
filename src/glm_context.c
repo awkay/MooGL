@@ -535,6 +535,7 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
         case MGL_STAT_PROGRAM_REBUILDS: *data = ctx->stats.program_rebuilds; break;
         case MGL_STAT_ATTRIB_CONVERSIONS: *data = ctx->stats.attrib_conversions; break;
         case MGL_STAT_FRAMES_PRESENTED: *data = ctx->stats.frames_presented; break;
+        case MGL_STAT_SAMPLERS_BUILT: *data = ctx->stats.samplers_built; break;
 
         default:
             // MGLget is an MGL entry point, not GL, so there is no error to set

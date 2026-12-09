@@ -95,6 +95,118 @@ Buffer *newBuffer(GLMContext ctx, GLenum target, GLuint name)
     return ptr;
 }
 
+// A glReadPixels into a pixel pack buffer is the way to read pixels without
+// waiting for them: the application collects the bytes a frame or two later.
+// So the copy is only recorded, and the bytes are brought into the buffer the
+// first time something could see them -- a read, a write, a map, or the buffer
+// being used for anything but packing. Project Zomboid's Viewpoint mod reads
+// several pixels this way each frame, and every one waited for the GPU.
+typedef struct PendingRead_t {
+    struct PendingRead_t *next;
+    GLMContext  owner;      // whose renderer holds the read
+    void        *handle;
+    size_t      offset, bytes;
+    GLuint      pitch, pixel_size, fixups;
+    GLenum      format, type;
+    GLsizei     width, height;
+} PendingRead;
+
+#define MGL_PENDING_READS_MAX 16
+
+void mglBufferFinishReads(GLMContext ctx, Buffer *ptr)
+{
+    PendingRead *r = ptr->pending_reads;
+
+    if (r == NULL)
+        return;
+
+    ptr->pending_reads = NULL;
+
+    while (r)
+    {
+        PendingRead *next = r->next;
+        GLubyte *base = (GLubyte *)ptr->data.buffer_data;
+        bool fits = base && r->offset <= ptr->data.buffer_size && r->bytes <= ptr->data.buffer_size - r->offset;
+
+        r->owner->mtl_funcs.mtlReadPixelsEnd(r->owner, r->handle, fits ? base + r->offset : NULL,
+                                             r->pitch, r->format, r->type);
+        if (fits)
+            mglReadPixelsFixups(base + r->offset, r->pitch, r->format, r->type, r->width, r->height,
+                                r->pixel_size, r->fixups);
+
+        free(r);
+        r = next;
+    }
+
+    ptr->data.version++;
+    ptr->data.dirty_bits |= DIRTY_BUFFER_DATA;
+    ctx->state.dirty_bits |= DIRTY_BUFFER;
+}
+
+// the storage is going away, and the reads with it
+static void dropPendingReads(Buffer *ptr)
+{
+    PendingRead *r = ptr->pending_reads;
+
+    ptr->pending_reads = NULL;
+
+    while (r)
+    {
+        PendingRead *next = r->next;
+
+        r->owner->mtl_funcs.mtlReadPixelsEnd(r->owner, r->handle, NULL, 0, 0, 0);
+        free(r);
+        r = next;
+    }
+}
+
+// Whether a read into this pack buffer can be left for later: only while
+// nothing but a CPU read or write of the buffer can see its contents.
+bool mglBufferDefersReads(GLMContext ctx, Buffer *ptr)
+{
+    return ctx->mtl_funcs.mtlReadPixelsBegin && ctx->mtl_funcs.mtlReadPixelsEnd &&
+           !ptr->beyond_pack && !ptr->mapped && SHARED(context_count) <= 1 &&
+           !(ptr->storage_flags & (GL_CLIENT_STORAGE_BIT | GL_MAP_PERSISTENT_BIT));
+}
+
+bool mglBufferDeferRead(GLMContext ctx, Buffer *ptr, void *handle, size_t offset, size_t bytes, GLuint pitch,
+                        GLenum format, GLenum type, GLsizei width, GLsizei height, GLuint pixel_size, GLuint fixups)
+{
+    PendingRead *r = (PendingRead *)calloc(1, sizeof *r), **tail = &ptr->pending_reads;
+    int n = 0;
+
+    if (r == NULL)
+        return false;
+
+    r->owner = ctx;
+    r->handle = handle;
+    r->offset = offset;
+    r->bytes = bytes;
+    r->pitch = pitch;
+    r->format = format;
+    r->type = type;
+    r->width = width;
+    r->height = height;
+    r->pixel_size = pixel_size;
+    r->fixups = fixups;
+
+    for (; *tail; tail = &(*tail)->next)
+        n++;
+    *tail = r;
+
+    // an application that never collects its reads should not keep them all
+    if (n + 1 > MGL_PENDING_READS_MAX)
+        mglBufferFinishReads(ctx, ptr);
+
+    return true;
+}
+
+static void usedBeyondPack(GLMContext ctx, Buffer *ptr)
+{
+    ptr->beyond_pack = GL_TRUE;
+    mglBufferFinishReads(ctx, ptr);
+}
+
 Buffer *getBuffer(GLMContext ctx, GLenum target, GLuint buffer)
 {
     Buffer *ptr;
@@ -107,6 +219,9 @@ Buffer *getBuffer(GLMContext ctx, GLenum target, GLuint buffer)
 
         insertHashElement(&SHARED(buffer_table), buffer, ptr);
     }
+
+    if (ptr && target != GL_PIXEL_PACK_BUFFER)
+        usedBeyondPack(ctx, ptr);
 
     return ptr;
 }
@@ -141,6 +256,10 @@ Buffer *findBuffer(GLMContext ctx, GLuint buffer)
     Buffer *ptr;
 
     ptr = (Buffer *)searchHashTable(&SHARED(buffer_table), buffer);
+
+    // a buffer reached by name can be put to any use
+    if (ptr && !ptr->beyond_pack)
+        usedBeyondPack(ctx, ptr);
 
     return ptr;
 }
@@ -259,6 +378,8 @@ size_t page_size_align(size_t size)
 // freed the originals already. Before that the pages are the buffer's own.
 void mglReleaseBufferStorage(GLMContext ctx, Buffer *ptr)
 {
+    dropPendingReads(ptr);
+
     for (int i = 0; i < 4; i++)
     {
         if (ptr->data.converted[i].mtl_data)
@@ -484,12 +605,17 @@ static bool hasConvertedCopies(Buffer *ptr)
 // bytes, it may do the write itself on the GPU and return true.
 static bool prepareCPUWrite(GLMContext ctx, Buffer *ptr, GLintptr offset, GLsizeiptr size, const void *data)
 {
+    // reads recorded earlier land first, so this write comes after them
+    mglBufferFinishReads(ctx, ptr);
+
     ptr->data.version++;
 
     if (ptr->data.mtl_data && ptr->data.write_epoch != ctx->gpu_epoch && ctx->idle_epoch != ctx->gpu_epoch)
     {
-        bool own_memory = !(ptr->storage_flags & (GL_CLIENT_STORAGE_BIT | GL_MAP_PERSISTENT_BIT)) &&
-                          !ptr->mapped && !ptr->data.texture_view;
+        // a buffer texture views the Metal buffer it was made from, so that
+        // one cannot be swapped for another, but the GPU can still write it
+        bool unshared = !(ptr->storage_flags & (GL_CLIENT_STORAGE_BIT | GL_MAP_PERSISTENT_BIT)) && !ptr->mapped;
+        bool own_memory = unshared && !ptr->data.texture_view;
         bool whole = offset == 0 && size >= ptr->size;
 
         if (own_memory && whole)
@@ -499,7 +625,8 @@ static bool prepareCPUWrite(GLMContext ctx, Buffer *ptr, GLintptr offset, GLsize
         // buffers under 4 KB are sent with setBytes from the CPU copy, so only
         // larger ones can take the write on the GPU
         // attribute conversion reads the CPU copy, which a GPU write leaves behind
-        else if (own_memory && data && ptr->size >= 4096 && !hasConvertedCopies(ptr) &&
+        // nor one whose texture is a copy made from the CPU's bytes
+        else if (unshared && !ptr->data.texture_copied && data && ptr->size >= 4096 && !hasConvertedCopies(ptr) &&
                  ctx->mtl_funcs.mtlStageBufferWrite(ctx, ptr, (size_t)offset, (size_t)size, data))
         {
             // the CPU copy is behind until the GPU has done it, and write_epoch
@@ -518,6 +645,8 @@ static bool prepareCPUWrite(GLMContext ctx, Buffer *ptr, GLintptr offset, GLsize
 // a CPU read of what the GPU may still be writing
 static void prepareCPURead(GLMContext ctx, Buffer *ptr)
 {
+    mglBufferFinishReads(ctx, ptr);
+
     if (ptr->data.mtl_data && ptr->data.gpu_written && ctx->idle_epoch != ctx->gpu_epoch)
         ctx->mtl_funcs.mtlFlush(ctx, true);
 }

@@ -31,6 +31,7 @@
 
 #include "pixel_utils.h"
 #include "glm_context.h"
+#include "buffers.h"
 #include "mgl_log.h"
 
 void mglClear(GLMContext ctx, GLbitfield mask)
@@ -852,12 +853,55 @@ void mglReadPixels(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei heig
     // the renderer converts straight into the caller's buffer
     pixels = (GLubyte *)pixels + mglPixelStoreSkipBytes2D(&ctx->state.pack, pixel_size, pitch);
 
-    ctx->mtl_funcs.mtlReadPixels(ctx, pixels, pitch, format, type, x, y, width, height);
+    GLuint fixups = 0;
 
     // an RGB buffer is kept in RGBA, and its alpha reads as 1 whatever is stored there
     if ((format == GL_RGBA || format == GL_RGBA_INTEGER) && src_format &&
         (src_format == GL_RGB || (mglFormatDesc(src_format)->base_format == GL_RGB &&
                                   mglFormatDesc(src_format)->bits[3] == 0)))
+        fixups |= MGL_READ_ALPHA_ONE;
+
+    if (type == GL_FLOAT && format != GL_DEPTH_COMPONENT && format != GL_DEPTH_STENCIL &&
+        format != GL_STENCIL_INDEX && readClamps(ctx, src_format))
+        fixups |= MGL_READ_CLAMP;
+
+    if (ctx->state.pack.swap_bytes)
+        fixups |= MGL_READ_SWAP;
+
+    Buffer *pack = STATE(buffers[_PIXEL_PACK_BUFFER]);
+
+    // into a pack buffer nothing else can see, the read is recorded now and
+    // its bytes brought in when the buffer is next read
+    if (pack && mglBufferDefersReads(ctx, pack))
+    {
+        void *read = ctx->mtl_funcs.mtlReadPixelsBegin(ctx, format, x, y, width, height);
+        size_t at = (size_t)((GLubyte *)pixels - (GLubyte *)(uintptr_t)pack->data.buffer_data);
+        size_t bytes = height > 0 ? (size_t)(height - 1) * pitch + (size_t)width * pixel_size : 0;
+
+        // nothing to read, or an error raised already
+        if (read == NULL)
+            return;
+
+        if (mglBufferDeferRead(ctx, pack, read, at, bytes, (GLuint)pitch, format, type, width, height, pixel_size, fixups))
+            return;
+
+        ctx->mtl_funcs.mtlReadPixelsEnd(ctx, read, pixels, (GLuint)pitch, format, type);
+        mglReadPixelsFixups(pixels, (GLuint)pitch, format, type, width, height, pixel_size, fixups);
+        return;
+    }
+
+    // earlier reads into the same buffer land before this one
+    if (pack)
+        mglBufferFinishReads(ctx, pack);
+
+    ctx->mtl_funcs.mtlReadPixels(ctx, pixels, pitch, format, type, x, y, width, height);
+    mglReadPixelsFixups(pixels, (GLuint)pitch, format, type, width, height, pixel_size, fixups);
+}
+
+void mglReadPixelsFixups(void *pixels, GLuint pitch, GLenum format, GLenum type, GLsizei width, GLsizei height,
+                         GLuint pixel_size, GLuint fixups)
+{
+    if (fixups & MGL_READ_ALPHA_ONE)
     {
         for (GLsizei r = 0; r < height; r++)
         {
@@ -875,8 +919,7 @@ void mglReadPixels(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei heig
         }
     }
 
-    if (type == GL_FLOAT && format != GL_DEPTH_COMPONENT && format != GL_DEPTH_STENCIL &&
-        format != GL_STENCIL_INDEX && readClamps(ctx, src_format))
+    if (fixups & MGL_READ_CLAMP)
     {
         for (GLsizei r = 0; r < height; r++)
         {
@@ -887,7 +930,7 @@ void mglReadPixels(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei heig
         }
     }
 
-    if (ctx->state.pack.swap_bytes)
+    if (fixups & MGL_READ_SWAP)
         mglSwapPixelBytes(pixels, pitch, format, type, width, height);
 }
 

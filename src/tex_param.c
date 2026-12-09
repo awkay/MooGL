@@ -572,6 +572,21 @@ bool getParam(GLMContext ctx, TextureParameter *tex_params, GLenum pname, GLint 
     return false;
 }
 
+// A setter stored its value. The sampler and the swizzle are built from these,
+// so the next draw has to rebind -- the draw path only rebinds textures when
+// the context says so, and a change between two draws in one pass was
+// invisible until a flush. A value that was already there changes nothing:
+// Project Zomboid sets a texture's filters on every bind, and each one cost
+// a new Metal sampler.
+static void noteParams(GLMContext ctx, Texture *tex, const TextureParameter *before)
+{
+    if (memcmp(before, &tex->params, sizeof *before) == 0)
+        return;
+
+    tex->dirty_bits |= DIRTY_TEXTURE_PARAM;
+    ctx->state.dirty_bits |= DIRTY_TEX;
+}
+
 // The tail every setter shares: store the value or complain about the pname.
 // Only the four-value parameters raise the dirty bit; the renderer throws the
 // texture's pixels away when it sees one, so a plain filter change must not.
@@ -585,12 +600,11 @@ static void setTexParamiv(GLMContext ctx, Texture *tex, GLenum pname, const GLin
         return;
     }
 
+    TextureParameter before = tex->params;
+
     if (setTexParamsi(ctx, &tex->params, pname, params))
     {
-        tex->dirty_bits |= DIRTY_TEXTURE_PARAM;
-        // the draw path only rebinds textures when the context says so, so a
-        // change between two draws in one pass was invisible until a flush
-        ctx->state.dirty_bits |= DIRTY_TEX;
+        noteParams(ctx, tex, &before);
 
         return;
     }
@@ -599,8 +613,7 @@ static void setTexParamiv(GLMContext ctx, Texture *tex, GLenum pname, const GLin
     {
         // a single-valued parameter is still state the sampler and the swizzle
         // are built from, so the next draw has to rebind
-        tex->dirty_bits |= DIRTY_TEXTURE_PARAM;
-        ctx->state.dirty_bits |= DIRTY_TEX;
+        noteParams(ctx, tex, &before);
 
         return;
     }
@@ -619,12 +632,11 @@ static void setTexParamfv(GLMContext ctx, Texture *tex, GLenum pname, const GLfl
         return;
     }
 
+    TextureParameter before = tex->params;
+
     if (setTexParamsf(ctx, &tex->params, pname, params))
     {
-        tex->dirty_bits |= DIRTY_TEXTURE_PARAM;
-        // the draw path only rebinds textures when the context says so, so a
-        // change between two draws in one pass was invisible until a flush
-        ctx->state.dirty_bits |= DIRTY_TEX;
+        noteParams(ctx, tex, &before);
 
         return;
     }
@@ -633,8 +645,7 @@ static void setTexParamfv(GLMContext ctx, Texture *tex, GLenum pname, const GLfl
     {
         // a single-valued parameter is still state the sampler and the swizzle
         // are built from, so the next draw has to rebind
-        tex->dirty_bits |= DIRTY_TEXTURE_PARAM;
-        ctx->state.dirty_bits |= DIRTY_TEX;
+        noteParams(ctx, tex, &before);
 
         return;
     }
@@ -831,12 +842,11 @@ void mglTexParameterIiv(GLMContext ctx, GLenum target, GLenum pname, const GLint
     if (!tex)
         return;
 
+    TextureParameter before = tex->params;
+
     if (setTexParamsIiv(ctx, &tex->params, pname, params))
     {
-        tex->dirty_bits |= DIRTY_TEXTURE_PARAM;
-        // the draw path only rebinds textures when the context says so, so a
-        // change between two draws in one pass was invisible until a flush
-        ctx->state.dirty_bits |= DIRTY_TEX;
+        noteParams(ctx, tex, &before);
 
         return;
     }
@@ -860,12 +870,11 @@ void mglTexParameterIuiv(GLMContext ctx, GLenum target, GLenum pname, const GLui
     if (!tex)
         return;
 
+    TextureParameter before = tex->params;
+
     if (setTexParamsIuiv(ctx, &tex->params, pname, params))
     {
-        tex->dirty_bits |= DIRTY_TEXTURE_PARAM;
-        // the draw path only rebinds textures when the context says so, so a
-        // change between two draws in one pass was invisible until a flush
-        ctx->state.dirty_bits |= DIRTY_TEX;
+        noteParams(ctx, tex, &before);
 
         return;
     }
@@ -961,12 +970,11 @@ void mglTextureParameterIiv(GLMContext ctx, GLuint texture, GLenum pname, const 
         ERROR_CHECK_RETURN(e == GL_NO_ERROR, e);
     }
 
+    TextureParameter before = tex->params;
+
     if (setTexParamsIiv(ctx, &tex->params, pname, params))
     {
-        tex->dirty_bits |= DIRTY_TEXTURE_PARAM;
-        // the draw path only rebinds textures when the context says so, so a
-        // change between two draws in one pass was invisible until a flush
-        ctx->state.dirty_bits |= DIRTY_TEX;
+        noteParams(ctx, tex, &before);
 
         return;
     }
@@ -990,12 +998,11 @@ void mglTextureParameterIuiv(GLMContext ctx, GLuint texture, GLenum pname, const
         ERROR_CHECK_RETURN(e == GL_NO_ERROR, e);
     }
 
+    TextureParameter before = tex->params;
+
     if (setTexParamsIuiv(ctx, &tex->params, pname, params))
     {
-        tex->dirty_bits |= DIRTY_TEXTURE_PARAM;
-        // the draw path only rebinds textures when the context says so, so a
-        // change between two draws in one pass was invisible until a flush
-        ctx->state.dirty_bits |= DIRTY_TEX;
+        noteParams(ctx, tex, &before);
 
         return;
     }

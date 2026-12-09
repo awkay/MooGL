@@ -109,6 +109,19 @@
   the nearest of the three.
 
 ### Faster
+- Project Zomboid with the Viewpoint mod: its render thread spent about half its time
+  waiting for the GPU, and an eighth making samplers.
+  - A `glBufferSubData` into a buffer that a buffer texture views is done by the GPU in order,
+    as other partial writes are, and no longer waits for everything drawn so far. Viewpoint
+    streams each frame's data through one such buffer.
+  - `glReadPixels` into a pixel pack buffer only records the copy. The bytes are brought in
+    when the buffer is next read, written or mapped, and that waits only if the copy has not
+    run yet. A buffer that has been bound to another target, or named directly, is still
+    read into at once, since the GPU may use it.
+  - Setting a texture parameter to the value it has leaves the texture alone; each call threw
+    its Metal sampler away. Samplers are also kept by their settings, so a texture going
+    back to settings seen before makes none.
+  - `MGL_STAT_SAMPLERS_BUILT` counts the Metal samplers made.
 - Geometry shaders cost less. The draws of one multi-draw run their geometry stage in one
   compute pass and draw in one render pass, where each used to break the pass. Each geometry
   kernel marks its own unused output as empty instead of a blit clearing it first, holds less

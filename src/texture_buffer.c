@@ -183,6 +183,8 @@ static void tex_buffer_impl(GLMContext ctx, Texture *tex, GLenum internalformat,
     // an image unit may write it, and the texture holds its storage
     buf->data.gpu_written = GL_TRUE;
     buf->data.texture_view = GL_TRUE;
+    if (internalformat == GL_RGB32F || internalformat == GL_RGB32I || internalformat == GL_RGB32UI)
+        buf->data.texture_copied = GL_TRUE;
 
     /* glTexBufferRange names its size; glTexBuffer takes the whole buffer */
     if (is_range && size <= 0)

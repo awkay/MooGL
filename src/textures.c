@@ -32,6 +32,7 @@
 #include "mgl_format_table.h"
 #include "utils.h"
 #include "glm_context.h"
+#include "buffers.h"
 #include "mgl_log.h"
 
 extern void *getBufferData(GLMContext ctx, Buffer *ptr);
@@ -4866,6 +4867,7 @@ static bool getTexImageLevel(GLMContext ctx, Texture *tex, GLint level, GLint fa
     if (STATE(buffers[_PIXEL_PACK_BUFFER]))
     {
         Buffer *pbo = STATE(buffers[_PIXEL_PACK_BUFFER]);
+        mglBufferFinishReads(ctx, pbo);
         uintptr_t offset = (uintptr_t)pixels;
 
         ERROR_CHECK_RETURN_VALUE(pbo->mapped == GL_FALSE, GL_INVALID_OPERATION, false);
@@ -4951,6 +4953,7 @@ static bool getTexImageLevel(GLMContext ctx, Texture *tex, GLint level, GLint fa
     if (STATE(buffers[_PIXEL_PACK_BUFFER]))
     {
         Buffer *pbo = STATE(buffers[_PIXEL_PACK_BUFFER]);
+        mglBufferFinishReads(ctx, pbo);
         uintptr_t used = (uintptr_t)pixels - (uintptr_t)pbo->data.buffer_data;
 
         ERROR_CHECK_RETURN_VALUE(used + bytes_per_row * height * depth <= (size_t)pbo->size,
@@ -5181,6 +5184,7 @@ void mglGetTextureSubImage(GLMContext ctx, GLuint texture, GLint level, GLint xo
     if (STATE(buffers[_PIXEL_PACK_BUFFER]))
     {
         Buffer *pbo = STATE(buffers[_PIXEL_PACK_BUFFER]);
+        mglBufferFinishReads(ctx, pbo);
         uintptr_t offset = (uintptr_t)pixels;
 
         ERROR_CHECK_RETURN(pbo->mapped == GL_FALSE, GL_INVALID_OPERATION);
@@ -5219,6 +5223,9 @@ static void getCompressedTexImage(GLMContext ctx, Texture *tex, GLint level, GLs
     size_t image_size;
     Buffer *pbo = STATE(buffers[_PIXEL_PACK_BUFFER]);
     uintptr_t pbo_offset = 0;
+
+    if (pbo)
+        mglBufferFinishReads(ctx, pbo);
 
     // with a pack buffer bound the pointer is an offset into it, not memory
     if (pbo)
