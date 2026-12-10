@@ -106,5 +106,7 @@ PrimitiveExpansion primitive_expand_elements(PrimitiveExpander *exp,
 bool primitive_mode_needs_expand(GLenum mode);
 // count indices of type from offset into the bound element buffer
 bool primitive_mode_needs_expand_ctx(GLMContext ctx, GLenum mode, GLsizei count, GLenum type, size_t offset);
+// whether any index of the bound element buffer is the restart index in use
+bool primitive_buffer_holds_restart(GLMContext ctx, GLenum type);
 
 #endif /* primitive_expand_h */

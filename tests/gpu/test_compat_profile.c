@@ -805,6 +805,68 @@ GPU_TEST(compat_profile, old_glsl_reads_the_fixed_function_state)
     closeCompat(c, &t);
 }
 
+static GLuint compiled(GLenum type, const char *src);
+
+// A program in use whose relink fails keeps running its old executable (GL
+// 4.6 7.3), and that executable still reads the fixed-function matrices: a
+// program first drawn after the failed relink is fed them
+GPU_TEST(compat_profile, a_program_first_drawn_after_a_failed_relink_reads_the_matrices)
+{
+    MGLTestTarget t;
+    unsigned char left[4], right[4];
+    GLMContext c = openCompat(&t);
+    static const char *vs =
+        "void main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; }\n";
+    static const char *fs = "void main() { gl_FragColor = vec4(0, 1, 0, 1); }\n";
+    GLuint prog, v, f, f2;
+    GLint ok = GL_TRUE;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = glCreateProgram();
+    v = compiled(GL_VERTEX_SHADER, vs);
+    f = compiled(GL_FRAGMENT_SHADER, fs);
+    glAttachShader(prog, v);
+    glAttachShader(prog, f);
+    glLinkProgram(prog);
+    glUseProgram(prog);
+
+    // a second main: the relink fails, and prog keeps its executable
+    f2 = compiled(GL_FRAGMENT_SHADER, fs);
+    glAttachShader(prog, f2);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_FALSE);
+    while (glGetError() != GL_NO_ERROR)
+        ;
+
+    // the left half, through the projection
+    glMatrixMode(GL_PROJECTION);
+    glOrtho(0, 2, 0, 2, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glBegin(GL_QUADS);
+    glVertex2f(0, 0);
+    glVertex2f(1, 0);
+    glVertex2f(1, 2);
+    glVertex2f(0, 2);
+    glEnd();
+
+    pixel(&t, 4, 4, left);
+    pixel(&t, 28, 4, right);
+    CHECK_MSG(IS(left, 0, 255, 0), "left %d %d %d, want green", left[0], left[1], left[2]);
+    CHECK_MSG(IS(right, 0, 0, 0), "right %d %d %d, want black", right[0], right[1], right[2]);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    glDeleteShader(f2);
+    closeCompat(c, &t);
+}
+
 // a full-screen quad of position, texture coordinate and colour at locations
 // 0, 1 and 2, the way a game that set its own attributes up would feed it
 static GLuint attribQuad(void)
@@ -2157,6 +2219,73 @@ GPU_TEST(compat_profile, wide_lines_draw_wide)
     closeCompat(c, &t);
 }
 
+// The copy of a program MGL draws wide lines with is its own (GL 4.6 section
+// 7.3): it takes no program or shader name, a stale name stays free, and
+// deleting the stale name is an error that leaves the next wide line alone.
+GPU_TEST(compat_profile, wide_lines_take_no_name)
+{
+    MGLTestTarget t;
+    unsigned char in[4];
+    GLboolean was_program[256], was_shader[256];
+    int extra = 0, extra_shaders = 0;
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    // one pixel wide first, so whatever the fixed function makes is made
+    glBegin(GL_LINES);
+    glColor3f(1, 0, 0);
+    glVertex2f(-1, 0);
+    glVertex2f(1, 0);
+    glEnd();
+
+    GLuint stale = glCreateProgram();
+
+    glDeleteProgram(stale);
+
+    for (GLuint n = 1; n < 256; n++)
+    {
+        was_program[n] = glIsProgram(n);
+        was_shader[n] = glIsShader(n);
+    }
+
+    for (int k = 0; k < 2; k++)
+    {
+        glClear(GL_COLOR_BUFFER_BIT);
+        glLineWidth(5.0f);
+        glBegin(GL_LINES);
+        glColor3f(1, 0, 0);
+        glVertex2f(-1, 0);
+        glVertex2f(1, 0);
+        glEnd();
+        glLineWidth(1.0f);
+
+        pixel(&t, W / 2, 13, in);
+        CHECK_MSG(IS(in, 255, 0, 0), "wide line %d: row 13 reads %d %d %d", k, in[0], in[1], in[2]);
+
+        if (k == 0)
+        {
+            for (GLuint n = 1; n < 256; n++)
+            {
+                extra += glIsProgram(n) && !was_program[n];
+                extra_shaders += glIsShader(n) && !was_shader[n];
+            }
+
+            CHECK_MSG(extra == 0, "%d program names the application never made are programs", extra);
+            CHECK_MSG(extra_shaders == 0, "%d shader names the application never made are shaders", extra_shaders);
+            CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+            glDeleteProgram(stale);
+            CHECK_EQ_UINT(glGetError(), GL_INVALID_VALUE);
+        }
+    }
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    closeCompat(c, &t);
+}
+
 GPU_TEST(compat_profile, wide_lines_from_a_geometry_shader)
 {
     static const char *src[3] = {
@@ -2784,5 +2913,84 @@ GPU_TEST(compat_profile, raster_operations_leave_the_texture_binding_queries_alo
     CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
 
     glDeleteTextures(2, tex);
+    closeCompat(c, &t);
+}
+
+static GLuint compatProgram(const char *vs, const char *fs)
+{
+    const char *src[2] = { vs, fs };
+    const GLenum type[2] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+    GLuint p = glCreateProgram();
+    GLint ok = 0;
+
+    for (int i = 0; i < 2; i++)
+    {
+        GLuint sh = glCreateShader(type[i]);
+
+        glShaderSource(sh, 1, &src[i], NULL);
+        glCompileShader(sh);
+        glAttachShader(p, sh);
+        glDeleteShader(sh);
+    }
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok)
+    {
+        glDeleteProgram(p);
+        return 0;
+    }
+    return p;
+}
+
+// gl_FrontColor and gl_TexCoord[] reach the fragment stage when the program
+// draws through a geometry stage MGL adds: for lines wider than a pixel, and
+// for a vertex stage writing cull distances.
+GPU_TEST(compat_profile, front_color_and_tex_coords_pass_through_an_added_geometry_stage)
+{
+    static const char *fs = "#version 120\nvoid main() { gl_FragColor = gl_Color + gl_TexCoord[0]; }\n";
+    static const char *wide_vs =
+        "#version 120\n"
+        "void main() { gl_Position = gl_Vertex; gl_FrontColor = vec4(1, 0, 0, 1); gl_TexCoord[0] = vec4(0, 1, 0, 0); }\n";
+    static const char *cull_vs =
+        "#version 450 compatibility\n"
+        "out float gl_CullDistance[1];\n"
+        "void main() { gl_Position = gl_Vertex; gl_FrontColor = vec4(1, 0, 0, 1); gl_TexCoord[0] = vec4(0, 1, 0, 0);\n"
+        "  gl_CullDistance[0] = 1.0; }\n";
+    MGLTestTarget t;
+    unsigned char in[4];
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    GLuint wide = compatProgram(wide_vs, fs), cull = compatProgram(cull_vs, fs);
+
+    CHECK(wide != 0 && cull != 0);
+
+    glUseProgram(wide);
+    glLineWidth(5.0f);
+    glBegin(GL_LINES);
+    glVertex2f(-1, 0);
+    glVertex2f(1, 0);
+    glEnd();
+    glLineWidth(1.0f);
+    pixel(&t, W / 2, 14, in);
+    CHECK_MSG(IS(in, 255, 255, 0), "wide line: %d %d %d, want yellow", in[0], in[1], in[2]);
+
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(cull);
+    glBegin(GL_TRIANGLES);
+    glVertex2f(-1, -1);
+    glVertex2f(3, -1);
+    glVertex2f(-1, 3);
+    glEnd();
+    pixel(&t, W / 2, H / 2, in);
+    CHECK_MSG(IS(in, 255, 255, 0), "culling program: %d %d %d, want yellow", in[0], in[1], in[2]);
+
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteProgram(wide);
+    glDeleteProgram(cull);
     closeCompat(c, &t);
 }

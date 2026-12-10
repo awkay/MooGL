@@ -11,6 +11,7 @@
 
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 
 /* A uniform of every size the setters fit: float, int, uint and double
    scalars and vectors, and float and double matrices. MGL gives each uniform
@@ -2529,7 +2530,9 @@ GPU_TEST(program_uniform, a_failed_relink_in_use_leaves_nothing_of_the_old_link_
     glGetActiveUniform(prog, 0, sizeof name, &len, &size, &type, name);
     CHECK_MSG(glGetError() == GL_INVALID_VALUE, "glGetActiveUniform(0) still named a uniform of the old link");
 
-    // no locations or indices either (7.3.1): each command refuses
+    // no locations either (7.3.1): each location command refuses. A
+    // subroutine index is a resource index (7.10), which raises no error for
+    // a failed link: it is simply not found
     mgl_drain_errors();
     {
         GLint r[8];
@@ -2551,10 +2554,10 @@ GPU_TEST(program_uniform, a_failed_relink_in_use_leaves_nothing_of_the_old_link_
         for (int i = 0; i < 8; i++)
         {
             GLint none = i == 7 ? (GLint)GL_INVALID_INDEX : -1;
+            GLenum want = i == 7 ? GL_NO_ERROR : GL_INVALID_OPERATION;
 
-            CHECK_MSG(e[i] == GL_INVALID_OPERATION && r[i] == none,
-                      "%s after the failed relink gave %d, error 0x%x; want %d, INVALID_OPERATION", what[i], r[i],
-                      e[i], none);
+            CHECK_MSG(e[i] == want && r[i] == none, "%s after the failed relink gave %d, error 0x%x; want %d, 0x%x",
+                      what[i], r[i], e[i], none, want);
         }
     }
     n = -1;
@@ -2575,6 +2578,215 @@ GPU_TEST(program_uniform, a_failed_relink_in_use_leaves_nothing_of_the_old_link_
     glDeleteProgram(prog);
     glDeleteShader(vs);
     glDeleteShader(fs);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A subroutine of a program whose last link failed is not found, by either
+// query, and neither raises an error (GL 4.6 7.10: GetSubroutineIndex is
+// GetProgramResourceIndex, which lists no error for it; 7.3.1)
+GPU_TEST(program_uniform, a_failed_link_finds_no_subroutine_and_raises_no_error)
+{
+    static const char *vs =
+        "#version 430 core\nlayout(location = 0) in vec2 pos;\nvoid main() { gl_Position = vec4(pos, 0, 1); }\n";
+    static const char *fs =
+        "#version 430 core\nsubroutine vec4 Col();\nsubroutine(Col) vec4 red() { return vec4(1,0,0,1); }\n"
+        "subroutine uniform Col col;\nout vec4 o;\nvoid main() { o = col(); }\n";
+    static const char *cs = "#version 430 core\nlayout(local_size_x = 1) in;\nvoid main() {}\n";
+    GLuint p = glCreateProgram(), v = shaderOf(GL_VERTEX_SHADER, vs), f = shaderOf(GL_FRAGMENT_SHADER, fs);
+    GLuint c = shaderOf(GL_COMPUTE_SHADER, cs), idx;
+    GLint st = GL_TRUE;
+
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glLinkProgram(p);
+    CHECK_EQ_UINT(glGetSubroutineIndex(p, GL_FRAGMENT_SHADER, "red"), 0);
+
+    glAttachShader(p, c);
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &st);
+    CHECK_EQ_INT(st, GL_FALSE);
+    mgl_drain_errors();
+
+    idx = glGetSubroutineIndex(p, GL_FRAGMENT_SHADER, "red");
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    CHECK_EQ_UINT(idx, GL_INVALID_INDEX);
+    idx = glGetProgramResourceIndex(p, GL_FRAGMENT_SUBROUTINE, "red");
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    CHECK_EQ_UINT(idx, GL_INVALID_INDEX);
+
+    glDeleteProgram(p);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    glDeleteShader(c);
+}
+
+// A failed relink of a program that is a stage of a pipeline leaves the
+// pipeline its executable "and associated state" (GL 4.6 7.3): a pipeline
+// first drawn after it, which MGL draws with one program merged from the
+// stages, still has the uniform-block and storage-block bindings and the
+// uniform values set before
+GPU_TEST(program_uniform, a_pipeline_first_drawn_after_a_failed_relink_keeps_the_stage_state)
+{
+    static const char *vs =
+        "#version 430 core\nlayout(location = 0) in vec2 pos;\n"
+        "out gl_PerVertex { vec4 gl_Position; };\n"
+        "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 430 core\n"
+        "layout(std140) uniform C { vec4 col; };\n"
+        "layout(std430) buffer S { vec4 add; };\n"
+        "uniform float k;\n"
+        "out vec4 o;\n"
+        "void main() { o = col * k + add; }\n";
+    static const char *cs = "#version 430 core\nlayout(local_size_x = 1) in;\nvoid main() {}\n";
+    static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 }, blue[4] = { 0, 0, 1, 0 },
+                       none[4] = { 0, 0, 0, 0 };
+    MGLTestTarget t;
+    GLuint vbo, vao, pipe, buf[4], vp, fp, v, f, c;
+    unsigned char px[4];
+    GLint ok = GL_TRUE;
+
+    if (!mgl_target_create(&t, 8, 8, GL_RGBA8, 0)) SKIP("no target");
+    vao = mgl_fullscreen_quad(&vbo);
+    vp = glCreateProgram();
+    fp = glCreateProgram();
+    v = shaderOf(GL_VERTEX_SHADER, vs);
+    f = shaderOf(GL_FRAGMENT_SHADER, fs);
+    c = shaderOf(GL_COMPUTE_SHADER, cs);
+    glProgramParameteri(vp, GL_PROGRAM_SEPARABLE, GL_TRUE);
+    glProgramParameteri(fp, GL_PROGRAM_SEPARABLE, GL_TRUE);
+    glAttachShader(vp, v);
+    glLinkProgram(vp);
+    glAttachShader(fp, f);
+    glLinkProgram(fp);
+    glUniformBlockBinding(fp, glGetUniformBlockIndex(fp, "C"), 3);
+    glShaderStorageBlockBinding(fp, glGetProgramResourceIndex(fp, GL_SHADER_STORAGE_BLOCK, "S"), 2);
+    glProgramUniform1f(fp, glGetUniformLocation(fp, "k"), 1.0f);
+
+    // what the declared bindings, 0, would read is wrong: red, and blue added
+    glGenBuffers(4, buf);
+    glBindBuffer(GL_UNIFORM_BUFFER, buf[0]);
+    glBufferData(GL_UNIFORM_BUFFER, 16, red, GL_STATIC_DRAW);
+    glBindBuffer(GL_UNIFORM_BUFFER, buf[1]);
+    glBufferData(GL_UNIFORM_BUFFER, 16, green, GL_STATIC_DRAW);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf[2]);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 16, blue, GL_STATIC_DRAW);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf[3]);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 16, none, GL_STATIC_DRAW);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, buf[0]);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 3, buf[1]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf[2]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, buf[3]);
+    glGenProgramPipelines(1, &pipe);
+    glUseProgramStages(pipe, GL_VERTEX_SHADER_BIT, vp);
+    glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, fp);
+
+    // fails late: a compute shader with graphics stages
+    glAttachShader(fp, c);
+    glLinkProgram(fp);
+    glGetProgramiv(fp, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_FALSE);
+    mgl_drain_errors();
+
+    glBindProgramPipeline(pipe);
+    mgl_target_bind(&t);
+    glViewport(0, 0, 8, 8);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindVertexArray(vao);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    {
+        unsigned char *rgba = mgl_read_rgba8(&t);
+
+        memset(px, 0, sizeof px);
+        if (rgba)
+            mgl_pixel_at(rgba, &t, 4, 4, px);
+        free(rgba);
+    }
+    CHECK_MSG(PX_IS(px, 0, 255, 0, 255), "drew %d,%d,%d,%d, want green: block bindings 3 and 2 and k = 1", px[0],
+              px[1], px[2], px[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindProgramPipeline(0);
+    glDeleteProgramPipelines(1, &pipe);
+    glDeleteProgram(vp);
+    glDeleteProgram(fp);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    glDeleteShader(c);
+    glDeleteBuffers(4, buf);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A program in use links once when it relinks: one that would fail is tried
+// on a copy, and the copy's link, when it succeeds, is the program's (GL 4.6
+// 7.3 keeps the old executable only for a link that fails)
+GPU_TEST(program_uniform, a_program_in_use_that_relinks_builds_its_executable_once)
+{
+    static const char *vs =
+        "#version 430 core\nlayout(location = 0) in vec2 pos;\n"
+        "out gl_PerVertex { vec4 gl_Position; };\n"
+        "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 430 core\nuniform vec4 col;\nout vec4 o;\nvoid main() { o = col; }\n";
+    MGLTestTarget t;
+    GLuint vbo, vao, pipe, vp, fp, v, f, before, after;
+    GLint ok = GL_FALSE;
+    unsigned char px[4];
+
+    if (!mgl_target_create(&t, 8, 8, GL_RGBA8, 0)) SKIP("no target");
+    vao = mgl_fullscreen_quad(&vbo);
+    vp = glCreateProgram();
+    fp = glCreateProgram();
+    v = shaderOf(GL_VERTEX_SHADER, vs);
+    f = shaderOf(GL_FRAGMENT_SHADER, fs);
+    glProgramParameteri(vp, GL_PROGRAM_SEPARABLE, GL_TRUE);
+    glProgramParameteri(fp, GL_PROGRAM_SEPARABLE, GL_TRUE);
+    glAttachShader(vp, v);
+    glLinkProgram(vp);
+    glAttachShader(fp, f);
+    glLinkProgram(fp);
+    glGenProgramPipelines(1, &pipe);
+    glUseProgramStages(pipe, GL_VERTEX_SHADER_BIT, vp);
+    glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, fp);
+
+    MGLget(NULL, MGL_STAT_PROGRAM_REBUILDS, &before);
+    glLinkProgram(fp);
+    MGLget(NULL, MGL_STAT_PROGRAM_REBUILDS, &after);
+    glGetProgramiv(fp, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_TRUE);
+    CHECK_MSG(after - before == 1, "the relink built %u executables, want 1", after - before);
+
+    // and what it built is the program's: its uniform, drawn through the pipeline
+    glProgramUniform4f(fp, glGetUniformLocation(fp, "col"), 0, 1, 0, 1);
+    glBindProgramPipeline(pipe);
+    mgl_target_bind(&t);
+    glViewport(0, 0, 8, 8);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindVertexArray(vao);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    {
+        unsigned char *rgba = mgl_read_rgba8(&t);
+
+        memset(px, 0, sizeof px);
+        if (rgba)
+            mgl_pixel_at(rgba, &t, 4, 4, px);
+        free(rgba);
+    }
+    CHECK_MSG(PX_IS(px, 0, 255, 0, 255), "drew %d,%d,%d,%d, want green", px[0], px[1], px[2], px[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindProgramPipeline(0);
+    glDeleteProgramPipelines(1, &pipe);
+    glDeleteProgram(vp);
+    glDeleteProgram(fp);
+    glDeleteShader(v);
+    glDeleteShader(f);
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
     mgl_target_destroy(&t);

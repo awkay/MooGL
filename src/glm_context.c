@@ -585,6 +585,8 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
         case MGL_STAT_BACK_BUFFER_RESTORES: *data = ctx->stats.back_buffer_restores; break;
         case MGL_STAT_DRAW_BUFFERS_MADE: *data = ctx->stats.draw_buffers_made; break;
         case MGL_STAT_TEXTURE_REFILLS: *data = ctx->stats.texture_refills; break;
+        case MGL_STAT_RESTART_INDICES_SCANNED: *data = ctx->stats.restart_indices_scanned; break;
+        case MGL_STAT_GS_INDEX_LISTS: *data = ctx->stats.gs_index_lists; break;
 
         default:
             // MGLget is an MGL entry point, not GL, so there is no error to set
@@ -702,6 +704,7 @@ static void freePlainObj(GLMContext ctx, void *obj)     { (void)ctx; free(obj); 
 
 static void freeBufferObj(GLMContext ctx, void *obj)
 {
+    mglForgetBufferViews(ctx, (Buffer *)obj);
     mglReleaseBufferStorage(ctx, (Buffer *)obj);
     free(obj);
 }
@@ -757,6 +760,9 @@ void destroyGLMContext(GLMContext ctx)
     mglESFree(ctx);
 #endif
 
+    // the copies of programs this context drew with are its own
+    mglDropContextTwins(ctx);
+
     bool last = leaveShareGroup(ctx);
     MGLShareGroup *group = ctx->state.share;
 
@@ -789,6 +795,7 @@ void destroyGLMContext(GLMContext ctx)
     freeTable(ctx, &ctx->state.share->sampler_table, freeSamplerObj);
 
     mglFreeHeldObjects(ctx);
+    mglForgetGroupBufferTextures(ctx->state.share);
 
 #ifdef MGL_COMPAT_CONTEXTS
     mglCompatFreeListTable(ctx->state.share->compat_lists);

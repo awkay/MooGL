@@ -132,6 +132,7 @@ static void release(GLMContext ctx, GLenum type, void *obj)
     switch (type)
     {
         case GL_BUFFER:
+            mglForgetBufferViews(ctx, (Buffer *)obj);
             mglReleaseBufferStorage(ctx, (Buffer *)obj);
             free(obj);
             break;
@@ -203,13 +204,18 @@ bool mglHoldIfUsedElsewhere(GLMContext ctx, GLenum type, void *obj)
 void mglSweepHeldObjects(GLMContext ctx)
 {
     MGLShareGroup *g = ctx->state.share;
-    GLuint kept = 0;
+    GLuint kept = 0, gone = 0;
+    __typeof__(g->held) free_now;
 
     if (g->held_count == 0)
         return;
 
     pthread_mutex_lock(&g->lock);
 
+    // what goes is taken off the list here and freed once the lock is let
+    // go: freeing a buffer may wait for another context's landing of its
+    // reads, which takes this lock to finish (d994a96)
+    free_now = malloc(g->held_count * sizeof(*free_now));
     for (GLuint i = 0; i < g->held_count; i++)
     {
         bool used = false;
@@ -217,14 +223,18 @@ void mglSweepHeldObjects(GLMContext ctx)
         for (GLuint c = 0; c < g->context_count && !used; c++)
             used = usedBy(g->contexts[c], g->held[i].type, g->held[i].obj);
 
-        if (used)
+        if (used || free_now == NULL)
             g->held[kept++] = g->held[i];
         else
-            release(ctx, g->held[i].type, g->held[i].obj);
+            free_now[gone++] = g->held[i];
     }
 
     g->held_count = kept;
     pthread_mutex_unlock(&g->lock);
+
+    for (GLuint i = 0; i < gone; i++)
+        release(ctx, free_now[i].type, free_now[i].obj);
+    free(free_now);
 }
 
 // The last context of a group is going

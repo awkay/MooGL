@@ -3568,6 +3568,24 @@ GPU_TEST(framebuffer, front_and_back_draws_write_both_window_buffers)
         }
     }
 
+    // writing cull distances, which draws through a copy with a geometry stage
+    {
+        static const char *cull_vs =
+            "#version 450 core\nlayout(location = 0) in vec2 p;\n"
+            "out gl_PerVertex { vec4 gl_Position; float gl_CullDistance[1]; };\n"
+            "void main() { gl_CullDistance[0] = 1.0; gl_Position = vec4(p, 0.0, 1.0); }\n";
+        const GLenum t[] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+        const char *s[] = { cull_vs, both_fs };
+
+        if ((prog = both_link(t, s, 2)))
+        {
+            glUseProgram(prog);
+            both_buffers_check("writing cull distances", prog, BOTH_TRIANGLES);
+            glUseProgram(0);
+            glDeleteProgram(prog);
+        }
+    }
+
     // with a geometry stage
     {
         static const char *gs =

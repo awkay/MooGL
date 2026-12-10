@@ -30,6 +30,9 @@ void mglBufferFinishReads(GLMContext ctx, Buffer *ptr);
 // while the renderer is encoding one.
 void mglBufferCPUReadRange(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi);
 
+// whether mglBufferCPUReadRange(ctx, ptr, lo, hi) would wait for the GPU
+bool mglBufferCPUReadWouldWait(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi);
+
 // A CPU write of [offset, offset + size) from data, ordered after the GPU work
 // recorded so far: written now, into fresh storage, or by a staged GPU copy.
 // The range must lie inside the buffer's storage.

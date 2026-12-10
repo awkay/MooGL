@@ -801,3 +801,48 @@ GPU_TEST(geometry_blocks, a_failed_link_says_why)
 
     mgl_drain_errors();
 }
+
+// The info log counts lines as the application wrote them, whatever MGL does
+// to a gl_PerVertex redeclaration that spans several: dropped, shortened to
+// the members it sizes, or filled out.
+GPU_TEST(geometry_blocks, a_redeclared_per_vertex_block_keeps_the_log_lines)
+{
+    static const char *const blocks[3] = {
+        "out gl_PerVertex\n{\n    vec4 gl_Position;\n};\n",
+        "out gl_PerVertex\n{\n    vec4 gl_Position;\n    float gl_ClipDistance[2];\n};\n",
+        "out gl_PerVertex\n{\n    vec4 gl_Position;\n    layout(xfb_offset = 0) float gl_PointSize;\n};\n",
+    };
+    static const char *const what[3] = { "dropped", "shortened", "filled out" };
+
+    for (int k = 0; k < 3; k++)
+    {
+        char src[1024], log[2048] = "", want[64];
+        int lines = 2;
+
+        for (const char *c = blocks[k]; *c; c++)
+            lines += *c == '\n';
+
+        // the error sits on the line after a blank one after the block
+        snprintf(src, sizeof src,
+                 "#version 460 core\n"
+                 "layout(location = 0) in vec2 p;\n"
+                 "%s"
+                 "\n"
+                 "void main() { gl_Position = vec4(p, 0.0, 1.0) + undefined_here; }\n", blocks[k]);
+        snprintf(want, sizeof want, "0:%d:", lines + 2);
+
+        GLuint sh = glCreateShader(GL_VERTEX_SHADER);
+        const char *s = src;
+        GLint ok = GL_TRUE;
+
+        glShaderSource(sh, 1, &s, NULL);
+        glCompileShader(sh);
+        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        glGetShaderInfoLog(sh, sizeof log, NULL, log);
+        CHECK_MSG(ok == GL_FALSE, "%s: the shader compiled", what[k]);
+        CHECK_MSG(strstr(log, want) != NULL, "%s: the log does not put the error at %s:\n%s", what[k], want, log);
+        glDeleteShader(sh);
+    }
+
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}

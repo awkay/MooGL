@@ -11,6 +11,7 @@
 #include "mgl_test.h"
 #include "harness.h"
 #include "MGLContext.h"
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1840,5 +1841,169 @@ GPU_TEST(geometry_shader, staged_index_write_reaches_a_geometry_draw)
     glDeleteBuffers(1, &ebo);
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+static GLuint gsStat(GLenum which)
+{
+    GLuint v = 0;
+
+    MGLget(NULL, which, &v);
+    return v;
+}
+
+// A geometry draw reads its indices on the CPU to run the vertex stage once
+// for each vertex they name. Indices the CPU has not changed since are not
+// read again: drawing the same list keeps running each named vertex once a
+// draw, and a list written again, drawn from elsewhere in the buffer, or cut
+// at a restart is read again and drawn as it now is.
+GPU_TEST(geometry_shader, an_unchanged_index_list_is_read_once)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(std430, binding = 0) buffer Runs { uint total; uint runs[16]; };\n"
+        "void main() {\n"
+        "    uint v = uint(gl_VertexID);\n"
+        "    atomicAdd(total, 1u);\n"
+        "    if (v < 16u) atomicAdd(runs[v], 1u);\n"
+        "    gl_Position = vec4(v % 3u == 1u ? 3.0 : -1.0, v % 3u == 2u ? 3.0 : -1.0, 0.0, 1.0);\n"
+        "}\n";
+    static const char *gs =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "void main() { for (int i = 0; i < 3; i++) { gl_Position = gl_in[i].gl_Position; EmitVertex(); } }\n";
+    static const char *fs =
+        "#version 460 core\nout vec4 o;\nvoid main() { o = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+    // 0, 1, 2 twice over; 3, 4, 5 twice over; 3, 4, 5, a restart, 5, 4, 3
+    static const GLuint first[19] = { 0, 1, 2, 2, 1, 0,  3, 4, 5, 5, 4, 3,  3, 4, 5, 0xFFFFFFFFu, 5, 4, 3 };
+    static const GLuint again[6] = { 6, 7, 8, 8, 7, 6 };
+    static const struct {
+        const char *what;
+        GLsizei count;
+        size_t at;          // in indices
+        bool restart, rewrite;
+        int built;          // index lists built by this step's draws
+        GLuint runs[16];    // each vertex's runs per draw
+    } steps[] = {
+        { "the first draw", 6, 0, false, false, 1, { 1, 1, 1 } },
+        { "the same list again", 6, 0, false, false, 0, { 1, 1, 1 } },
+        { "a list from further on", 6, 6, false, false, 1, { 0, 0, 0, 1, 1, 1 } },
+        { "a list cut at a restart", 7, 12, true, false, 1, { 0, 0, 0, 1, 1, 1 } },
+        { "and again", 7, 12, true, false, 0, { 0, 0, 0, 1, 1, 1 } },
+        { "the first list written again", 6, 0, false, true, 1, { 0, 0, 0, 0, 0, 0, 1, 1, 1 } },
+        { "and again", 6, 0, false, false, 0, { 0, 0, 0, 0, 0, 0, 1, 1, 1 } },
+        { "the list from further on, after that write", 6, 6, false, false, 1, { 0, 0, 0, 1, 1, 1 } },
+    };
+    char log[2048] = "";
+    GLuint prog = linkVGF(vs, gs, fs, log, sizeof log);
+    MGLTestTarget t;
+    GLuint vao, ssbo, ebo;
+
+    CHECK_MSG(prog != 0, "did not link: %s", log);
+    if (!prog || !mgl_target_create(&t, 8, 8, GL_RGBA8, 0))
+        return;
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 8, 8);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &ssbo);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 17 * sizeof(GLuint), NULL, GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+    glGenBuffers(1, &ebo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof first, first, GL_STATIC_DRAW);
+    glUseProgram(prog);
+    glClearColor(0, 0, 0, 1);
+
+    for (size_t k = 0; k < sizeof steps / sizeof steps[0]; k++)
+    {
+        GLuint built = gsStat(MGL_STAT_GS_INDEX_LISTS);
+
+        if (steps[k].rewrite)
+            glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof again, again);
+        (steps[k].restart ? glEnable : glDisable)(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+
+        for (int d = 0; d < 3; d++)
+        {
+            GLuint got[17] = { 0 }, want = 0;
+
+            glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof got, got);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDrawElements(GL_TRIANGLES, steps[k].count, GL_UNSIGNED_INT,
+                           (const void *)(steps[k].at * sizeof(GLuint)));
+            glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+            glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof got, got);
+
+            for (int v = 0; v < 16; v++)
+            {
+                want += steps[k].runs[v];
+                CHECK_MSG(got[1 + v] == steps[k].runs[v], "%s, draw %d: vertex %d ran %u times, want %u",
+                          steps[k].what, d, v, got[1 + v], steps[k].runs[v]);
+            }
+            CHECK_MSG(got[0] == want, "%s, draw %d: the vertex stage ran %u times, want %u", steps[k].what, d,
+                      got[0], want);
+            CHECK_MSG(countWhere(&t, 0, 60, 200, 255) > 0, "%s, draw %d: nothing drawn", steps[k].what, d);
+        }
+
+        CHECK_MSG(gsStat(MGL_STAT_GS_INDEX_LISTS) - built == (GLuint)steps[k].built,
+                  "%s: %u index lists built in three draws, want %d", steps[k].what,
+                  gsStat(MGL_STAT_GS_INDEX_LISTS) - built, steps[k].built);
+    }
+
+    glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteBuffers(1, &ebo);
+    glDeleteBuffers(1, &ssbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+// The vertex shader MGL generates to draw what the geometry stage wrote names
+// nothing an application's output could also be called: an output called v
+// once collided with its own local and the program drew nothing.
+GPU_TEST(geometry_shader, an_output_called_v_is_drawn)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "out float a;\n"
+        "void main() { a = 1.0; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char *gs =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "in float a[];\n"
+        "out float v;\n"
+        "void main() { for (int i = 0; i < 3; i++) { v = a[i]; gl_Position = gl_in[i].gl_Position; EmitVertex(); } }\n";
+    static const char *fs =
+        "#version 460 core\nin float v;\nout vec4 o;\nvoid main() { o = vec4(0.0, v, 0.0, 1.0); }\n";
+    char log[2048] = "";
+    GLuint prog = linkVGF(vs, gs, fs, log, sizeof log);
+    MGLTestTarget t;
+    GLuint vao, vbo;
+
+    CHECK_MSG(prog != 0, "did not link: %s", log);
+    if (!prog || !mgl_target_create(&t, 8, 8, GL_RGBA8, 0))
+        return;
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 8, 8);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    CHECK_MSG(countWhere(&t, 0, 60, 200, 255) == 64, "%d of 64 pixels green", countWhere(&t, 0, 60, 200, 255));
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
     mgl_target_destroy(&t);
 }

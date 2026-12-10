@@ -429,6 +429,35 @@ static bool bufferShadowable(Program *p)
 @implementation MGLGsBatchItem
 @end
 
+// The indices a geometry draw built from an element buffer's range, kept for
+// later draws of the same range while the CPU leaves the buffer alone. The
+// kernel and the capture only read them.
+@interface MGLGsIndexList : NSObject
+{
+@public
+    // what they were built from
+    uint64_t uid;
+    uint32_t version;
+    size_t offset;
+    GLsizei count;
+    GLenum type, mode;
+    bool restarts, provoking_first;
+    uint32_t restart;
+    // what was built
+    id<MTLBuffer> indices, named;
+    NSUInteger named_count, bytes;
+    GLuint low_index, top_index, prims;
+    GLint stride;
+}
+@end
+
+@implementation MGLGsIndexList
+@end
+
+// the most index lists kept, and the most bytes they hold between them
+#define MGL_GS_INDEX_LISTS_KEPT 32
+#define MGL_GS_INDEX_BYTES_KEPT ((NSUInteger)64 << 20)
+
 // the buffer slot senders run for every slot a binder looks at, so they are
 // called directly rather than through objc_msgSend
 @interface MGLRenderer ()
@@ -568,6 +597,9 @@ static bool bufferShadowable(Program *p)
     // the same for lines wider than a pixel, drawn as triangles; nil unless the output is lines
     id<MTLRenderPipelineState>  _gsDrawWidePipeline;
     NSString *_gsPipelineKey;
+    // geometry draws' index lists, most recently used first
+    NSMutableArray<MGLGsIndexList *> *_gsIndexLists;
+    NSUInteger _gsIndexBytes;
     // the geometry draws of one multi-draw run their kernels in one compute
     // pass and draw in one render pass, instead of a pass break each
     bool _gsBatching;
@@ -583,9 +615,13 @@ static bool bufferShadowable(Program *p)
     // nothing: one only uniform blocks read, one storage and counter blocks
     // may write
     Buffer *_standInBuffers[2];
-    // stand-ins of short storage blocks to copy back: @[scratch, offset,
-    // buffer, offset, length] (shortBlock, copyBackShortStorage)
+    // stand-ins of short storage blocks bound to the open encoder, to copy
+    // back when it ends (shortBlock, copyBackShortStorage)
     NSMutableArray *_shortStorageBacks;
+    // this draw's or dispatch's stand-ins, filled on the GPU before it
+    // (prepareShortStorage), and the kernels that fill and put them back
+    NSMutableArray *_shortStandIns;
+    id<MTLComputePipelineState> _shortFill, _shortBack;
     // every sparse texture takes its pages from here
     id<MTLHeap> _sparseHeap;
     id<MTLSamplerState> _incompleteSampler;
@@ -1321,6 +1357,7 @@ static inline int mglDebugCompute(void)
         if (buffer)
             ctx->stats.buffers_made++;
         ptr->data.mtl_data = (void *)CFBridgingRetain(buffer);
+        ptr->data.mtl_length = buffer ? buffer.length : 0;
     }
     else
     {
@@ -1364,6 +1401,7 @@ static inline int mglDebugCompute(void)
         }
 
         ptr->data.mtl_data = (void *)CFBridgingRetain(buffer);
+        ptr->data.mtl_length = buffer.length;
     }
 }
 
@@ -1398,6 +1436,7 @@ static inline int mglDebugCompute(void)
         if (b->data.mtl_data)
             CFBridgingRelease(b->data.mtl_data);
         b->data.mtl_data = (void *)CFBridgingRetain(m);
+        b->data.mtl_length = m ? m.length : 0;
         b->size = (GLsizeiptr)len;
         b->data.dirty_bits = 0;
         b->data.bind_serial = mglNextBindSerial();
@@ -1445,10 +1484,11 @@ static inline int mglDebugCompute(void)
 // writes past the end (§6.4, §7.6.3), so the block gets what the buffer holds
 // from the bound offset, then zeros: map->need bytes in pad when they fit in
 // 4096, else in the command buffer's arena (*arena, *at). A storage block
-// always goes in the arena, since the shader may write it, and what it writes
-// into the bytes the buffer has is copied back when the pass or dispatch
-// ends (copyBackShortStorage). Returns NULL when the block fits, or is
-// neither kind of block.
+// reads a stand-in prepareShortStorage filled on the GPU just before this
+// draw or dispatch, and what the shader changes in the bytes the buffer has
+// goes back when its encoder ends (copyBackShortStorage), which is before
+// anything after it runs. Returns NULL when the block fits, or is neither
+// kind of block.
 - (const void *) shortBlock: (const BufferMap *) map buffer: (Buffer *) ptr pad: (GLubyte *) pad
                       arena: (id<MTLBuffer> __strong *) arena at: (NSUInteger *) at
 {
@@ -1456,8 +1496,7 @@ static inline int mglDebugCompute(void)
         (map->gl_buffer_type != _UNIFORM_BUFFER && map->gl_buffer_type != _SHADER_STORAGE_BUFFER))
         return NULL;
 
-    id<MTLBuffer> mtl = (__bridge id<MTLBuffer>)ptr->data.mtl_data;
-    size_t have = mtl ? mtl.length : (size_t)MAX(ptr->size, 0);
+    size_t have = ptr->data.mtl_data ? ptr->data.mtl_length : (size_t)MAX(ptr->size, 0);
     size_t off = (size_t)MAX(map->offset, 0);
     size_t avail = off < have ? have - off : 0;
 
@@ -1465,6 +1504,28 @@ static inline int mglDebugCompute(void)
         return NULL;
 
     bool storage = map->gl_buffer_type == _SHADER_STORAGE_BUFFER;
+
+    if (storage)
+    {
+        NSMutableDictionary *e = [self shortStandInFor: ptr offset: off need: map->need];
+
+        if (e)
+        {
+            *arena = e[@"chunk"];
+            *at = [e[@"at"] unsignedIntegerValue];
+            if (!map->read_only && e[@"snap"] && ![_shortStorageBacks containsObject: e])
+            {
+                if (_shortStorageBacks == nil)
+                    _shortStorageBacks = [NSMutableArray array];
+                [_shortStorageBacks addObject: e];
+            }
+            return (const GLubyte *)(*arena).contents + *at;
+        }
+    }
+
+    // a uniform block, or a storage block prepareShortStorage did not see:
+    // filled from what the CPU has now
+    id<MTLBuffer> mtl = (__bridge id<MTLBuffer>)ptr->data.mtl_data;
     // the bytes that are the buffer's to GL
     size_t gl_size = (size_t)MAX(ptr->size, 0);
 
@@ -1497,31 +1558,254 @@ static inline int mglDebugCompute(void)
 
     if (storage && !map->read_only && avail && mtl)
     {
-        if (_shortStorageBacks == nil)
-            _shortStorageBacks = [NSMutableArray array];
-        [_shortStorageBacks addObject: @[ *arena, @(*at), mtl, @(off), @(avail) ]];
+        id<MTLBuffer> snap = nil;
+        NSUInteger snap_at = 0;
+        GLubyte *start = [self arenaTake: avail buffer: &snap offset: &snap_at];
+
+        if (start)
+        {
+            memcpy(start, out, avail);
+            if (_shortStorageBacks == nil)
+                _shortStorageBacks = [NSMutableArray array];
+            [_shortStorageBacks addObject: [@{ @"chunk": *arena, @"at": @(*at), @"snap": snap, @"snap_at": @(snap_at),
+                                               @"dst": mtl, @"off": @(off), @"avail": @(avail) } mutableCopy]];
+        }
     }
 
     return out;
 }
 
-// What shaders wrote into the stand-ins of short storage blocks, put back into
-// the bytes their buffers have, once the pass or dispatch that wrote it ends
+static const char *mgl_short_storage_msl =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void mglShortFill(device const uchar *src [[buffer(0)]], device uchar *stand_in [[buffer(1)]],\n"
+    "                         device uchar *snap [[buffer(2)]], constant uint &n [[buffer(3)]],\n"
+    "                         uint i [[thread_position_in_grid]]) {\n"
+    "    if (i < n) { uchar v = src[i]; stand_in[i] = v; snap[i] = v; }\n"
+    "}\n"
+    "kernel void mglShortBack(device const uchar *stand_in [[buffer(0)]], device const uchar *snap [[buffer(1)]],\n"
+    "                         device uchar *dst [[buffer(2)]], constant uint &n [[buffer(3)]],\n"
+    "                         uint i [[thread_position_in_grid]]) {\n"
+    "    if (i < n && stand_in[i] != snap[i]) dst[i] = stand_in[i];\n"
+    "}\n";
+
+- (bool) shortStoragePipelines
+{
+    if (_shortFill && _shortBack)
+        return true;
+
+    NSError *err = nil;
+    id<MTLLibrary> lib = [_device newLibraryWithSource: @(mgl_short_storage_msl) options: nil error: &err];
+    id<MTLFunction> fill = [lib newFunctionWithName: @"mglShortFill"], back = [lib newFunctionWithName: @"mglShortBack"];
+
+    if (fill && back)
+    {
+        _shortFill = [_device newComputePipelineStateWithFunction: fill error: &err];
+        _shortBack = [_device newComputePipelineStateWithFunction: back error: &err];
+    }
+    if (_shortFill == nil || _shortBack == nil)
+    {
+        MGL_NSERR(@"MGL ERROR: the short storage block kernels did not build: %@", err);
+        _shortFill = _shortBack = nil;
+        return false;
+    }
+
+    return true;
+}
+
+static void runBytes(id<MTLComputeCommandEncoder> enc, NSUInteger n)
+{
+    NSUInteger w = 64;
+
+    [enc dispatchThreadgroups: MTLSizeMake((n + w - 1) / w, 1, 1) threadsPerThreadgroup: MTLSizeMake(w, 1, 1)];
+}
+
+// this draw's or dispatch's stand-in for need bytes of buf from off
+- (NSMutableDictionary *) shortStandInFor: (Buffer *) buf offset: (size_t) off need: (size_t) need
+{
+    for (NSMutableDictionary *e in _shortStandIns)
+        if ([e[@"buf"] pointerValue] == buf && [e[@"off"] unsignedLongValue] == off &&
+            [e[@"need"] unsignedLongValue] >= need)
+            return e;
+
+    return nil;
+}
+
+// A storage block bound to fewer bytes than it declares reads and writes a
+// stand-in, and the bytes the buffer has are the buffer's, in command order
+// (GL 4.6 7.13.2; 6.4 leaves only those past the end undefined). So before
+// the next draw or dispatch the open encoder ends, which puts back what the
+// last one changed; and each stand-in this one binds is filled on the GPU,
+// after everything before it and before it. A program with no storage
+// blocks pays one comparison.
+- (void) prepareShortStorage: (bool) compute
+{
+    if (_shortStorageBacks.count)
+        [self idleCommandBuffer];
+    _shortStandIns = nil;
+
+    Program *p = ctx->state.program;
+
+    if (p == NULL || p->resources.count[MGL_RES_STORAGE_BLOCK] == 0)
+        return;
+
+    BufferBaseTarget *bound = ctx->state.buffer_base[_SHADER_STORAGE_BUFFER].buffers;
+    NSMutableArray *found = nil;
+
+    for (int stage = 0; stage < _MAX_SHADER_TYPES; stage++)
+    {
+        SpirvResourceList *list;
+
+        if ((stage == _COMPUTE_SHADER) != compute)
+            continue;
+        list = &p->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_STORAGE_BUFFER];
+
+        for (GLuint i = 0; i < list->count; i++)
+        {
+            SpirvResource *res = &list->list[i];
+            size_t need = res->fixed_size > 0 ? (size_t)res->fixed_size : res->block_size > 0 ? (size_t)res->block_size : 0;
+            bool per_element = res->array_size >= 1 && res->element_binding;
+            GLint instances = per_element ? res->array_size : 1;
+
+            if (res->msl_guess || need == 0)
+                continue;
+
+            GLuint binding = (GLuint)[self getProgramBinding: stage type: SPVC_RESOURCE_TYPE_STORAGE_BUFFER index: (int)i];
+
+            for (GLint e = 0; e < instances; e++)
+            {
+                GLuint b = per_element ? res->element_binding[e] : binding;
+                Buffer *buf = b < MAX_BUFFER_BASE_BINDINGS ? bound[b].buf : NULL;
+                size_t off, have, gl_size, avail;
+
+                if (buf == NULL)
+                    continue;
+                off = (size_t)MAX(bound[b].offset, 0);
+                gl_size = (size_t)MAX(buf->size, 0);
+                have = buf->data.mtl_data ? buf->data.mtl_length : gl_size;
+                if (off < have && have - off >= need)
+                    continue;
+
+                // the stand-in is filled from the Metal buffer, which a small
+                // buffer only gets when something needs one: and with it the
+                // block may fit after all
+                if (buf->data.mtl_data == NULL)
+                {
+                    if (![self processBuffer: buf])
+                        continue;
+                    have = buf->data.mtl_length;
+                    if (off < have && have - off >= need)
+                        continue;
+                }
+                avail = off < gl_size ? gl_size - off : 0;
+
+                NSMutableDictionary *hit = nil;
+
+                for (NSMutableDictionary *f in found)
+                    if ([f[@"buf"] pointerValue] == buf && [f[@"off"] unsignedLongValue] == off)
+                        hit = f;
+                if (hit == nil)
+                {
+                    if (found == nil)
+                        found = [NSMutableArray array];
+                    hit = [@{ @"buf": [NSValue valueWithPointer: buf], @"off": @(off), @"need": @(need),
+                              @"avail": @(avail), @"writes": @(!res->read_only) } mutableCopy];
+                    [found addObject: hit];
+                }
+                if (need > [hit[@"need"] unsignedLongValue])
+                    hit[@"need"] = @(need);
+                if (!res->read_only)
+                    hit[@"writes"] = @YES;
+            }
+        }
+    }
+
+    if (found == nil || ![self shortStoragePipelines])
+        return;
+
+    id<MTLComputeCommandEncoder> enc = nil;
+
+    for (NSMutableDictionary *e in found)
+    {
+        Buffer *buf = (Buffer *)[e[@"buf"] pointerValue];
+        size_t need = [e[@"need"] unsignedLongValue], avail = [e[@"avail"] unsignedLongValue];
+        id<MTLBuffer> chunk = nil, snap = nil, dst = (__bridge id<MTLBuffer>)buf->data.mtl_data;
+        NSUInteger at = 0, snap_at = 0;
+        GLubyte *out = [self arenaTake: need buffer: &chunk offset: &at];
+
+        if (out == NULL || dst == nil)
+            continue;
+        if (avail > need)
+            avail = need;
+        // past the end of the buffer reads zeros
+        memset(out + avail, 0, need - avail);
+        e[@"chunk"] = chunk;
+        e[@"at"] = @(at);
+        e[@"dst"] = dst;
+        e[@"avail"] = @(avail);
+
+        if (avail)
+        {
+            // what the stand-in started as, to put back only what the shader
+            // changed: a write through another binding of the buffer stays
+            if ([e[@"writes"] boolValue] && [self arenaTake: avail buffer: &snap offset: &snap_at] != NULL)
+            {
+                e[@"snap"] = snap;
+                e[@"snap_at"] = @(snap_at);
+            }
+
+            // the open encoder ends here, so this runs after the work before
+            if (enc == nil)
+            {
+                enc = [self newComputeEncoderLeavingClears];
+                [enc setComputePipelineState: _shortFill];
+            }
+            uint32_t n = (uint32_t)avail;
+
+            [enc setBuffer: dst offset: [e[@"off"] unsignedLongValue] atIndex: 0];
+            [enc setBuffer: chunk offset: at atIndex: 1];
+            [enc setBuffer: snap ? snap : chunk offset: snap ? snap_at : at atIndex: 2];
+            [enc setBytes: &n length: sizeof n atIndex: 3];
+            runBytes(enc, avail);
+        }
+
+        if (_shortStandIns == nil)
+            _shortStandIns = [NSMutableArray array];
+        [_shortStandIns addObject: e];
+    }
+
+    [enc endEncoding];
+}
+
+// What shaders changed in the stand-ins of short storage blocks, put back into
+// the bytes their buffers have, once the encoder that ran them ends: before
+// anything recorded after it. Bytes the stand-in still holds as it started
+// are left alone, so a write through another binding of the buffer stays.
 - (void) copyBackShortStorage
 {
     if (_shortStorageBacks.count == 0)
         return;
 
     NSArray *backs = _shortStorageBacks;
-    id<MTLBlitCommandEncoder> blit;
+    id<MTLComputeCommandEncoder> enc;
 
     _shortStorageBacks = nil;
-    blit = [[self idleCommandBuffer] blitCommandEncoder];
-    for (NSArray *b in backs)
-        [blit copyFromBuffer: b[0] sourceOffset: [b[1] unsignedIntegerValue]
-                    toBuffer: b[2] destinationOffset: [b[3] unsignedIntegerValue]
-                        size: [b[4] unsignedIntegerValue]];
-    [blit endEncoding];
+    if (![self shortStoragePipelines])
+        return;
+
+    enc = [self newComputeEncoderLeavingClears];
+    [enc setComputePipelineState: _shortBack];
+    for (NSDictionary *b in backs)
+    {
+        uint32_t n = (uint32_t)[b[@"avail"] unsignedLongValue];
+
+        [enc setBuffer: b[@"chunk"] offset: [b[@"at"] unsignedIntegerValue] atIndex: 0];
+        [enc setBuffer: b[@"snap"] offset: [b[@"snap_at"] unsignedIntegerValue] atIndex: 1];
+        [enc setBuffer: b[@"dst"] offset: [b[@"off"] unsignedIntegerValue] atIndex: 2];
+        [enc setBytes: &n length: sizeof n atIndex: 3];
+        runBytes(enc, n);
+    }
+    [enc endEncoding];
 }
 
 - (bool) mapGLBuffersToMTLBufferMap:(BufferMapList *)buffer_map stage: (int) stage
@@ -11071,7 +11355,15 @@ static MTLTessellationPartitionMode mtlPartitionForSpv(GLuint mode);
 
     draw.label = @"GS Draw";
     draw.vertexFunction = pfn ? [self clipVariant: &program->gs_passthrough] : pfn;
-    draw.fragmentFunction = [self fragmentFor: program plain: ffn];
+    // GL_SAMPLE_SHADING runs the fragment stage per sample here as on any
+    // other draw
+    if (ffn && ctx->state.caps.sample_shading &&
+        ctx->state.var.min_sample_shading * (GLfloat)mglDrawFramebufferSamples(ctx) > 1.0f &&
+        mglBuildSampleRateFragment(ctx, program) &&
+        [self buildStageFunction: &program->fs_sample_rate] && program->fs_sample_rate.mtl_function)
+        draw.fragmentFunction = (__bridge id<MTLFunction>)(program->fs_sample_rate.mtl_function);
+    else
+        draw.fragmentFunction = [self fragmentFor: program plain: ffn];
     draw.vertexDescriptor = nil;
     draw.inputPrimitiveTopology = gsOutputTopologyClass(program->geom.out_primitive);
 
@@ -11734,6 +12026,60 @@ static const char *mgl_gs_capture_msl =
 
         uint32_t restart = 0;
         bool restarts = restartIndexFor(ctx, elem, &restart);
+        bool provoking_first = program->geom.strip_provoking_first;
+        // only the CPU's writes move version; a buffer the GPU writes, or one
+        // the application writes through a mapping, could change unseen
+        bool keep = eb->uid != 0 && !eb->data.gpu_written && !eb->mapped && eb != ctx->state.client_indices &&
+                    !(eb->storage_flags & (GL_MAP_PERSISTENT_BIT | GL_CLIENT_STORAGE_BIT));
+
+        if (keep)
+        {
+            NSUInteger n = _gsIndexLists.count, at = 0;
+            MGLGsIndexList *l = nil;
+
+            for (; at < n; at++)
+            {
+                MGLGsIndexList *c = _gsIndexLists[at];
+
+                if (c->uid == eb->uid && c->version == eb->data.version && c->offset == _gsElementOffset &&
+                    c->count == count && c->type == _gsElementType && c->mode == mode &&
+                    c->restarts == restarts && (!restarts || c->restart == restart) &&
+                    c->provoking_first == provoking_first)
+                {
+                    l = c;
+                    break;
+                }
+            }
+
+            if (l)
+            {
+                gs_indices = l->indices;
+                named = l->named;
+                named_count = l->named_count;
+                low_index = l->low_index;
+                top_index = l->top_index;
+                prims = l->prims;
+                stride = l->stride;
+                cap_first = first + (GLint)low_index;
+
+                if (at > 0)
+                {
+                    [_gsIndexLists removeObjectAtIndex: at];
+                    [_gsIndexLists insertObject: l atIndex: 0];
+                }
+            }
+        }
+    }
+
+    if (indexed && !tess && gs_indices == nil)
+    {
+        Buffer *eb = getElementBuffer(ctx);
+        size_t elem = _gsElementType == GL_UNSIGNED_BYTE ? 1 : _gsElementType == GL_UNSIGNED_SHORT ? 2 : 4;
+        uint32_t restart = 0;
+        bool restarts = restartIndexFor(ctx, elem, &restart);
+        bool provoking_first = program->geom.strip_provoking_first;
+        bool keep = eb->uid != 0 && !eb->data.gpu_written && !eb->mapped && eb != ctx->state.client_indices &&
+                    !(eb->storage_flags & (GL_MAP_PERSISTENT_BIT | GL_CLIENT_STORAGE_BIT));
         // room to split the list at its restarts, should it hold any
         NSUInteger room = (NSUInteger)count * (restarts ? 1 + MGL_GS_SPLIT_PER_INDEX : 1);
 
@@ -11790,6 +12136,7 @@ static const char *mgl_gs_capture_msl =
                 }
             }
 
+        ctx->stats.gs_index_lists++;
         named = [_scratchPool bufferOfLength: named_count * 4 forCommandBuffer: _currentCommandBuffer];
 
         if (named == nil)
@@ -11826,6 +12173,61 @@ static const char *mgl_gs_capture_msl =
 
             if (prims == 0)
                 return true;
+        }
+
+        // kept in buffers of their own, which no later draw's scratch reuses
+        NSUInteger used = (restarted ? (NSUInteger)prims * (NSUInteger)stride : (NSUInteger)count) * 4;
+
+        if (keep && used + named_count * 4 <= MGL_GS_INDEX_BYTES_KEPT / 4)
+        {
+            MGLGsIndexList *l = [MGLGsIndexList new];
+
+            l->indices = [_device newBufferWithBytes: to length: used options: MTLResourceStorageModeShared];
+            l->named = [_device newBufferWithBytes: named.contents length: named_count * 4
+                                           options: MTLResourceStorageModeShared];
+
+            if (l->indices && l->named)
+            {
+                l->uid = eb->uid;
+                l->version = eb->data.version;
+                l->offset = _gsElementOffset;
+                l->count = count;
+                l->type = _gsElementType;
+                l->mode = mode;
+                l->restarts = restarts;
+                l->restart = restart;
+                l->provoking_first = provoking_first;
+                l->named_count = named_count;
+                l->bytes = used + named_count * 4;
+                l->low_index = low_index;
+                l->top_index = top_index;
+                l->prims = prims;
+                l->stride = stride;
+
+                if (_gsIndexLists == nil)
+                    _gsIndexLists = [NSMutableArray new];
+
+                // a list of the same range and an older version is no use now
+                for (NSUInteger k = _gsIndexLists.count; k-- > 0;)
+                {
+                    MGLGsIndexList *o = _gsIndexLists[k];
+
+                    if (o->uid == l->uid && o->version != l->version)
+                    {
+                        _gsIndexBytes -= o->bytes;
+                        [_gsIndexLists removeObjectAtIndex: k];
+                    }
+                }
+
+                [_gsIndexLists insertObject: l atIndex: 0];
+                _gsIndexBytes += l->bytes;
+
+                while (_gsIndexLists.count > MGL_GS_INDEX_LISTS_KEPT || _gsIndexBytes > MGL_GS_INDEX_BYTES_KEPT)
+                {
+                    _gsIndexBytes -= _gsIndexLists.lastObject->bytes;
+                    [_gsIndexLists removeLastObject];
+                }
+            }
         }
     }
 
@@ -15106,6 +15508,7 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         ctx->gpu_epoch++;
         ctx->work_since_commit++;
         [self prepareImageShadows];
+        [self prepareShortStorage: false];
     }
 
     // REMOVED: Thread synchronization was causing deadlocks
@@ -16110,6 +16513,7 @@ static void allowFormatViews(GLMContext glm_ctx, Texture *tex, MTLPixelFormat at
     ctx->gpu_epoch++;
     ctx->work_since_commit++;
     [self prepareImageShadows];
+    [self prepareShortStorage: true];
     id <MTLComputeCommandEncoder> computeCommandEncoder = [self liveComputeEncoder];
 
     if (!computeCommandEncoder)
@@ -16293,6 +16697,7 @@ void mtlMemoryBarrier(GLMContext glm_ctx, GLbitfield barriers)
     ctx->gpu_epoch++;
     ctx->work_since_commit++;
     [self prepareImageShadows];
+    [self prepareShortStorage: true];
     id <MTLComputeCommandEncoder> computeCommandEncoder = [self liveComputeEncoder];
 
     if (!computeCommandEncoder)
@@ -16673,8 +17078,12 @@ bool mtlBindProgram(GLMContext glm_ctx, Program *ptr)
     for (int i = 0; i < 20000 && __atomic_load_n(&_handlersInFlight, __ATOMIC_ACQUIRE) > 0; i++)
         usleep(100);
 
-    // a handler still to run after a hang reads this, not the freed context
-    __atomic_store_n(&ctx, NULL, __ATOMIC_RELEASE);
+    // a handler still to run after a hang reads this, not the freed context;
+    // a recovery reset running now (on another thread) finishes first, and
+    // one that runs later sees no context
+    @synchronized (self) {
+        __atomic_store_n(&ctx, NULL, __ATOMIC_RELEASE);
+    }
 }
 
 void mtlContextGone(void *obj)
@@ -18028,6 +18437,7 @@ static NSNumber *poolKey(NSUInteger length, MTLResourceOptions options)
     [self retireBuffer: old];
     CFBridgingRelease(ptr->data.mtl_data);
     ptr->data.mtl_data = (void *)CFBridgingRetain(fresh);
+    ptr->data.mtl_length = fresh.length;
     ptr->data.buffer_data = (vm_address_t)fresh.contents;
 
     // the map holds the GL buffer, not the Metal one, so only the binders need
@@ -18069,6 +18479,7 @@ static NSUInteger orphanLength(size_t size)
     [self retireBuffer: old];
     CFBridgingRelease(ptr->data.mtl_data);
     ptr->data.mtl_data = (void *)CFBridgingRetain(fresh);
+    ptr->data.mtl_length = fresh.length;
     ptr->data.buffer_data = (vm_address_t)fresh.contents;
     ptr->data.buffer_size = fresh.length;
     return true;
@@ -19768,13 +20179,11 @@ static bool indirectListRestarts(GLMContext ctx, GLenum mode, GLenum type)
         return false;
 
     Buffer *eb = getElementBuffer(ctx);
-    size_t elem = type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
 
     if (eb == NULL || eb->size <= 0)
         return false;
 
-    return primitive_mode_needs_expand_ctx(ctx, mode, (GLsizei)MIN((size_t)eb->size / elem, (size_t)INT32_MAX),
-                                           type, 0);
+    return primitive_buffer_holds_restart(ctx, type);
 }
 
 // The indirect draws record through the direct ones, which set up the capture
@@ -20313,11 +20722,11 @@ void mtlDrawElementsInstancedBaseVertex(GLMContext glm_ctx, GLenum mode, GLsizei
 
     MTL_CHECK_RETURN_FALSE(buf, GL_INVALID_OPERATION);
     MTL_CHECK_RETURN_FALSE(offset + size <= (size_t)buf->size, GL_INVALID_OPERATION);
-
-    if (buf->data.mtl_data)
-        [self flushCommandBuffer: true];
-
     MTL_CHECK_RETURN_FALSE(buf->data.buffer_data, GL_INVALID_OPERATION);
+
+    // the CPU's copy holds what the CPU wrote; only GPU writes still to land
+    // are waited for
+    mglBufferCPUReadRange(ctx, buf, offset, offset + size);
 
     memcpy(out, (const uint8_t *)buf->data.buffer_data + offset, size);
 
@@ -21941,10 +22350,13 @@ static CGFloat viewScale(NSView *view)
                 // Force more aggressive recovery for AGX driver
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [NSThread sleepForTimeInterval:0.2]; // Brief pause for AGX driver
-                    // the context may have gone meanwhile
-                    if (__atomic_load_n(&blockSelf->ctx, __ATOMIC_ACQUIRE) == NULL)
-                        return;
-                    [blockSelf resetMetalState];
+                    // the context may have gone meanwhile, or be going on
+                    // another thread: contextGone clears it under this lock
+                    @synchronized (blockSelf) {
+                        if (__atomic_load_n(&blockSelf->ctx, __ATOMIC_ACQUIRE) == NULL)
+                            return;
+                        [blockSelf resetMetalState];
+                    }
                 });
             }
         } else {
@@ -21977,9 +22389,11 @@ static CGFloat viewScale(NSView *view)
             [[exception name] containsString:@"GPU"]) {
             MGL_NSINFO(@"MGL AGX RECOVERY: Immediate reset due to commit exception");
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (__atomic_load_n(&blockSelf->ctx, __ATOMIC_ACQUIRE) == NULL)
-                    return;
-                [blockSelf resetMetalState];
+                @synchronized (blockSelf) {
+                    if (__atomic_load_n(&blockSelf->ctx, __ATOMIC_ACQUIRE) == NULL)
+                        return;
+                    [blockSelf resetMetalState];
+                }
             });
         }
     }

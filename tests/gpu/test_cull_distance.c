@@ -1441,3 +1441,304 @@ GPU_TEST(cull_distance, a_culled_strip_takes_flat_values_from_the_same_vertex)
     glDeleteVertexArrays(1, &vao);
     mgl_target_destroy(&t);
 }
+
+// GL 4.6 section 7.3: only CreateProgram makes a program name. The program
+// MGL draws a culling program's draws with is its own: no name of the share
+// group's finds it, a name the application let go of stays free, and deleting
+// that stale name again is the INVALID_VALUE it always was, not the end of
+// the program the next draw runs.
+GPU_TEST(cull_distance, a_culled_draw_takes_no_name)
+{
+    char log[2048] = "";
+    GLuint prog = mgl_build_program(VS, FS, log, sizeof log);
+    GLuint stale = glCreateProgram();
+    MGLTestTarget t;
+    GLuint vao, vbo = 0;
+    int extra = 0, extra_shaders = 0;
+    GLboolean was_program[256], was_shader[256];
+
+    CHECK_MSG(prog, "link: %s", log);
+    glDeleteProgram(stale);
+    if (!prog || !mgl_target_create(&t, 32, 32, GL_RGBA8, 0))
+        return;
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 32, 32);
+    vao = triangleWithDistances(&vbo, -1.0f, 1.0f, 1.0f);
+    glUseProgram(prog);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // what other tests left behind is theirs
+    for (GLuint n = 1; n < 256; n++)
+    {
+        was_program[n] = glIsProgram(n);
+        was_shader[n] = glIsShader(n);
+    }
+
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_MSG(greenPixels(&t) == 32 * 32, "the culled draw drew %d of %d", greenPixels(&t), 32 * 32);
+
+    for (GLuint n = 1; n < 256; n++)
+    {
+        extra += glIsProgram(n) && !was_program[n];
+        extra_shaders += glIsShader(n) && !was_shader[n];
+    }
+
+    CHECK_MSG(extra == 0, "%d program names the application never made are programs", extra);
+    CHECK_MSG(extra_shaders == 0, "%d shader names the application does not hold are shaders", extra_shaders);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(stale);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_VALUE);
+
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_MSG(greenPixels(&t) == 32 * 32, "after the stale name was deleted again the draw drew %d of %d",
+              greenPixels(&t), 32 * 32);
+
+    // names handed out from here on are the application's alone: making and
+    // deleting a few leaves the culled draw as it was
+    for (int k = 0; k < 4; k++)
+    {
+        GLuint again = glCreateProgram(), sh = glCreateShader(GL_VERTEX_SHADER);
+
+        glDeleteShader(sh);
+        glDeleteProgram(again);
+        CHECK_MSG(!glIsProgram(again) && !glIsShader(sh), "names %u and %u outlived their delete", again, sh);
+    }
+
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_MSG(greenPixels(&t) == 32 * 32, "after names were made and deleted the draw drew %d of %d",
+              greenPixels(&t), 32 * 32);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+static GLuint shaderFrom(GLenum type, const char *src)
+{
+    GLuint sh = glCreateShader(type);
+
+    glShaderSource(sh, 1, &src, NULL);
+    glCompileShader(sh);
+    return sh;
+}
+
+// The program a culled draw runs is made from what the application's program
+// was linked from, and holds none of its shader objects (GL 4.6 sections 7.3
+// and 7.1): a shader recompiled after the link changes nothing until the next
+// one, and a shader deleted and detached is gone.
+GPU_TEST(cull_distance, a_culled_draw_holds_no_shader_of_the_application)
+{
+    static const char *vs_green =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "layout(location = 1) in float d;\n"
+        "out vec4 c;\n"
+        "out float gl_CullDistance[1];\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); c = vec4(0, 1, 0, 1); gl_CullDistance[0] = d; }\n";
+    static const char *vs_red =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "layout(location = 1) in float d;\n"
+        "out vec4 c;\n"
+        "out float gl_CullDistance[1];\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); c = vec4(1, 0, 0, 1); gl_CullDistance[0] = d; }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "in vec4 c;\n"
+        "out vec4 o;\n"
+        "void main() { o = c; }\n";
+    GLuint vs = shaderFrom(GL_VERTEX_SHADER, vs_green);
+    GLuint f = shaderFrom(GL_FRAGMENT_SHADER, fs), prog = glCreateProgram();
+    GLint ok = GL_FALSE;
+    int green;
+
+    glAttachShader(prog, vs);
+    glAttachShader(prog, f);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK(ok == GL_TRUE);
+    if (!ok)
+        return;
+
+    // the vertex stage's main recompiled red, and not linked again
+    glShaderSource(vs, 1, &vs_red, NULL);
+    glCompileShader(vs);
+
+    green = drawWithDistances(prog, -1.0f, 1.0f, 1.0f);
+    CHECK_MSG(green == 32 * 32, "one corner culled drew %d green of %d: not the linked stage", green, 32 * 32);
+    green = drawWithDistances(prog, -1.0f, -1.0f, -1.0f);
+    CHECK_MSG(green == 0, "every corner culled drew %d", green);
+
+    glDeleteShader(vs);
+    glDetachShader(prog, vs);
+    CHECK_MSG(!glIsShader(vs), "deleted and detached, glIsShader says %d", glIsShader(vs));
+
+    green = drawWithDistances(prog, -1.0f, 1.0f, 1.0f);
+    CHECK_MSG(green == 32 * 32, "with its shaders gone the program drew %d green of %d", green, 32 * 32);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteShader(f);
+    glDeleteProgram(prog);
+}
+
+// What a culled draw runs is what the link made (GL 4.6 section 7.3): varyings
+// named for recording after the link wait for the next one, and so does a
+// source given to a shader and not compiled before the link.
+GPU_TEST(cull_distance, a_culled_draw_runs_what_was_linked)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "layout(location = 1) in float d;\n"
+        "out float gl_CullDistance[1];\n"
+        "out float rec;\n"
+        "out float other;\n"
+        "out vec4 c;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); gl_CullDistance[0] = d; rec = 7.0; other = 9.0;\n"
+        "              c = vec4(0, 1, 0, 1); }\n";
+    static const char *vs_red =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "layout(location = 1) in float d;\n"
+        "out float gl_CullDistance[1];\n"
+        "out float rec;\n"
+        "out float other;\n"
+        "out vec4 c;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); gl_CullDistance[0] = d; rec = 7.0; other = 9.0;\n"
+        "              c = vec4(1, 0, 0, 1); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "in vec4 c;\n"
+        "out vec4 o;\n"
+        "void main() { o = c; }\n";
+    const char *linked[] = { "rec" }, *later[] = { "other" };
+    GLuint v = shaderFrom(GL_VERTEX_SHADER, vs), f = shaderFrom(GL_FRAGMENT_SHADER, fs);
+    GLuint prog = glCreateProgram(), xfb, q, written = 0;
+    GLfloat got[3] = { 0, 0, 0 };
+    GLint ok = GL_FALSE;
+    int green;
+
+    glAttachShader(prog, v);
+    glAttachShader(prog, f);
+    glTransformFeedbackVaryings(prog, 1, linked, GL_INTERLEAVED_ATTRIBS);
+    // given, never compiled: the link takes the stage compiled green
+    glShaderSource(v, 1, &vs_red, NULL);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK(ok == GL_TRUE);
+    if (!ok)
+        return;
+    glTransformFeedbackVaryings(prog, 1, later, GL_INTERLEAVED_ATTRIBS);
+
+    green = drawWithDistances(prog, -1.0f, 1.0f, 1.0f);
+    CHECK_MSG(green == 32 * 32, "one corner culled drew %d green of %d: not the stage compiled", green, 32 * 32);
+
+    MGLTestTarget t;
+    GLuint vao, vbo = 0;
+
+    if (!mgl_target_create(&t, 16, 16, GL_RGBA8, 0))
+        return;
+    mgl_target_bind(&t);
+    glViewport(0, 0, 16, 16);
+    vao = triangleWithDistances(&vbo, -1.0f, 1.0f, 1.0f);
+    glGenBuffers(1, &xfb);
+    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, xfb);
+    glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof got, got, GL_STATIC_READ);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, xfb);
+    glGenQueries(1, &q);
+    glUseProgram(prog);
+    glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, q);
+    glBeginTransformFeedback(GL_TRIANGLES);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glEndTransformFeedback();
+    glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+    glGetQueryObjectuiv(q, GL_QUERY_RESULT, &written);
+    glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof got, got);
+
+    CHECK_MSG(written == 1, "%u primitives recorded, want 1", written);
+    CHECK_MSG(got[0] == 7.0f && got[1] == 7.0f && got[2] == 7.0f,
+              "recorded %g %g %g, want the linked varying's 7 7 7", got[0], got[1], got[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteQueries(1, &q);
+    glDeleteBuffers(1, &xfb);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    mgl_target_destroy(&t);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    glDeleteProgram(prog);
+}
+
+// A culled draw keeps the interface the link made (GLSL 4.60 section 4.4.1):
+// varyings that meet by location under different names, at a component of
+// their own, and outputs the preprocessor chose or spelt through a macro.
+GPU_TEST(cull_distance, a_culled_draw_keeps_the_linked_interface)
+{
+    static const char *vs_located =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "layout(location = 1) in float d;\n"
+        "layout(location = 3) out vec4 vcol;\n"
+        "layout(location = 5, component = 1) out float vg;\n"
+        "out float gl_CullDistance[1];\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); vcol = vec4(0, 0.5, 0, 1); vg = 0.5;\n"
+        "              gl_CullDistance[0] = d; }\n";
+    static const char *fs_located =
+        "#version 460 core\n"
+        "layout(location = 3) in vec4 fcol;\n"
+        "layout(location = 5, component = 1) in float fg;\n"
+        "out vec4 o;\n"
+        "void main() { o = fcol + vec4(0, fg, 0, 0); }\n";
+    static const char *vs_chosen =
+        "#version 460 core\n"
+        "#define USE_A 1\n"
+        "#define VARYING out\n"
+        "layout(location = 0) in vec2 p;\n"
+        "layout(location = 1) in float d;\n"
+        "#if USE_A\n"
+        "out vec4 a;\n"
+        "#else\n"
+        "out vec3 b;\n"
+        "#endif\n"
+        "VARYING vec4 c;\n"
+        "out float gl_CullDistance[1];\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); a = vec4(0, 1, 0, 1); c = vec4(0, 0, 0, 0);\n"
+        "              gl_CullDistance[0] = d; }\n";
+    static const char *fs_chosen =
+        "#version 460 core\n"
+        "in vec4 a;\n"
+        "in vec4 c;\n"
+        "out vec4 o;\n"
+        "void main() { o = a + c; }\n";
+    static const char *const what[2] = { "varyings matched by location", "outputs the preprocessor chose" };
+    const char *vs[2] = { vs_located, vs_chosen }, *fs[2] = { fs_located, fs_chosen };
+
+    for (int k = 0; k < 2; k++)
+    {
+        char log[2048] = "";
+        GLuint prog = mgl_build_program(vs[k], fs[k], log, sizeof log);
+
+        CHECK_MSG(prog, "%s: %s", what[k], log);
+        if (!prog)
+            continue;
+
+        int kept = drawWithDistances(prog, -1.0f, 1.0f, 1.0f);
+        int culled = drawWithDistances(prog, -1.0f, -1.0f, -1.0f);
+
+        CHECK_MSG(kept == 32 * 32, "%s, one corner culled: %d green of %d", what[k], kept, 32 * 32);
+        CHECK_MSG(culled == 0, "%s, every corner culled: %d green", what[k], culled);
+        glDeleteProgram(prog);
+    }
+
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}

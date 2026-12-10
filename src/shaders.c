@@ -402,6 +402,7 @@ void mglFreeShader(GLMContext ctx, Shader *ptr)
     free((void *)ptr->mtl_shader_type_name);
     free((void *)ptr->src);
     free(ptr->pp_src);
+    free(ptr->compiled_src);
     free((void *)ptr->entry_point);
     free(ptr->spirv_binary);
     mglFreeSubroutineInfo(&ptr->subroutines);
@@ -1746,6 +1747,8 @@ static char *rewritePerVertex(const char *src)
 
         PV_PUT(p, (size_t)(w - p));
 
+        size_t from = len;
+
         if (extras == 0 && !block_qualified && !sized && !qualified)
         {
             // nothing the built-in block does not already say
@@ -1798,6 +1801,19 @@ static char *rewritePerVertex(const char *src)
 
             PV_PUT(" ", 1);
             PV_PUT(close, (size_t)(semi + 1 - close));
+        }
+
+        // as many lines as the block took, so the log's line numbers after
+        // it are the application's
+        {
+            size_t had = 0, has = 0;
+
+            for (const char *q = w; q <= semi; q++)
+                had += *q == '\n';
+            for (size_t q = from; q < len; q++)
+                has += out[q] == '\n';
+            for (; has < had; has++)
+                PV_PUT("\n", 1);
         }
 
         p = semi + 1;
@@ -2604,6 +2620,9 @@ static void compileShaderSource(GLMContext ctx, Shader *ptr)
         ptr->log = strdup("shader has no source");
         return;
     }
+
+    free(ptr->compiled_src);
+    ptr->compiled_src = strdup(ptr->src);
 
     // GL 4.6 section 7.1: a shader that will not compile sets COMPILE_STATUS
     // false and fills the info log. It does not raise a GL error.

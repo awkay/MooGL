@@ -222,6 +222,9 @@ Program *findProgram(GLMContext ctx, GLuint program)
 {
     Program *ptr;
 
+    if (ctx->twin_in_hand && ctx->twin_in_hand->name == program)
+        return ctx->twin_in_hand;
+
     ptr = (Program *)searchHashTable(&SHARED(program_table), program);
 
     return ptr;
@@ -300,7 +303,12 @@ void mglFreeProgram(GLMContext ctx, Program *ptr)
     }
 
     for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+    {
         free(ptr->stage_src[s]);
+        free(ptr->stage_pp_src[s]);
+        for (int k = 0; k < MGL_STAGE_EXTRA_UNITS; k++)
+            free(ptr->unit_src[s][k]);
+    }
 
     free(ptr->log);
     ptr->log = NULL;
@@ -321,8 +329,7 @@ void mglFreeProgram(GLMContext ctx, Program *ptr)
         free(buf);
     }
 
-    mglDropWideTwin(ctx, ptr);
-    mglDropCullTwins(ctx, ptr);
+    mglDropTwins(ctx, ptr);
     free(ptr->wide_line_gs);
     ptr->wide_line_gs = NULL;
 
@@ -408,6 +415,12 @@ void mglFreeProgram(GLMContext ctx, Program *ptr)
     ptr->xfb_varyings = NULL;
     ptr->xfb_varying_count = 0;
 
+    for (GLsizei i = 0; i < ptr->linked_xfb_count; i++)
+        free(ptr->linked_xfb_varyings[i]);
+    free(ptr->linked_xfb_varyings);
+    ptr->linked_xfb_varyings = NULL;
+    ptr->linked_xfb_count = 0;
+
     for(int i=0; i<_MAX_SHADER_TYPES; i++)
     {
         mglFreeSubroutineInfo(&ptr->subroutines[i]);
@@ -457,8 +470,13 @@ void mglFreeProgram(GLMContext ctx, Program *ptr)
             sptr->refcount--;
             if (sptr->refcount == 0 && sptr->delete_status)
             {
-                deleteHashElement(&SHARED(shader_table), sptr->name);
-                mglForgetObjectLabel(ctx, GL_SHADER, sptr->name, NULL);
+                // a shader MGL made for a twin left the table when the twin
+                // linked, and its name may be someone else's by now
+                if (findShader(ctx, sptr->name) == sptr)
+                {
+                    deleteHashElement(&SHARED(shader_table), sptr->name);
+                    mglForgetObjectLabel(ctx, GL_SHADER, sptr->name, NULL);
+                }
                 mglFreeShader(ctx, sptr);
             }
         }
@@ -6591,6 +6609,9 @@ static bool perVertexMembers(const char *src, const char *dir, char *out, size_t
 static bool linkedFromSpirv(Program *ptr);
 static void linkProgram(GLMContext ctx, GLuint program);
 
+static bool programInUse(GLMContext ctx, Program *p);
+static void relinkInUse(GLMContext ctx, Program *p);
+
 void mglLinkProgram(GLMContext ctx, GLuint program)
 {
     Program *pptr = findProgram(ctx, program);
@@ -6600,6 +6621,18 @@ void mglLinkProgram(GLMContext ctx, GLuint program)
     if (pptr == NULL)
     {
         linkProgram(ctx, program);
+        return;
+    }
+
+    // the program feedback is recording with cannot be relinked under it
+    ERROR_CHECK_RETURN(!(pptr == ctx->state.program && ctx->state.transform_feedback &&
+                         ctx->state.transform_feedback->active), GL_INVALID_OPERATION);
+
+    // a program in use links on a twin, which keeps its executable if the
+    // link fails (GL 4.6 7.3)
+    if (pptr->executable && programInUse(ctx, pptr))
+    {
+        relinkInUse(ctx, pptr);
         return;
     }
 
@@ -6684,21 +6717,65 @@ static bool programInUse(GLMContext ctx, Program *p)
 }
 
 // GL 4.6 section 7.3: a program in use that fails to relink keeps drawing with
-// the executable it had, and its uniform values. The link rebuilds the program
-// in place, so for a program in use it is first tried on a twin with the same
-// shaders and link-time settings; only a twin that links lets the real one be
-// torn down. Returns false, with the twin's log, when the relink would fail.
-static void linkProgram(GLMContext ctx, GLuint program);
+// the executable it had, and its uniform values. The link rebuilds a program
+// in place, so for a program in use it is done on a twin with the same
+// shaders and link-time settings. A twin that fails leaves the program as it
+// was but for its status and log; one that links gives the program its link,
+// so the work is done once.
+void mglLinkProgram(GLMContext ctx, GLuint program);
 
-static bool relinkWouldLink(GLMContext ctx, Program *p, char **log)
+// What is the program's own rather than its link's: its name and lifetime,
+// what is attached and set for the next link, and what MGL made from it and
+// drops when its link serial moves on. The rest is the link, which the two
+// exchange.
+static void adoptLink(Program *p, Program *twin)
+{
+    Program old = *p;
+
+    *p = *twin;
+    *twin = old;
+
+#define MGL_KEEP(_f_) do { \
+        char t_[sizeof(p->_f_)]; \
+        memcpy(t_, &p->_f_, sizeof(t_)); \
+        memcpy(&p->_f_, &twin->_f_, sizeof(t_)); \
+        memcpy(&twin->_f_, t_, sizeof(t_)); \
+    } while (0)
+    MGL_KEEP(name);
+    MGL_KEEP(refcount);
+    MGL_KEEP(delete_status);
+    MGL_KEEP(shader_slots);
+    MGL_KEEP(also_attached);
+    MGL_KEEP(pipeline_refs);
+    MGL_KEEP(separable);
+    MGL_KEEP(binary_retrievable_hint);
+    MGL_KEEP(xfb_varyings);
+    MGL_KEEP(xfb_varying_count);
+    MGL_KEEP(xfb_buffer_mode);
+    MGL_KEEP(attrib_binds);
+    MGL_KEEP(frag_binds);
+    MGL_KEEP(attrib_bind_count);
+    MGL_KEEP(frag_bind_count);
+    // each context's twins stay with the program; their serials no longer
+    // match the link it now has, so the next draw makes them again
+    MGL_KEEP(twins);
+    MGL_KEEP(wide_line_gs);
+#undef MGL_KEEP
+}
+
+static void relinkInUse(GLMContext ctx, Program *p)
 {
     GLuint name = mglCreateProgram(ctx);
     Program *twin = findProgram(ctx, name);
-    bool ok;
 
-    *log = NULL;
     if (twin == NULL)
-        return true;
+    {
+        p->link_status = GL_FALSE;
+        p->validate_status = GL_FALSE;
+        free(p->log);
+        p->log = strdup("link failed: out of memory");
+        return;
+    }
 
     for (int s = 0; s < _MAX_SHADER_TYPES; s++)
     {
@@ -6715,6 +6792,7 @@ static bool relinkWouldLink(GLMContext ctx, Program *p, char **log)
     }
 
     twin->separable = p->separable;
+    twin->binary_retrievable_hint = p->binary_retrievable_hint;
     // a wide-line copy links with its generated geometry stage (wide_lines.c)
     if (p->wide_line_gs)
         twin->wide_line_gs = strdup(p->wide_line_gs);
@@ -6731,16 +6809,21 @@ static bool relinkWouldLink(GLMContext ctx, Program *p, char **log)
             mglBindFragDataLocationIndexed(ctx, name, p->frag_binds[i].location, p->frag_binds[i].index,
                                            p->frag_binds[i].name);
 
-    linkProgram(ctx, name);
+    mglLinkProgram(ctx, name);
     ctx->error_suppress--;
 
-    ok = twin->link_status == GL_TRUE;
-    if (!ok)
-        *log = twin->log ? strdup(twin->log) : strdup("link failed");
+    if (twin->link_status == GL_TRUE)
+        adoptLink(p, twin);
+    else
+    {
+        p->link_status = GL_FALSE;
+        p->validate_status = GL_FALSE;
+        free(p->log);
+        p->log = twin->log ? strdup(twin->log) : strdup("link failed");
+    }
 
+    // the twin goes, with the old executable when the program took the new one
     mglDeleteProgram(ctx, name);
-
-    return ok;
 }
 
 // Why glslang will not link the program's own shaders together, or NULL if
@@ -6811,24 +6894,6 @@ static void linkProgram(GLMContext ctx, GLuint program)
             return;
     }
 
-    // the checks after this one tear the old executable down first
-    if (pptr->executable && programInUse(ctx, pptr))
-    {
-        char *why = NULL;
-
-        if (!relinkWouldLink(ctx, pptr, &why))
-        {
-            pptr->link_status = GL_FALSE;
-            pptr->validate_status = GL_FALSE;
-            free(pptr->log);
-            pptr->log = why;
-
-            return;
-        }
-
-        free(why);
-    }
-
     pptr->link_status = GL_TRUE;
     pptr->tess_geom_mismatch = GL_FALSE;
     pptr->validate_status = GL_FALSE;
@@ -6859,8 +6924,40 @@ static void linkProgram(GLMContext ctx, GLuint program)
         free(pptr->stage_src[s]);
         pptr->stage_src[s] = NULL;
 
+        free(pptr->stage_pp_src[s]);
+        pptr->stage_pp_src[s] = pptr->shader_slots[s] && pptr->shader_slots[s]->pp_src
+                                ? strdup(pptr->shader_slots[s]->pp_src) : NULL;
+
+        // what was compiled, which is what links
         if (pptr->shader_slots[s] && pptr->shader_slots[s]->src)
-            pptr->stage_src[s] = strdup(pptr->shader_slots[s]->src);
+            pptr->stage_src[s] = strdup(pptr->shader_slots[s]->compiled_src ? pptr->shader_slots[s]->compiled_src
+                                                                             : pptr->shader_slots[s]->src);
+
+        for (int k = 0; k < MGL_STAGE_EXTRA_UNITS; k++)
+        {
+            Shader *unit = pptr->also_attached[s][k];
+
+            free(pptr->unit_src[s][k]);
+            pptr->unit_src[s][k] = unit && unit->src ? strdup(unit->compiled_src ? unit->compiled_src : unit->src)
+                                                     : NULL;
+        }
+    }
+
+    // and the varyings it records, which glTransformFeedbackVaryings changes
+    // only for the next link
+    for (GLsizei i = 0; i < pptr->linked_xfb_count; i++)
+        free(pptr->linked_xfb_varyings[i]);
+    free(pptr->linked_xfb_varyings);
+    pptr->linked_xfb_varyings = NULL;
+    pptr->linked_xfb_count = 0;
+    pptr->linked_xfb_mode = pptr->xfb_buffer_mode;
+
+    if (pptr->xfb_varying_count > 0 &&
+        (pptr->linked_xfb_varyings = calloc((size_t)pptr->xfb_varying_count, sizeof(char *))) != NULL)
+    {
+        pptr->linked_xfb_count = pptr->xfb_varying_count;
+        for (GLsizei i = 0; i < pptr->xfb_varying_count; i++)
+            pptr->linked_xfb_varyings[i] = pptr->xfb_varyings[i] ? strdup(pptr->xfb_varyings[i]) : NULL;
     }
 
     // a compute shader shares its program with no other stage
@@ -7572,6 +7669,8 @@ static GLint matrixColumns(GLenum type)
     }
 }
 
+GLint mglAttribLocationOf(Program *ptr, const GLchar *name);
+
 GLint  mglGetAttribLocation(GLMContext ctx, GLuint program, const GLchar *name)
 {
 	if (isProgram(ctx, program) == GL_FALSE)
@@ -7597,6 +7696,13 @@ GLint  mglGetAttribLocation(GLMContext ctx, GLuint program, const GLchar *name)
 		return -1;
 	}
 
+	return mglAttribLocationOf(ptr, name);
+}
+
+// An attribute's location in the executable the program runs, the one kept
+// after a failed relink; for MGL's own copies of the program (GL 4.6 7.3)
+GLint mglAttribLocationOf(Program *ptr, const GLchar *name)
+{
 	// An array attribute takes one location per element, and GL lets the
 	// caller ask for any of them by index.
 	char base[256];
@@ -8365,7 +8471,12 @@ GLuint mglGetSubroutineIndex(GLMContext ctx, GLuint program, GLenum shadertype, 
     ERROR_CHECK_RETURN_VALUE(pptr, mglProgramNameError(ctx, program), GL_INVALID_INDEX);
     ERROR_CHECK_RETURN_VALUE(name, GL_INVALID_VALUE, GL_INVALID_INDEX);
     ERROR_CHECK_RETURN_VALUE(validShaderType(shadertype), GL_INVALID_ENUM, GL_INVALID_INDEX);
-    ERROR_CHECK_RETURN_VALUE(pptr->link_status == GL_TRUE, GL_INVALID_OPERATION, GL_INVALID_INDEX);
+
+    // GetProgramResourceIndex, which it is (GL 4.6 7.10), raises no error
+    // for a failed link (7.3.1): nothing is found, though an executable from
+    // before may still run
+    if (pptr->link_status != GL_TRUE)
+        return GL_INVALID_INDEX;
 
     si = stageSubroutines(pptr, shadertype);
 
@@ -9023,7 +9134,8 @@ static GLint piqFind(Program *p, GLenum iface, const char *name)
 
         if (stage && !is_uniform)
         {
-            SubroutineInfo *si = stageSubroutines(p, stage);
+            // the kept executable's subroutines are not this link's (7.3.1)
+            SubroutineInfo *si = p->link_status == GL_TRUE ? stageSubroutines(p, stage) : NULL;
 
             for (GLuint i = 0; si && i < si->fn_count; i++)
                 if (si->fn_names[i] && !strcmp(si->fn_names[i], name))
@@ -9651,16 +9763,12 @@ void mglGetProgramStageiv(GLMContext ctx, GLuint program, GLenum shadertype, GLe
     }
 }
 
-GLint mglGetFragDataLocation(GLMContext ctx, GLuint program, const GLchar *name)
+// A fragment output's location and index in the executable the program
+// runs, the one kept after a failed relink; for MGL's own copies of the
+// program (GL 4.6 7.3). The GL commands refuse a failed link.
+GLint mglFragDataLocationOf(Program *ptr, const GLchar *name)
 {
-    Program *ptr = findProgram(ctx, program);
-    SpirvResourceList *l;
-
-    ERROR_CHECK_RETURN_VALUE(ptr, mglProgramNameError(ctx, program), -1);
-    ERROR_CHECK_RETURN_VALUE(name, GL_INVALID_VALUE, -1);
-    ERROR_CHECK_RETURN_VALUE(ptr->link_status == GL_TRUE, GL_INVALID_OPERATION, -1);
-
-    l = &ptr->spirv_resources_list[_FRAGMENT_SHADER][SPVC_RESOURCE_TYPE_STAGE_OUTPUT];
+    SpirvResourceList *l = &ptr->spirv_resources_list[_FRAGMENT_SHADER][SPVC_RESOURCE_TYPE_STAGE_OUTPUT];
 
     for (GLuint i = 0; i < l->count; i++)
         if (l->list[i].name && strcmp(l->list[i].name, name) == 0)
@@ -9669,9 +9777,31 @@ GLint mglGetFragDataLocation(GLMContext ctx, GLuint program, const GLchar *name)
     return -1;
 }
 
+GLint mglGetFragDataLocation(GLMContext ctx, GLuint program, const GLchar *name)
+{
+    Program *ptr = findProgram(ctx, program);
+
+    ERROR_CHECK_RETURN_VALUE(ptr, mglProgramNameError(ctx, program), -1);
+    ERROR_CHECK_RETURN_VALUE(name, GL_INVALID_VALUE, -1);
+    ERROR_CHECK_RETURN_VALUE(ptr->link_status == GL_TRUE, GL_INVALID_OPERATION, -1);
+
+    return mglFragDataLocationOf(ptr, name);
+}
+
+GLint mglFragDataIndexOf(Program *ptr, const GLchar *name);
+
 GLint mglGetFragDataIndex(GLMContext ctx, GLuint program, const GLchar *name)
 {
     Program *ptr = findProgram(ctx, program);
+
+    ERROR_CHECK_RETURN_VALUE(ptr, mglProgramNameError(ctx, program), -1);
+    ERROR_CHECK_RETURN_VALUE(ptr->link_status == GL_TRUE, GL_INVALID_OPERATION, -1);
+
+    return mglFragDataIndexOf(ptr, name);
+}
+
+GLint mglFragDataIndexOf(Program *ptr, const GLchar *name)
+{
     char base[256];
 
     // an element of an output array has the index the whole array has
@@ -9680,7 +9810,7 @@ GLint mglGetFragDataIndex(GLMContext ctx, GLuint program, const GLchar *name)
         *strchr(base, '[') = 0;
     name = base;
 
-    if (mglGetFragDataLocation(ctx, program, name) < 0)
+    if (mglFragDataLocationOf(ptr, name) < 0)
         return -1;
 
     // declared in the shader, or bound before the link

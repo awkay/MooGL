@@ -2004,3 +2004,230 @@ GPU_TEST(shared_contexts, destroying_a_context_after_a_skipped_commit_does_not_w
     ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
     CHECK_MSG(ms < 1000, "destroying the context took %.0f ms", ms);
 }
+
+// Buffer textures of separate share groups are separate, though their names
+// match: another group's texture of the same name, given a buffer and then
+// deleted, leaves this group's texture its buffer and its RGB32 copy made
+// again after a barrier
+GPU_TEST(shared_contexts, a_buffer_texture_named_as_one_in_another_group_is_left_alone)
+{
+    static const char *fs =
+        "#version 460 core\n"
+        "uniform samplerBuffer colours;\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = vec4(texelFetch(colours, 0).rgb, 1.0); }\n";
+    static const char *cs =
+        "#version 460 core\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(std430, binding = 0) buffer B { float v[]; };\n"
+        "void main() { v[0] = 0.0; v[1] = 1.0; v[2] = 0.0; }\n";
+    static const float red[3] = { 1, 0, 0 }, blue[3] = { 0, 0, 1 };
+    GLMContext a = MGLgetCurrentContext(), lone = newContext(NULL);
+    MGLTestTarget t;
+    char log[1024];
+    GLuint prog, comp, buf, tex, *other, obuf, same = 0;
+    unsigned char px[4];
+
+    CHECK(lone);
+    if (!lone) return;
+
+    prog = mgl_build_program(VS, fs, log, sizeof log);
+    CHECK_MSG(prog, "%s", log);
+    comp = mgl_build_compute_program(cs, log, sizeof log);
+    CHECK_MSG(comp, "%s", log);
+    mgl_target_create(&t, 8, 8, GL_RGBA8, 0);
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_TEXTURE_BUFFER, buf);
+    glBufferData(GL_TEXTURE_BUFFER, 4096, red, GL_DYNAMIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    glGenTextures(1, &tex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGB32F, buf);
+
+    // the other group's texture with the same name, over a buffer of its own
+    MGLsetCurrentContext(lone);
+    glGenBuffers(1, &obuf);
+    glBindBuffer(GL_TEXTURE_BUFFER, obuf);
+    glBufferData(GL_TEXTURE_BUFFER, 4096, blue, GL_DYNAMIC_DRAW);
+    other = calloc(tex, sizeof *other);
+    glGenTextures((GLsizei)tex, other);
+    for (GLuint i = 0; i < tex; i++)
+        if (other[i] == tex)
+            same = other[i];
+    CHECK_MSG(same, "the other group gave no texture named %u", tex);
+    if (same)
+    {
+        glBindTexture(GL_TEXTURE_BUFFER, same);
+        glTexBuffer(GL_TEXTURE_BUFFER, GL_RGB32F, obuf);
+    }
+    glDeleteTextures((GLsizei)tex, other);
+    free(other);
+    glDeleteBuffers(1, &obuf);
+    MGLsetCurrentContext(a);
+
+    drawQuad(&t, prog);
+    centre(&t, px);
+    CHECK_MSG(px[0] > 200 && px[1] < 50 && px[2] < 50, "first draw gave %d,%d,%d, want red", px[0], px[1], px[2]);
+
+    glUseProgram(comp);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+    drawQuad(&t, prog);
+    centre(&t, px);
+    CHECK_MSG(px[1] > 200 && px[0] < 50 && px[2] < 50, "after the dispatch gave %d,%d,%d, want green", px[0], px[1],
+              px[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+    glDeleteProgram(comp);
+    mgl_target_destroy(&t);
+    destroyGLMContext(lone);
+    MGLsetCurrentContext(a);
+}
+
+typedef struct {
+    GLMContext ctx;
+    GLuint prog, vbo;
+    GLint first;            // 0 draws the left half, 6 the right
+    volatile int *go;
+    int wrong, draws;
+} CullDraw;
+
+// Draws half the target with a culling program, over and over, from the
+// first vertex given, and counts the draws that lit the wrong half.
+static void *cullDraws(void *arg)
+{
+    CullDraw *d = (CullDraw *)arg;
+    MGLTestTarget t;
+    GLuint vao;
+
+    MGLsetCurrentContext(d->ctx);
+    while (!__atomic_load_n(d->go, __ATOMIC_ACQUIRE))
+        ;
+
+    if (mgl_target_create(&t, W, H, GL_RGBA8, 0))
+    {
+        mgl_target_bind(&t);
+        glViewport(0, 0, W, H);
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        glBindBuffer(GL_ARRAY_BUFFER, d->vbo);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+        glEnableVertexAttribArray(0);
+        glUseProgram(d->prog);
+        glClearColor(0, 0, 0, 1);
+
+        for (int i = 0; i < 16; i++)
+        {
+            unsigned char *px, left[4] = { 0 }, right[4] = { 0 };
+
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDrawArrays(GL_TRIANGLES, d->first, 6);
+            px = mgl_read_rgba8(&t);
+            if (px)
+            {
+                mgl_pixel_at(px, &t, W / 4, H / 2, left);
+                mgl_pixel_at(px, &t, 3 * W / 4, H / 2, right);
+            }
+            free(px);
+            d->draws++;
+            d->wrong += d->first == 0 ? !(left[1] > 250 && right[1] < 5) : !(right[1] > 250 && left[1] < 5);
+        }
+
+        glUseProgram(0);
+        glDeleteVertexArrays(1, &vao);
+        mgl_target_destroy(&t);
+    }
+
+    glFinish();
+    MGLsetCurrentContext(NULL);
+    return NULL;
+}
+
+// Two contexts drawing one program with cull distances at the same time, each
+// from vertices of its own. MGL draws such a program with a copy of it that it
+// makes at the first draw and writes per draw: both contexts making it at once
+// must not free the one the other is drawing with, and one context's draw
+// must not take the other's first vertex. Run under Guard Malloc, so a use of
+// a freed copy faults.
+GPU_TEST(shared_contexts, two_contexts_drawing_one_culling_program_at_once)
+{
+    static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };
+    static const GLfloat halves[24] = {
+        -1, -1, 0, -1, 0, 1,   -1, -1, 0, 1, -1, 1,
+         0, -1, 1, -1, 1, 1,    0, -1, 1, 1,  0, 1,
+    };
+    GLMContext h = MGLgetCurrentContext(), b, c;
+    int wrong[2] = { 0, 0 }, draws = 0;
+    GLuint vbo;
+
+    if (!mgl_run_in_child("shared_contexts.two_contexts_drawing_one_culling_program_at_once", guard))
+        return;
+
+    b = newContext(h);
+    c = newContext(h);
+    CHECK(b && c);
+    if (!b || !c)
+        return;
+
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof halves, halves, GL_STATIC_DRAW);
+
+    for (int i = 0; i < 8; i++)
+    {
+        char vs[512], log[1024] = "";
+        volatile int go = 0;
+        CullDraw d[2];
+        pthread_t th[2];
+
+        // a program of its own each time, so its copy is made again
+        snprintf(vs, sizeof vs,
+                 "#version 460 core\n"
+                 "layout(location = 0) in vec2 pos;\n"
+                 "uniform float k%d;\n"
+                 "out float gl_CullDistance[1];\n"
+                 "void main() { gl_Position = vec4(pos, 0.0, 1.0); gl_CullDistance[0] = 1.0 + k%d; }\n", i, i);
+        GLuint prog = mgl_build_program(vs, FS_GREEN, log, sizeof log);
+
+        CHECK_MSG(prog, "%s", log);
+        if (!prog)
+            break;
+        glFinish();
+
+        for (int k = 0; k < 2; k++)
+        {
+            memset(&d[k], 0, sizeof d[k]);
+            d[k].ctx = k ? c : b;
+            d[k].prog = prog;
+            d[k].vbo = vbo;
+            d[k].first = k ? 6 : 0;
+            d[k].go = &go;
+            pthread_create(&th[k], NULL, cullDraws, &d[k]);
+        }
+
+        __atomic_store_n(&go, 1, __ATOMIC_RELEASE);
+        for (int k = 0; k < 2; k++)
+        {
+            pthread_join(th[k], NULL);
+            wrong[k] += d[k].wrong;
+            draws += d[k].draws;
+        }
+
+        MGLsetCurrentContext(h);
+        glDeleteProgram(prog);
+    }
+
+    CHECK_MSG(draws == 2 * 8 * 16, "%d of %d draws were made", draws, 2 * 8 * 16);
+    CHECK_MSG(wrong[0] == 0 && wrong[1] == 0, "draws that lit the wrong half: %d from the left, %d from the right",
+              wrong[0], wrong[1]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteBuffers(1, &vbo);
+    destroyGLMContext(b);
+    destroyGLMContext(c);
+    MGLsetCurrentContext(h);
+}

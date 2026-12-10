@@ -231,6 +231,8 @@ GLuint64 glGetImageHandleARB(GLuint texture, GLint level, GLboolean layered, GLi
     return h->value;
 }
 
+void mglNoteCopiedWritable(GLMContext ctx, Buffer *ptr);
+
 static void makeResident(GLMContext ctx, const char *func, GLuint64 handle, bool image, bool resident, GLenum access)
 {
     MglHandle *h = findHandle(ctx, handle);
@@ -258,6 +260,14 @@ static void makeResident(GLMContext ctx, const char *func, GLuint64 handle, bool
             buf->data.bindless = GL_TRUE;
             if (buf->data.busy)
                 buf->data.busy->poisoned = true;
+
+            // an image a shader stores through: a GPU write any RGB32 copy
+            // of the buffer has to be made again after
+            if (image && access != GL_READ_ONLY)
+            {
+                buf->data.writable_bound = GL_TRUE;
+                mglNoteCopiedWritable(ctx, buf);
+            }
         }
     }
 }

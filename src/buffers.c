@@ -91,6 +91,9 @@ Buffer *newBuffer(GLMContext ctx, GLenum target, GLuint name)
     bzero(ptr, sizeof(Buffer));
     ptr->data.bind_serial = mglNextBindSerial();
 
+    static uint64_t next_uid;
+    ptr->uid = __atomic_add_fetch(&next_uid, 1, __ATOMIC_RELAXED);
+
     ptr->name = name;
     ptr->target = target;
     ptr->usage = GL_STATIC_DRAW;   // GL's starting value, before any glBufferData
@@ -511,10 +514,11 @@ static void busyFree(GLMContext ctx, Buffer *ptr);
 
 void mglUncountCopied(GLMContext ctx, Buffer *ptr);
 
+// The store goes, not the object: re-specification keeps what views the
+// buffer and where it is bound, so a count for texel-fetch barriers stays;
+// mglForgetBufferViews ends it when the object itself is freed
 void mglReleaseBufferStorage(GLMContext ctx, Buffer *ptr)
 {
-    mglUncountCopied(ctx, ptr);
-
     busyFree(ctx, ptr);
     releaseBufferDerived(ctx, ptr);
 
@@ -524,6 +528,7 @@ void mglReleaseBufferStorage(GLMContext ctx, Buffer *ptr)
         vm_deallocate(mach_task_self(), ptr->data.buffer_data, ptr->data.buffer_size);
 
     ptr->data.mtl_data = NULL;
+    ptr->data.mtl_length = 0;
     ptr->data.buffer_data = 0;
     ptr->data.buffer_size = 0;
 }
@@ -1454,6 +1459,11 @@ static bool cpuReadWouldWait(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi)
     return !(busy && lo < hi && !busyGPUWrites(ctx, busy, lo, hi));
 }
 
+bool mglBufferCPUReadWouldWait(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi)
+{
+    return ptr && ptr->data.buffer_data && cpuReadWouldWait(ctx, ptr, lo, hi);
+}
+
 // a CPU read of [lo, hi), which the GPU may still be writing
 static void prepareCPUReadRange(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi)
 {
@@ -1779,6 +1789,7 @@ void mglDeleteBuffers(GLMContext ctx, GLsizei n, const GLuint *buffers)
             // another context drawing with it keeps it until it lets go
             if (!mglHoldIfUsedElsewhere(ctx, GL_BUFFER, ptr))
             {
+                mglForgetBufferViews(ctx, ptr);
                 mglReleaseBufferStorage(ctx, ptr);
                 free(ptr);
             }

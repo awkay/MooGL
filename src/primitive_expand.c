@@ -28,6 +28,7 @@
 
 #include "primitive_expand.h"
 #include "glm_context.h"
+#include "buffers.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -189,46 +190,147 @@ static bool expands_to_strip(GLenum mode)
 // Metal restarts strips only, so lists are cut into runs here
 static bool restart_index(GLMContext ctx, GLenum type, GLuint *out);
 
+// How far the CPU can trust a buffer's bytes for a restart scan.
+enum {
+    RESTART_CACHED,     // the CPU wrote all of it: an answer holds until version moves
+    RESTART_LIVE,       // current now, but may change with no version to show it
+    RESTART_UNKNOWN,    // the GPU may still be writing it
+};
+
+static int restart_trust(GLMContext ctx, Buffer *eb, size_t lo, size_t hi)
+{
+    // what a persistent mapping or client storage holds is the memory the
+    // application writes, which the CPU sees as it is
+    bool live = (eb->storage_flags & (GL_MAP_PERSISTENT_BIT | GL_CLIENT_STORAGE_BIT)) || eb->mapped ||
+                eb == ctx->state.client_indices;
+
+    if (eb->data.gpu_written)
+        return mglBufferCPUReadWouldWait(ctx, eb, lo, hi) ? RESTART_UNKNOWN : RESTART_LIVE;
+
+    return live ? RESTART_LIVE : RESTART_CACHED;
+}
+
+static bool scan_for_restart(GLMContext ctx, const uint8_t *src, GLsizei count, GLenum type, GLuint restart)
+{
+    bool holds = false;
+    GLsizei i;
+
+    for (i = 0; i < count && !holds; i++)
+        holds = read_index(src, type, i) == restart;
+    ctx->stats.restart_indices_scanned += (GLuint)i;
+
+    return holds;
+}
+
+// what the whole-buffer answers say for this version, type and index:
+// -1 when there is none
+static int whole_answer(Buffer *eb, GLenum type, GLuint restart)
+{
+    for (int k = 0; k < 4; k++)
+    {
+        typeof(eb->data.restart_whole[0]) *w = &eb->data.restart_whole[k];
+
+        if (w->valid && w->version == eb->data.version && w->type == type && w->index == restart)
+            return w->holds;
+    }
+
+    return -1;
+}
+
+// Whether any index of the element buffer is the restart index. Indirect
+// draws ask this, since their ranges are in a buffer the CPU would have to
+// wait to read; one scan of a buffer the CPU wrote does for every draw until
+// it writes it again.
+bool primitive_buffer_holds_restart(GLMContext ctx, GLenum type)
+{
+    Buffer *eb = ctx->state.vao ? ctx->state.vao->element_array.buffer : NULL;
+    size_t elem = type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
+    GLuint restart;
+
+    if (!restart_index(ctx, type, &restart))
+        return false;
+
+    if (!eb || !eb->data.buffer_data || eb->size <= 0)
+        return eb != NULL;
+
+    size_t n = (size_t)eb->size / elem;
+    GLsizei count = (GLsizei)(n < (size_t)INT32_MAX ? n : (size_t)INT32_MAX);
+    int trust = restart_trust(ctx, eb, 0, (size_t)eb->size);
+
+    if (trust == RESTART_UNKNOWN)
+        return true;
+
+    if (trust == RESTART_LIVE)
+        return scan_for_restart(ctx, (const uint8_t *)eb->data.buffer_data, count, type, restart);
+
+    int known = whole_answer(eb, type, restart);
+
+    if (known >= 0)
+        return known;
+
+    bool holds = scan_for_restart(ctx, (const uint8_t *)eb->data.buffer_data, count, type, restart);
+    int slot = -1;
+
+    // a stale or empty answer goes first, then the oldest
+    for (int k = 0; k < 4 && slot < 0; k++)
+        if (!eb->data.restart_whole[k].valid || eb->data.restart_whole[k].version != eb->data.version)
+            slot = k;
+    if (slot < 0)
+        slot = eb->data.restart_whole_next++ % 4;
+
+    eb->data.restart_whole[slot].version = eb->data.version;
+    eb->data.restart_whole[slot].type = type;
+    eb->data.restart_whole[slot].index = restart;
+    eb->data.restart_whole[slot].holds = holds;
+    eb->data.restart_whole[slot].valid = true;
+
+    return holds;
+}
+
 // Metal has no restart for lists, so a list holding the restart index is cut
 // up on the CPU. Most hold none, and the answer is kept until the CPU changes
 // the buffer.
 static bool list_holds_restart(GLMContext ctx, GLsizei count, GLenum type, size_t offset)
 {
     Buffer *eb = ctx->state.vao ? ctx->state.vao->element_array.buffer : NULL;
+    size_t elem = type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
     GLuint restart;
 
     if (!restart_index(ctx, type, &restart))
         return false;
 
-    // what the GPU writes, or a persistent mapping, is not in step with the
-    // CPU copy, so those keep being expanded
-    if (!eb || !eb->data.buffer_data || eb->data.gpu_written ||
-        (eb->storage_flags & GL_MAP_PERSISTENT_BIT) || eb->mapped)
+    if (!eb || !eb->data.buffer_data)
         return true;
 
-    bool cache = eb != ctx->state.client_indices;
+    const uint8_t *src = (const uint8_t *)eb->data.buffer_data + offset;
+    int trust = restart_trust(ctx, eb, offset, offset + (size_t)count * elem);
+
+    // the expansion waits for the GPU's writes before it reads them
+    if (trust == RESTART_UNKNOWN)
+        return true;
+
+    if (trust == RESTART_LIVE)
+        return scan_for_restart(ctx, src, count, type, restart);
+
+    // a buffer known to hold no restart anywhere needs no look at the range
+    if (whole_answer(eb, type, restart) == 0)
+        return false;
+
     typeof(eb->data.restart_scan) *s = &eb->data.restart_scan;
 
-    if (cache && s->valid && s->version == eb->data.version && s->offset == offset &&
+    if (s->valid && s->version == eb->data.version && s->offset == offset &&
         s->count == count && s->type == type && s->index == restart)
         return s->holds;
 
-    const uint8_t *src = (const uint8_t *)eb->data.buffer_data + offset;
-    bool holds = false;
+    bool holds = scan_for_restart(ctx, src, count, type, restart);
 
-    for (GLsizei i = 0; i < count && !holds; i++)
-        holds = read_index(src, type, i) == restart;
-
-    if (cache)
-    {
-        s->version = eb->data.version;
-        s->offset = offset;
-        s->count = count;
-        s->type = type;
-        s->index = restart;
-        s->holds = holds;
-        s->valid = true;
-    }
+    s->version = eb->data.version;
+    s->offset = offset;
+    s->count = count;
+    s->type = type;
+    s->index = restart;
+    s->holds = holds;
+    s->valid = true;
 
     return holds;
 }

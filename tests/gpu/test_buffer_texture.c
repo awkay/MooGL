@@ -1027,6 +1027,183 @@ GPU_TEST(buffer_texture, an_rgb32_buffer_a_shader_wrote_is_read_after_a_barrier)
     mgl_target_destroy(&t);
 }
 
+// The RGB32 copy of a buffer a shader writes is made again after a barrier
+// however the buffer got there: re-specified by glBufferData or
+// glBufferStorage after its view was made, or holding a name a deleted
+// buffer had, whose old view is deleted afterwards
+GPU_TEST(buffer_texture, an_rgb32_buffer_respecified_or_named_again_is_read_after_a_barrier)
+{
+    static const char *cs =
+        "#version 460 core\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(std430, binding = 0) buffer B { float v[]; };\n"
+        "uniform vec3 colour;\n"
+        "void main() { v[0] = colour.r; v[1] = colour.g; v[2] = colour.b; }\n";
+    static const char *what[4] = { "glBufferData after the view", "glBufferStorage after the view",
+                                   "a deleted buffer's name, its view deleted after", "nothing extra" };
+    static const float red[3] = { 1, 0, 0 };
+    char log[1024];
+    MGLTestTarget t;
+    GLuint prog, comp, vao, vbo;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, SW, SH, GL_RGBA8, 0)) SKIP("no target");
+    prog = mgl_build_program(BUSY_VS, FS_TBO_RGB, log, sizeof log);
+    CHECK_MSG(prog, "%s", log);
+    comp = mgl_build_compute_program(cs, log, sizeof log);
+    CHECK_MSG(comp, "%s", log);
+    if (!prog || !comp) { mgl_target_destroy(&t); return; }
+    vao = mgl_fullscreen_quad(&vbo);
+    glActiveTexture(GL_TEXTURE0);
+
+    for (int m = 0; m < 4; m++)
+    {
+        GLuint buf, tex, old = 0, oldtex = 0;
+
+        if (m == 2)
+        {
+            glGenBuffers(1, &old);
+            glBindBuffer(GL_TEXTURE_BUFFER, old);
+            glBufferData(GL_TEXTURE_BUFFER, 4096, NULL, GL_DYNAMIC_DRAW);
+            glGenTextures(1, &oldtex);
+            glBindTexture(GL_TEXTURE_BUFFER, oldtex);
+            glTexBuffer(GL_TEXTURE_BUFFER, GL_RGB32F, old);
+            glDeleteBuffers(1, &old);
+        }
+        glGenBuffers(1, &buf);
+        if (m == 2)
+            CHECK_MSG(buf == old, "the new buffer is %u, not the deleted %u: the case is not made", buf, old);
+        glBindBuffer(GL_TEXTURE_BUFFER, buf);
+        glBufferData(GL_TEXTURE_BUFFER, 4096, NULL, GL_DYNAMIC_DRAW);
+        glBufferSubData(GL_TEXTURE_BUFFER, 0, sizeof red, red);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_BUFFER, tex);
+        glTexBuffer(GL_TEXTURE_BUFFER, GL_RGB32F, buf);
+        if (m == 0)
+        {
+            glBufferData(GL_TEXTURE_BUFFER, 4096, NULL, GL_DYNAMIC_DRAW);
+            glBufferSubData(GL_TEXTURE_BUFFER, 0, sizeof red, red);
+        }
+        else if (m == 1)
+            glBufferStorage(GL_TEXTURE_BUFFER, 4096, red, GL_DYNAMIC_STORAGE_BIT);
+        else if (m == 2)
+            glDeleteTextures(1, &oldtex);
+
+        mgl_target_bind(&t);
+        glBindVertexArray(vao);
+        glUseProgram(prog);
+        glViewport(0, 0, SW, SH);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        busyPixel(&t, SW / 2, SH / 2, c);
+        CHECK_MSG(TBO_IS(c, 1, 0, 0), "%s: first draw gave %d,%d,%d, want red", what[m], c[0], c[1], c[2]);
+
+        glUseProgram(comp);
+        glUniform3f(glGetUniformLocation(comp, "colour"), 0, 1, 0);
+        glDispatchCompute(1, 1, 1);
+        glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+        glUseProgram(prog);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        busyPixel(&t, SW / 2, SH / 2, c);
+        CHECK_MSG(TBO_IS(c, 0, 1, 0), "%s: after the dispatch gave %d,%d,%d, want green", what[m], c[0], c[1],
+                  c[2]);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+        glDeleteTextures(1, &tex);
+        glDeleteBuffers(1, &buf);
+    }
+
+    glDeleteProgram(prog);
+    glDeleteProgram(comp);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A store through a resident bindless image handle over another view of the
+// buffer is a GPU write the RGB32 copy has to be made again after: the
+// barrier waits for it like one through a bound image unit
+GPU_TEST(buffer_texture, an_rgb32_buffer_written_through_a_bindless_image_is_read_after_a_barrier)
+{
+    static const char *cs =
+        "#version 460 core\n"
+        "#extension GL_ARB_bindless_texture : require\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(bindless_image, rgba32f) writeonly uniform imageBuffer img;\n"
+        "uniform vec4 colour;\n"
+        "void main() { imageStore(img, 0, colour); }\n";
+    static const float red[4] = { 1, 0, 0, 0 };
+    char log[1024];
+    MGLTestTarget t;
+    GLuint prog, comp, vao, vbo, buf, tex[2];
+    GLuint64 h;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, SW, SH, GL_RGBA8, 0)) SKIP("no target");
+    prog = mgl_build_program(BUSY_VS, FS_TBO_RGB, log, sizeof log);
+    CHECK_MSG(prog, "%s", log);
+    comp = mgl_build_compute_program(cs, log, sizeof log);
+    CHECK_MSG(comp, "%s", log);
+    if (!prog || !comp) { mgl_target_destroy(&t); return; }
+    vao = mgl_fullscreen_quad(&vbo);
+
+    // the handle made resident before the RGB32 view is made, then after
+    for (int k = 0; k < 2; k++)
+    {
+        glGenBuffers(1, &buf);
+        glBindBuffer(GL_TEXTURE_BUFFER, buf);
+        glBufferData(GL_TEXTURE_BUFFER, 4096, NULL, GL_DYNAMIC_DRAW);
+        glBufferSubData(GL_TEXTURE_BUFFER, 0, sizeof red, red);
+        glGenTextures(2, tex);
+        glBindTexture(GL_TEXTURE_BUFFER, tex[1]);
+        glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, buf);
+        h = glGetImageHandleARB(tex[1], 0, GL_FALSE, 0, GL_RGBA32F);
+        if (k == 0)
+            glMakeImageHandleResidentARB(h, GL_WRITE_ONLY);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_BUFFER, tex[0]);
+        glTexBuffer(GL_TEXTURE_BUFFER, GL_RGB32F, buf);
+        if (k == 1)
+            glMakeImageHandleResidentARB(h, GL_WRITE_ONLY);
+
+        mgl_target_bind(&t);
+        glBindVertexArray(vao);
+        glUseProgram(prog);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glViewport(0, 0, SW / 2, SH);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+
+        glUseProgram(comp);
+        glUniformHandleui64ARB(glGetUniformLocation(comp, "img"), h);
+        glUniform4f(glGetUniformLocation(comp, "colour"), 0, 1, 0, 0);
+        glDispatchCompute(1, 1, 1);
+        glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+        glUseProgram(prog);
+        glViewport(SW / 2, 0, SW / 2, SH);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+
+        busyPixel(&t, SW / 4, SH / 2, c);
+        CHECK_MSG(TBO_IS(c, 1, 0, 0), "%s: first draw gave %d,%d,%d, want red", k ? "after" : "before", c[0], c[1],
+                  c[2]);
+        busyPixel(&t, 3 * SW / 4, SH / 2, c);
+        CHECK_MSG(TBO_IS(c, 0, 1, 0), "resident %s the view: after the bindless store gave %d,%d,%d, want green",
+                  k ? "after" : "before", c[0], c[1], c[2]);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+        glMakeImageHandleNonResidentARB(h);
+        glDeleteTextures(2, tex);
+        glDeleteBuffers(1, &buf);
+    }
+
+    glDeleteProgram(prog);
+    glDeleteProgram(comp);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
 // The texel-fetch barrier waits for the GPU only when a buffer an RGB32 buffer
 // texture copies may have been written by it: an RGB32 texture alone, one
 // made and deleted, or a written buffer since deleted, costs nothing.

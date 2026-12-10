@@ -1563,6 +1563,119 @@ GPU_TEST(ssbo, a_dispatch_whose_storage_block_is_too_big_for_its_buffer_runs_and
     glDeleteProgram(prog);
 }
 
+// The bytes a storage block too big for its buffer has are the buffer's,
+// read and written in command order (GL 4.6 7.13.2; only accesses past the
+// end are undefined, 6.4): dispatches and draws on the short binding see each
+// other's writes after a barrier, and a write through a full-size binding of
+// the buffer, before, after or in the same dispatch, is neither lost nor
+// hidden
+GPU_TEST(ssbo, a_storage_block_too_big_for_its_buffer_reads_and_writes_in_command_order)
+{
+    static const char *cs_short =
+        "#version 460 core\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(std430, binding = 0) buffer B { uint v[8192]; };\n"
+        "void main() { v[0] += 1u; v[1] = 7u; }\n";
+    static const char *cs_full =
+        "#version 460 core\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(std430, binding = 0) buffer B { uint v[2]; };\n"
+        "void main() { v[0] += 100u; }\n";
+    // the short block and a full-size block of the same buffer in one dispatch
+    static const char *cs_both =
+        "#version 460 core\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(std430, binding = 0) buffer B { uint v[8192]; };\n"
+        "layout(std430, binding = 1) buffer F { uint w[4]; };\n"
+        "void main() { v[0] += 1u; w[2] = 55u; }\n";
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs_short =
+        "#version 460 core\n"
+        "layout(std430, binding = 0) buffer B { uint v[8192]; };\n"
+        "out vec4 o;\n"
+        "void main() { atomicAdd(v[0], 1u); o = vec4(0, 1, 0, 1); }\n";
+    static const char *fs_full =
+        "#version 460 core\n"
+        "layout(std430, binding = 0) buffer B { uint v[2]; };\n"
+        "out vec4 o;\n"
+        "void main() { atomicAdd(v[0], 100u); o = vec4(0, 1, 0, 1); }\n";
+    static const char *what[6] = {
+        "three short dispatches", "a short dispatch, then a full one", "a full dispatch, then a short one",
+        "three short draws in one pass, then a full one", "a full draw, then a short one, in one pass",
+        "a short and a full binding of the buffer in one dispatch",
+    };
+    static const GLuint want[6] = { 3, 101, 101, 103, 101, 1 };
+    char log[1024] = "";
+    GLuint cshort = mgl_build_compute_program(cs_short, log, sizeof log);
+    GLuint cfull = mgl_build_compute_program(cs_full, log, sizeof log);
+    GLuint cboth = mgl_build_compute_program(cs_both, log, sizeof log);
+    GLuint dshort = mgl_build_program(vs, fs_short, log, sizeof log);
+    GLuint dfull = mgl_build_program(vs, fs_full, log, sizeof log);
+    MGLTestTarget t;
+    GLuint vao, vbo;
+
+    CHECK_MSG(cshort && cfull && cboth && dshort && dfull, "%s", log);
+    if (!cshort || !cfull || !cboth || !dshort || !dfull || !mgl_target_create(&t, 1, 1, GL_RGBA8, 0))
+        return;
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glViewport(0, 0, 1, 1);
+    glBindVertexArray(vao);
+
+    for (int k = 0; k < 6; k++)
+    {
+        GLuint buf, zero[4] = { 0 }, got[4] = { 0 };
+
+        glGenBuffers(1, &buf);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof zero, zero, GL_DYNAMIC_DRAW);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+
+#define DISPATCH(p) do { glUseProgram(p); glDispatchCompute(1, 1, 1); \
+                         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT); } while (0)
+#define DRAW(p) do { glUseProgram(p); glDrawArrays(GL_TRIANGLES, 0, 6); \
+                     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT); } while (0)
+        switch (k)
+        {
+            case 0: DISPATCH(cshort); DISPATCH(cshort); DISPATCH(cshort); break;
+            case 1: DISPATCH(cshort); DISPATCH(cfull); break;
+            case 2: DISPATCH(cfull); DISPATCH(cshort); break;
+            case 3: DRAW(dshort); DRAW(dshort); DRAW(dshort); DRAW(dfull); break;
+            case 4: DRAW(dfull); DRAW(dshort); break;
+            case 5:
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, buf);
+                DISPATCH(cboth);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, 0);
+                break;
+        }
+#undef DISPATCH
+#undef DRAW
+
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+        glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof got, got);
+        CHECK_MSG(got[0] == want[k], "%s: the first word is %u, want %u", what[k], got[0], want[k]);
+        if (k <= 2)
+            CHECK_MSG(got[1] == 7, "%s: the second word is %u, want 7", what[k], got[1]);
+        if (k == 5)
+            CHECK_MSG(got[2] == 55, "%s: the word the full binding wrote is %u, want 55", what[k], got[2]);
+        glDeleteBuffers(1, &buf);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(cshort);
+    glDeleteProgram(cfull);
+    glDeleteProgram(cboth);
+    glDeleteProgram(dshort);
+    glDeleteProgram(dfull);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
 GPU_TEST(ssbo, a_draw_whose_uniform_block_is_too_big_for_its_buffer_still_draws)
 {
     static const char *vs =

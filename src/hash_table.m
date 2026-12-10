@@ -288,6 +288,15 @@ void insertHashElement(HashTable *table, GLuint name, void *data)
     unlockTable(table);
 }
 
+// A name no object of this table holds any more, back to be handed out.
+void releaseHashName(HashTable *table, GLuint name)
+{
+    lockTable(table);
+    if (name >= table->size || table->keys[name].data == NULL)
+        releaseName(table, name);
+    unlockTable(table);
+}
+
 void deleteHashElement(HashTable *table, GLuint name)
 {
     lockTable(table);

@@ -162,23 +162,33 @@ void mglCullTwinEnter(GLMContext ctx, GLenum mode, MglCullDraw *cd)
 
     ctx->error_suppress++;
 
-    if (p->cull_twin_serial[input] != p->link_serial)
+    GLuint *serial;
+    Program **slot = mglTwinSlot(ctx, p, MGL_TWIN_CULL + input, &serial);
+
+    if (slot && *serial != p->link_serial)
     {
-        const char *fs = p->stage_src[_FRAGMENT_SHADER];
-        char *gs = mglCullGeometry(p->stage_src[_VERTEX_SHADER], input, fs && strstr(fs, "gl_PrimitiveID"));
+        // what the stages declare once the preprocessor has had them
+        const char *vs = p->stage_pp_src[_VERTEX_SHADER] ? p->stage_pp_src[_VERTEX_SHADER]
+                                                          : p->stage_src[_VERTEX_SHADER];
+        const char *fs = p->stage_pp_src[_FRAGMENT_SHADER] ? p->stage_pp_src[_FRAGMENT_SHADER]
+                                                            : p->stage_src[_FRAGMENT_SHADER];
+        char *gs = mglCullGeometry(vs, input, fs && strstr(fs, "gl_PrimitiveID"));
 
-        mglDropGeometryTwin(ctx, &p->cull_twin[input], &p->cull_twin_serial[input]);
-        p->cull_twin[input] = gs ? mglMakeGeometryTwin(ctx, p, gs) : NULL;
-        p->cull_twin_serial[input] = p->link_serial;
+        mglDropGeometryTwin(ctx, slot, serial);
+        *slot = gs ? mglMakeGeometryTwin(ctx, p, gs) : NULL;
+        *serial = p->link_serial;
 
-        if (p->cull_twin[input] == NULL)
+        if (*slot == NULL)
             MGL_ERR("MGL Error: program %u's cull distances could not be applied; it draws unculled\n", p->name);
     }
 
-    Program *twin = p->cull_twin[input];
+    Program *twin = slot ? *slot : NULL;
 
     if (twin)
     {
+        // until the draw is done, the twin's name finds the twin
+        cd->in_hand = ctx->twin_in_hand;
+        ctx->twin_in_hand = twin;
         mglCopyProgramState(ctx, p, twin);
 #ifdef MGL_COMPAT_CONTEXTS
         if (ctx->compat)
@@ -200,11 +210,8 @@ void mglCullTwinLeave(GLMContext ctx, MglCullDraw *cd)
 
     STATE(program) = cd->was;
     STATE(dirty_bits) |= DIRTY_PROGRAM;
+    ctx->twin_in_hand = cd->in_hand;
     cd->was = NULL;
 }
 
-void mglDropCullTwins(GLMContext ctx, Program *p)
-{
-    for (int i = 0; i < 5; i++)
-        mglDropGeometryTwin(ctx, &p->cull_twin[i], &p->cull_twin_serial[i]);
-}
+

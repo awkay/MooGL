@@ -329,6 +329,8 @@ typedef struct BufferData_t {
     size_t          buffer_size;
     vm_address_t    buffer_data;
     void            *mtl_data;
+    // mtl_data's length, kept so a bind compares sizes without asking Metal
+    size_t          mtl_length;
     // the GPU work count when the CPU last had this storage to itself
     uint64_t        write_epoch;
     // bound somewhere a shader, copy or clear writes it
@@ -372,6 +374,17 @@ typedef struct BufferData_t {
         bool        valid;
         bool        holds;
     } restart_scan;
+    // whether the whole buffer held a restart index anywhere, as of version,
+    // for the index types and restart indices it was asked about; direct
+    // draws of ranges leave these alone
+    struct {
+        uint32_t    version;
+        GLenum      type;
+        GLuint      index;
+        bool        valid;
+        bool        holds;
+    } restart_whole[4];
+    uint8_t         restart_whole_next;
     // float copies of attributes Metal cannot read, made from this version
     // of the contents
     struct {
@@ -391,6 +404,9 @@ typedef struct BufferData_t {
 
 typedef struct Buffer_t {
     GLuint name;
+    // no other buffer has had it, for as long as the process runs; 0 for the
+    // driver's own buffers, which are never asked
+    uint64_t uid;
     GLenum target;
     GLuint index;
     GLsizeiptr size;
@@ -971,6 +987,7 @@ void  mglTesLayout(const char *tes_src, int *domain, int *spacing, bool *cw, boo
 char *mglPassThroughGeometry(const char *tes_src, int input);
 char *mglWideLineGeometry(const char *vs_src, bool triangles);
 char *mglCullGeometry(const char *vs_src, int input, bool primitive_id);
+char *mglTwinVertexSource(const char *src);
 char *mglAddGeometryCapture(const char *vs_src, const GeometryInfo *gi);
 void  mglFreeGeometryInfo(GeometryInfo *gi);
 
@@ -1013,6 +1030,16 @@ bool mglOpaqueStructGLName(const char *flat, char *out, size_t size);
 int mglOpaqueStructGLNameAt(const char *flat, const int *idx, char *out, size_t size);
 int mglOpaqueStructTakeSizes(char *flat, int *dims, int max);
 void  mglForgetBufferTexture(GLMContext ctx, GLuint texture);
+void  mglForgetBufferViews(GLMContext ctx, Buffer *ptr);
+// what a program's kept executable has, whatever its last link did: for MGL's
+// own copies of it (pipeline programs, twins, compat matrices), not for GL
+// queries, which refuse or find nothing after a failed link
+struct Program_t;
+GLint mglUniformLocationOf(struct Program_t *ptr, const GLchar *name);
+GLint mglAttribLocationOf(struct Program_t *ptr, const GLchar *name);
+GLint mglFragDataLocationOf(struct Program_t *ptr, const GLchar *name);
+GLint mglFragDataIndexOf(struct Program_t *ptr, const GLchar *name);
+void  mglForgetGroupBufferTextures(const void *group);
 void  mglForgetObjectLabel(GLMContext ctx, GLenum identifier, GLuint name, const void *ptr);
 void  mglForgetContextLabels(GLMContext ctx);
 void  mtlReleaseRetained(void *obj);
@@ -1070,6 +1097,9 @@ typedef struct Shader_t {
     // what the source looks like once the preprocessor has had it; the cull
     // distance rewrite needs to see through the application's own macros
     char *pp_src;
+    // the source as the last glCompileShader took it: a link takes what was
+    // compiled, whatever glShaderSource gave since
+    char *compiled_src;
     glslang_shader_t *compiled_glsl_shader;
     // the preprocessed text, when the compile came from the shader cache and
     // made no tree; mglShaderTree makes one from it if something asks
@@ -1359,6 +1389,11 @@ typedef struct Program_t {
     char   **xfb_varyings;
     GLsizei  xfb_varying_count;
     GLenum   xfb_buffer_mode;
+    // the same as the last link took them, for what MGL links from the
+    // program later (wide_lines.c)
+    char   **linked_xfb_varyings;
+    GLsizei  linked_xfb_count;
+    GLenum   linked_xfb_mode;
     // the feedback buffers the capturing stage's own xfb qualifiers write, a
     // bit each; zero when the shader leaves capture to the API
     GLuint   xfb_shader_buffers;
@@ -1409,6 +1444,10 @@ typedef struct Program_t {
     // what each stage was linked from, and which link this is, so a program
     // pipeline can link its stages together again (pipeline_draw.c)
     char   *stage_src[_MAX_SHADER_TYPES];
+    // and the stage's other shaders, in the order they were attached
+    char   *unit_src[_MAX_SHADER_TYPES][MGL_STAGE_EXTRA_UNITS];
+    // the stage as the preprocessor left it, which is what declares what
+    char   *stage_pp_src[_MAX_SHADER_TYPES];
     GLuint  link_serial;
     // moves with every link and every glUniformBlockBinding or
     // glShaderStorageBlockBinding, in any context of the share group, to a
@@ -1419,18 +1458,9 @@ typedef struct Program_t {
     GLint   uses_draw_id;
     GLint   uses_point_coord;
     GLboolean linked_separable;     // PROGRAM_SEPARABLE as of the last link
-    // this program again with a geometry stage that draws lines wide, made
-    // the first time a wide line is drawn with it (wide_lines.c)
-    struct Program_t *wide_twin;
-    GLuint wide_twin_serial;
-    // the same for triangles drawn in line mode
-    struct Program_t *wide_tri_twin;
-    GLuint wide_tri_twin_serial;
-    // a vertex stage's cull distances are applied behind a geometry stage:
-    // this program again with one for points, lines, triangles, and lines
-    // and triangles with adjacency, each made at its first draw (cull_distance.c)
-    struct Program_t *cull_twin[5];
-    GLuint cull_twin_serial[5];
+    // this program again with a geometry stage MGL makes, one set for each
+    // context that draws with it (wide_lines.c)
+    struct MglTwinSet *twins;
     // on a twin: the geometry stage it links with, made by MGL
     char *wide_line_gs;
 } Program;
@@ -1445,22 +1475,43 @@ typedef struct {
     GLenum front_face, polygon_mode;
     GLboolean triangles;
     BufferBaseTarget hide;      // what MGL_WIDE_HIDE_BINDING held
+    struct Program_t *in_hand;  // the context's twin_in_hand before
 } MglWideDraw;
 
 void mglWideLinesEnter(GLMContext ctx, GLenum mode, MglWideDraw *wd);
 void mglWideLinesLeave(GLMContext ctx, MglWideDraw *wd);
-void mglDropWideTwin(GLMContext ctx, Program *p);
 
+// A program drawn with a geometry stage MGL adds is drawn with a twin: the
+// program again with that stage. Each context has twins of its own, made at
+// its first such draw and written at each, so two contexts drawing one
+// program at once never share one.
+enum {
+    MGL_TWIN_CULL = 0,          // + the geometry input (cull_distance.c), 5 of them
+    MGL_TWIN_WIDE = 5,          // wide lines
+    MGL_TWIN_WIDE_TRI = 6,      // triangles drawn as wide lines
+    MGL_TWIN_KINDS = 7
+};
+
+typedef struct MglTwinSet {
+    struct MglTwinSet *next;
+    GLMContext ctx;             // whose they are; NULL once that context has gone
+    struct Program_t *twin[MGL_TWIN_KINDS];
+    GLuint serial[MGL_TWIN_KINDS];  // the link of the program each was made from
+} MglTwinSet;
+
+struct Program_t **mglTwinSlot(GLMContext ctx, struct Program_t *p, int kind, GLuint **serial);
 struct Program_t *mglMakeGeometryTwin(GLMContext ctx, struct Program_t *p, char *gs);
 void mglDropGeometryTwin(GLMContext ctx, struct Program_t **twin, GLuint *serial);
+void mglDropTwins(GLMContext ctx, struct Program_t *p);
+void mglDropContextTwins(GLMContext ctx);
 
 typedef struct {
     struct Program_t *was;      // the program the draw was made with, or NULL
+    struct Program_t *in_hand;  // the context's twin_in_hand before
 } MglCullDraw;
 
 void mglCullTwinEnter(GLMContext ctx, GLenum mode, MglCullDraw *cd);
 void mglCullTwinLeave(GLMContext ctx, MglCullDraw *cd);
-void mglDropCullTwins(GLMContext ctx, struct Program_t *p);
 void mglCopyProgramState(GLMContext ctx, Program *from, Program *to);
 
 // True once a program has linked a geometry stage. An application may detach
@@ -2167,9 +2218,16 @@ typedef struct GLMContextRec_t {
     // A shader that will not compile is reported through COMPILE_STATUS and
     // the info log, not as a GL error. Raised while a compile or link runs.
     GLuint      error_suppress;
+    // MGL is writing a program's uniforms for itself (the compat built-ins):
+    // a program whose last link failed takes them into the executable it
+    // kept, which glProgramUniform* refuses
+    GLuint      uniform_kept_write;
     // which glUniform* call is writing, so the type can be checked; zero for
     // the driver's own writes
     GLuint      uniform_setter;
+    // the twin (wide_lines.c) MGL is writing the program's state onto: no
+    // table holds it, so a lookup of its name finds it only from here
+    struct Program_t *twin_in_hand;
 
     PixelFormat pixel_format;
     PixelFormat depth_format;
@@ -2225,6 +2283,8 @@ typedef struct GLMContextRec_t {
         GLuint back_buffer_restores;
         GLuint draw_buffers_made;
         GLuint texture_refills;
+        GLuint restart_indices_scanned;
+        GLuint gs_index_lists;
     } stats;
 
     void (* error_func)(GLMContext ctx, const char *func, GLenum type);
@@ -2295,6 +2355,8 @@ enum {
     MGL_STAT_BACK_BUFFER_RESTORES,  // frames shown copied back into the window's back buffer, which keeps them across a swap
     MGL_STAT_DRAW_BUFFERS_MADE,     // window colour, depth and stencil textures allocated
     MGL_STAT_TEXTURE_REFILLS,       // Metal textures made and filled again from the whole CPU copy
+    MGL_STAT_RESTART_INDICES_SCANNED, // indices read on the CPU to find out whether a list holds the restart index
+    MGL_STAT_GS_INDEX_LISTS,        // index lists a geometry draw built from its indices on the CPU
 
     // test-only switches, for MGLset
     MGL_TEST_POISON_TEX_PARAMS      // nonzero: the texture parameters a stage is sent are followed by 0xFF bytes

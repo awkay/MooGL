@@ -823,14 +823,10 @@ static const char *green_fs =
     "out vec4 o;\n"
     "void main() { o = vec4(0,1,0,1); }\n";
 
-GPU_TEST(layered_rendering, a_vertex_shader_picks_the_viewport)
+// what: how the program draws, for the messages
+static void vertexPicksViewport(const char *what, const char *vs)
 {
     static const GLfloat tri[6] = { -1,-1, 3,-1, -1,3 };
-    static const char *vs =
-        "#version 450 core\n"
-        "#extension GL_ARB_shader_viewport_layer_array : require\n"
-        "layout(location = 0) in vec2 p;\n"
-        "void main() { gl_Position = vec4(p, 0.0, 1.0); gl_ViewportIndex = 1; }\n";
     const GLenum stages[] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
     const char *srcs[] = { vs, green_fs };
     MGLTestTarget t;
@@ -874,8 +870,9 @@ GPU_TEST(layered_rendering, a_vertex_shader_picks_the_viewport)
         mgl_pixel_at(px, &t, 50, 32, right);
         free(px);
     }
-    CHECK_MSG(left[0] == 255 && left[1] == 0, "left half should stay red, got %d,%d", left[0], left[1]);
-    CHECK_MSG(right[1] == 255 && right[0] == 0, "right half should be green, got %d,%d", right[0], right[1]);
+    CHECK_MSG(left[0] == 255 && left[1] == 0, "%s: left half should stay red, got %d,%d", what, left[0], left[1]);
+    CHECK_MSG(right[1] == 255 && right[0] == 0, "%s: right half should be green, got %d,%d", what, right[0],
+              right[1]);
 
     glViewport(0, 0, 64, 64);
     glUseProgram(0);
@@ -883,6 +880,24 @@ GPU_TEST(layered_rendering, a_vertex_shader_picks_the_viewport)
     glDeleteBuffers(1, &vbo);
     glDeleteProgram(prog);
     mgl_target_destroy(&t);
+}
+
+// A program whose vertex stage writes cull distances draws through a copy of
+// itself with a geometry stage added; the viewport the vertex stage picked
+// still holds there.
+GPU_TEST(layered_rendering, a_vertex_shader_picks_the_viewport)
+{
+    vertexPicksViewport("vertex and fragment",
+        "#version 450 core\n"
+        "#extension GL_ARB_shader_viewport_layer_array : require\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); gl_ViewportIndex = 1; }\n");
+    vertexPicksViewport("writing cull distances",
+        "#version 450 core\n"
+        "#extension GL_ARB_shader_viewport_layer_array : require\n"
+        "layout(location = 0) in vec2 p;\n"
+        "out float gl_CullDistance[1];\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); gl_ViewportIndex = 1; gl_CullDistance[0] = 1.0; }\n");
 }
 
 // Copies src into dst with the one occurrence of key replaced by val.

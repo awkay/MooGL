@@ -1143,7 +1143,9 @@ static struct MGLBuiltinCache_t *buildCache(GLMContext ctx, Program *prog)
             else
                 snprintf(name, sizeof(name), "%s", builtins[b].name);
 
-            loc = mglGetUniformLocation(ctx, prog->name, name);
+            // a program first drawn after a failed relink runs the
+            // executable it kept, whose matrices still need writing
+            loc = mglUniformLocationOf(prog, name);
 
             if (loc < 0)
                 continue;
@@ -1346,6 +1348,7 @@ void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
     }
 
     ctx->error_suppress++;
+    ctx->uniform_kept_write++;
 
     for (int i = 0; i < cache->n; i++)
     {
@@ -1370,6 +1373,7 @@ void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
         e->written = true;
     }
 
+    ctx->uniform_kept_write--;
     ctx->error_suppress--;
     STATE(error) = err;
 }

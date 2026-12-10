@@ -130,6 +130,8 @@ static const struct { GLenum id; const char *name; } kStats[NSTATS] = {
     { MGL_STAT_BACK_BUFFER_RESTORES, "back_buffer_restores" },
     { MGL_STAT_DRAW_BUFFERS_MADE, "draw_buffers_made" },
     { MGL_STAT_TEXTURE_REFILLS, "texture_refills" },
+    { MGL_STAT_RESTART_INDICES_SCANNED, "restart_indices_scanned" },
+    { MGL_STAT_GS_INDEX_LISTS, "gs_index_lists" },
 };
 
 static void read_stats(GLuint out[NSTATS])

@@ -83,6 +83,8 @@ GLint mglArrayOfArraysElement(const char *subs, const GLint *dims, GLint dim_cou
     return flat;
 }
 
+GLint mglUniformLocationOf(Program *ptr, const GLchar *name);
+
 GLint  mglGetUniformLocation(GLMContext ctx, GLuint program, const GLchar *name)
 {
     if (isProgram(ctx, program) == GL_FALSE)
@@ -108,6 +110,15 @@ GLint  mglGetUniformLocation(GLMContext ctx, GLuint program, const GLchar *name)
         return -1;
     }
 
+    return mglUniformLocationOf(ptr, name);
+}
+
+// A uniform's location in the executable the program runs: after a failed
+// relink, the one it kept. For MGL's own copies of a program's state, which
+// a failed link does not take from it (GL 4.6 7.3); glGetUniformLocation
+// refuses then.
+GLint mglUniformLocationOf(Program *ptr, const GLchar *name)
+{
 
     {
         // "u[3]" names the fourth element of an array uniform, whose location
@@ -221,7 +232,7 @@ GLint  mglGetUniformLocation(GLMContext ctx, GLuint program, const GLchar *name)
         char flat[256];
 
         if (strncmp(name, "mglS_", 5) && mglOpaqueStructUniformName(name, flat, sizeof flat))
-            return mglGetUniformLocation(ctx, program, flat);
+            return mglUniformLocationOf(ptr, flat);
     }
 
     return -1;
@@ -697,12 +708,11 @@ static GLint blockInstances(const SpirvResource *r)
     return r->array_size > 1 ? r->array_size : 1;
 }
 
-static int uniformBlockCount(Program *ptr)
+// every uniform block of the executable the program runs, the one kept
+// after a failed relink
+static int keptUniformBlockCount(Program *ptr)
 {
     int n = 0;
-
-    if (ptr->link_status != GL_TRUE)
-        return 0;
 
     for (int stage = _VERTEX_SHADER; stage < _MAX_SHADER_TYPES; stage++)
     {
@@ -714,6 +724,12 @@ static int uniformBlockCount(Program *ptr)
     }
 
     return n;
+}
+
+// what the application may query: nothing after a failed link
+static int uniformBlockCount(Program *ptr)
+{
+    return ptr->link_status == GL_TRUE ? keptUniformBlockCount(ptr) : 0;
 }
 
 // The resource holding block `index`, and which element of an instance array
@@ -1156,7 +1172,9 @@ GLint mglUniformBlockBindingOf(Program *ptr, GLuint index)
     GLint element = -1;
     SpirvResource *blk;
 
-    if (index >= (GLuint)uniformBlockCount(ptr))
+    // MGL's own copies of the program's state read this: a failed relink
+    // leaves the bindings of the executable it kept (GL 4.6 7.3)
+    if (index >= (GLuint)keptUniformBlockCount(ptr))
         return -1;
 
     blk = uniformBlockAtElement(ptr, index, &element);
@@ -1240,7 +1258,7 @@ Program *programForUniform(GLMContext ctx, GLuint program)
 
     ERROR_CHECK_RETURN_VALUE(pptr, mglProgramNameError(ctx, program), NULL);
 
-    ERROR_CHECK_RETURN_VALUE(pptr->link_status == GL_TRUE && pptr->executable,
+    ERROR_CHECK_RETURN_VALUE((pptr->link_status == GL_TRUE || ctx->uniform_kept_write) && pptr->executable,
                              GL_INVALID_OPERATION, NULL);
 
     return pptr;

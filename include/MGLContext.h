@@ -50,6 +50,8 @@ enum {
     MGL_STAT_BACK_BUFFER_RESTORES,  // frames shown copied back into the window's back buffer, which keeps them across a swap
     MGL_STAT_DRAW_BUFFERS_MADE,     // window colour, depth and stencil textures allocated
     MGL_STAT_TEXTURE_REFILLS,       // Metal textures made and filled again from the whole CPU copy
+    MGL_STAT_RESTART_INDICES_SCANNED, // indices read on the CPU to find out whether a list holds the restart index
+    MGL_STAT_GS_INDEX_LISTS,        // index lists a geometry draw built from its indices on the CPU
 
     // test-only switches, for MGLset
     MGL_TEST_POISON_TEX_PARAMS      // nonzero: the texture parameters a stage is sent are followed by 0xFF bytes

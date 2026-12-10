@@ -947,13 +947,34 @@ GPU_TEST(multisample, interpolate_at_offset_lands_on_the_sample)
 
 // With GL_SAMPLE_SHADING the fragment shader runs for each sample and reads
 // its inputs there, so a steep gradient gives every sample its own value.
-static int distinctSamples(int shading)
+// kind 0 draws with a vertex and fragment stage, 1 with a vertex stage that
+// writes a cull distance, 2 with a geometry stage between them.
+static int distinctSamples(int shading, int kind)
 {
-    static const char *VS =
+    static const char *VSS[2] = {
         "#version 450 core\n"
         "layout(location = 0) in vec2 pos;\n"
         "out float v;\n"
-        "void main() { v = pos.x * 0.7 + pos.y * 0.31; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+        "void main() { v = pos.x * 0.7 + pos.y * 0.31; gl_Position = vec4(pos, 0.0, 1.0); }\n",
+        "#version 450 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "out float v;\n"
+        "out float gl_CullDistance[1];\n"
+        "void main() { v = pos.x * 0.7 + pos.y * 0.31; gl_CullDistance[0] = 1.0; gl_Position = vec4(pos, 0.0, 1.0); }\n",
+    };
+    static const char *GS =
+        "#version 450 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "in float v[];\n"
+        "out float gv;\n"
+        "void main() { for (int i = 0; i < 3; i++) { gv = v[i]; gl_Position = gl_in[i].gl_Position; EmitVertex(); } }\n";
+    static const char *GFS =
+        "#version 450 core\n"
+        "in float gv;\n"
+        "out vec4 c;\n"
+        "void main() { c = vec4(fract(gv), 0.0, 0.0, 1.0); }\n";
+    const char *VS = VSS[kind == 1];
     static const char *FS =
         "#version 450 core\n"
         "in float v;\n"
@@ -978,7 +999,32 @@ static int distinctSamples(int shading)
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, tex, 0);
     glViewport(0, 0, 4, 4);
 
-    prog = mgl_build_program(VS, FS, log, sizeof log);
+    if (kind == 2)
+    {
+        const char *src[3] = { VS, GS, GFS };
+        const GLenum type[3] = { GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER };
+        GLint ok = 0;
+
+        prog = glCreateProgram();
+        for (int i = 0; i < 3; i++)
+        {
+            GLuint sh = glCreateShader(type[i]);
+
+            glShaderSource(sh, 1, &src[i], NULL);
+            glCompileShader(sh);
+            glAttachShader(prog, sh);
+            glDeleteShader(sh);
+        }
+        glLinkProgram(prog);
+        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        if (!ok)
+        {
+            glDeleteProgram(prog);
+            prog = 0;
+        }
+    }
+    else
+        prog = mgl_build_program(VS, FS, log, sizeof log);
     cprog = mgl_build_compute_program(CS, log, sizeof log);
     if (!prog || !cprog)
         return -1;
@@ -1027,11 +1073,28 @@ static int distinctSamples(int shading)
 
 GPU_TEST(multisample, sample_shading_gives_each_sample_its_own_value)
 {
-    int off = distinctSamples(0);
-    int on = distinctSamples(1);
+    int off = distinctSamples(0, 0);
+    int on = distinctSamples(1, 0);
 
     CHECK_MSG(off == 1, "without sample shading %d distinct values in a pixel, want 1", off);
     CHECK_MSG(on == 4, "with sample shading %d distinct values in a pixel, want 4", on);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+// The same through the paths that put a geometry stage in front of the
+// fragment one: a vertex stage writing cull distances, and a geometry shader.
+GPU_TEST(multisample, sample_shading_reaches_culling_and_geometry_programs)
+{
+    static const char *what[3] = { "", "a culling program", "a geometry program" };
+
+    for (int kind = 1; kind < 3; kind++)
+    {
+        int off = distinctSamples(0, kind);
+        int on = distinctSamples(1, kind);
+
+        CHECK_MSG(off == 1, "%s without sample shading: %d distinct values in a pixel, want 1", what[kind], off);
+        CHECK_MSG(on == 4, "%s with sample shading: %d distinct values in a pixel, want 4", what[kind], on);
+    }
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
 

@@ -551,3 +551,114 @@ GPU_TEST(index_restart, a_restart_in_a_list_draws_no_vertex)
     glDeleteProgram(prog);
     scene_end(&s);
 }
+
+/* ---------- what an indirect list draw with restart on costs ---------- */
+
+/* With restart on, an indirect list draw has to know whether its indices hold
+   the restart index before it can go to Metal as it is. That answer is kept
+   for the buffer as the CPU last wrote it, and direct draws of ranges of the
+   same buffer do not throw it away; a draw that does have to be cut up reads
+   its command without waiting for a GPU that is not writing it; and a
+   persistently mapped element buffer, whose bytes the CPU sees as they are,
+   is looked at rather than assumed to hold restarts, so a command the GPU
+   wrote is not waited for either. */
+GPU_TEST(index_restart, an_indirect_list_draw_with_restart_on_waits_and_scans_only_as_it_must)
+{
+    enum { N = 1 << 20 };
+    static const GLushort quads[12] = { 0, 1, 2, 0, 2, 3,  4, 5, 6, 4, 6, 7 };
+    static const GLushort cut[12] = { 0, 1, 2, 0, 2, 3,  0xFFFF, 4, 5, 6, 4, 6 };
+    const GLuint cmd[5] = { 12, 1, 0, 0, 0 };
+    GLushort *init = calloc(N, sizeof(GLushort));
+    GLuint ind, src, pers;
+    Scene s;
+
+    if (init == NULL)
+        SKIP("no memory");
+    memcpy(init, quads, sizeof quads);
+    if (!scene_begin(&s, init, N * sizeof(GLushort))) { free(init); SKIP("no target or pipeline"); }
+
+    glGenBuffers(1, &ind);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, ind);
+    glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof cmd, cmd, GL_STATIC_DRAW);
+    glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+
+    /* 1: indirect draws between direct draws of a few indices of the same
+       buffer read the whole buffer once, not once a draw */
+    GLuint scanned = restartStat(MGL_STAT_RESTART_INDICES_SCANNED);
+
+    for (int i = 0; i < 8; i++)
+    {
+        glDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_SHORT, 0);
+        glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, 0);
+    }
+    scanned = restartStat(MGL_STAT_RESTART_INDICES_SCANNED) - scanned;
+    CHECK_MSG(scanned <= N + 8 * 3, "%u indices read looking for a restart, for a buffer of %d", scanned, N);
+    scene_check(&s, 1, 0, 1);
+
+    /* 2: a list with a restart in it, its command written by the CPU: cut up
+       on the CPU, without waiting for the GPU */
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof cut, cut);
+    glFinish();
+    GLuint waits = restartStat(MGL_STAT_GPU_WAITS);
+
+    glClear(GL_COLOR_BUFFER_BIT);
+    for (int i = 0; i < 8; i++)
+        glDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_SHORT, 0);
+    CHECK_MSG(restartStat(MGL_STAT_GPU_WAITS) == waits, "%u waits for the GPU in 8 draws",
+              restartStat(MGL_STAT_GPU_WAITS) - waits);
+    /* the restart drops the right quad's first triangle and leaves 4, 5, 6 */
+    scene_check(&s, 1, 0, 1);
+
+    /* 3: a persistently mapped element buffer with no restart in it, drawn
+       with a command the GPU copied: neither cut up nor waited for */
+    glGenBuffers(1, &pers);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, pers);
+    glBufferStorage(GL_ELEMENT_ARRAY_BUFFER, N * sizeof(GLushort), init,
+                    GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+    GLushort *mapped = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, N * sizeof(GLushort),
+                                        GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+    CHECK(mapped != NULL);
+    glGenBuffers(1, &src);
+    glBindBuffer(GL_COPY_READ_BUFFER, src);
+    glBufferData(GL_COPY_READ_BUFFER, sizeof cmd, cmd, GL_STATIC_DRAW);
+    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_DRAW_INDIRECT_BUFFER, 0, 0, sizeof cmd);
+    glFinish();
+
+    GLuint expanded = restartStat(MGL_STAT_CPU_EXPANSIONS);
+
+    waits = restartStat(MGL_STAT_GPU_WAITS);
+    glClear(GL_COLOR_BUFFER_BIT);
+    for (int i = 0; i < 8; i++)
+    {
+        glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_DRAW_INDIRECT_BUFFER, 0, 0, sizeof cmd);
+        glDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_SHORT, 0);
+    }
+    CHECK_MSG(restartStat(MGL_STAT_GPU_WAITS) == waits, "%u waits for the GPU in 8 draws",
+              restartStat(MGL_STAT_GPU_WAITS) - waits);
+    CHECK_MSG(restartStat(MGL_STAT_CPU_EXPANSIONS) == expanded, "%u draws cut up on the CPU",
+              restartStat(MGL_STAT_CPU_EXPANSIONS) - expanded);
+    scene_check(&s, 1, 0, 1);
+
+    /* and a restart written through the mapping is seen at the next draw */
+    if (mapped)
+    {
+        memcpy(mapped, cut, sizeof cut);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_SHORT, 0);
+        /* the right quad keeps 4, 5, 6 only: its other half stays black */
+        unsigned char *px = mgl_read_rgba8(&s.t), lo[4] = { 0 };
+
+        if (px)
+            mgl_pixel_at(px, &s.t, 3 * W / 4 - 4, H / 2 + 8, lo);
+        free(px);
+        CHECK_MSG(lo[1] < 60, "the restart written through the mapping was drawn as vertex 0: %d", lo[1]);
+    }
+
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+    glDeleteBuffers(1, &pers);
+    glDeleteBuffers(1, &src);
+    glDeleteBuffers(1, &ind);
+    free(init);
+    scene_end(&s);
+}
