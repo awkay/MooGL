@@ -27,26 +27,26 @@ Everything below is on top of upstream MooGL v0.7.0 (commit `aea0e4d`). [CHANGEL
 2. **Lower CPU cost per frame and fewer render passes.** Dirty bits and an orphan pool for streamed buffers; state setters that return early when nothing changes; a per-program uniform location table; per-buffer tracking of the byte ranges pending GPU work can touch, so `glBufferSubData` writes directly when nothing reads those bytes; a commit budget at framebuffer switches, with fences riding on the command buffer; clears drawn into the open pass; per-slot shadows of buffer, texture and sampler bindings; pipeline reuse; a present path that hands the back buffer over without a copy; CPU readers that wait for pending GPU writes to the bytes they read; `glCopyBufferSubData` as a GPU blit; in-place partial uploads to compressed and depth-stencil textures.
 3. **Correctness fixes, each with tests,** found by reviewing everything the performance work touched: encoder ordering (no Metal "encoder already encoding" aborts); default-framebuffer semantics (a swap shows BACK, FRONT is the frame shown, `GL_FRONT_AND_BACK` draws into both, one depth/stencil buffer per window); stand-ins instead of dropped draws when a block, sampler or image has nothing bound; failed-relink rules (GL 4.6 §7.3); cull distances drawn through the geometry path (restart, instancing, `gl_DrawID`, transform feedback); primitive restart in lists and indirect draws; RGB32 buffer textures following their buffer; depth mipmaps; share-group races; and more.
 4. **Test and measurement tooling.** The GPU test suite (`build/mgl_tests`) has 1,926 tests, up from upstream v0.7.0's 1,516, and all of them also pass under Metal API validation (`MTL_DEBUG_LAYER=1`). Tests that need to observe a Metal abort run in a child process. `build/test_window` checks the window path. `build/mgl_bench` is a headless frame benchmark with per-frame driver counters (`MGLget(NULL, MGL_STAT_*, &v)`, declared in `MGLContext.h`).
-5. **Conformance** matched upstream at the end of the performance pass; the full list is to be re-run on the fixes since. See [Conformance](#conformance).
+5. **Conformance** is unchanged by the performance and correctness work: no case of the KHR-GL46 list differs from before it. See [Conformance](#conformance).
 
 ### Benchmark
 
-`build/mgl_bench`, Apple M1 Pro. Each scenario runs in a fresh headless compatibility context: 30 warm-up frames, then 200 timed frames. CPU ms is wall time from a frame's first GL call until `glFlush` returns. Passes is render passes per frame. Before is this library at the start of the performance work (item 2); the two libraries ran in 5 interleaved rounds. These numbers were measured at the end of the performance pass, before the later correctness fixes; they will be re-measured.
+`build/mgl_bench`, Apple M1 Pro. Each scenario runs in a fresh headless compatibility context: 30 warm-up frames, then 200 timed frames. CPU ms is wall time from a frame's first GL call until `glFlush` returns. Passes is render passes per frame. Before is this library at the start of the performance work (item 2); the two libraries ran in 5 interleaved rounds. The numbers are medians of those rounds, measured at commit `bba61f7` with every later correctness fix in.
 
 <!-- bench:begin -->
 | Scenario | One frame | CPU ms before | CPU ms after | Passes before | Passes after |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `game_frame_ranged` | `game_frame`, with the stream read through `glTexBufferRange` at each write, as Viewpoint does | 14.67 | 6.19 | 239 | 42 |
-| `game_frame` | 42 framebuffer switches, 40 programs, 1,500 draws with 4 textures and uniforms each, streamed writes, client arrays, a multi-draw-indirect of 300, readbacks, uploads, copies, a dispatch | 14.36 | 13.08 | 239 | 237 |
-| `stream_submit` | 100 × (4 `glBufferSubData` into an 8 MB ring, then a multi-draw-indirect of 4), as Viewpoint submits | 2.73 | 0.44 | 100 | 1 |
-| `sprite_batch_ring` | 360 × (orphan with `glBufferData(NULL)`, map unsynchronized, fill, draw) over 128 buffer pairs | 6.99 | 0.70 | 1 | 1 |
-| `redundant_state` | 1,500 identical draws plus 14 calls per draw that set what is already set | 8.31 | 0.76 | 1 | 1 |
-| `draws_uniform_table` | 1,500 draws, one of 17 float uniforms changed per draw | 12.06 | 1.01 | 1 | 1 |
-| `draws_uniforms` | 1,500 draws, each after 4 `glUniform*` calls | 1.78 | 1.20 | 1 | 1 |
-| `stream_buffer_unaligned` | 200 × (a 61-byte `glBufferSubData` at an odd offset, then a draw reading it through `glTexBuffer`) | 55.66 | 3.25 | 200 | 200 |
-| `tex_sub_image` | 50 × (a 64×64 `glTexSubImage2D`, then 2 draws) | 1.85 | 0.99 | 51 | 50 |
-| `clear_mid_pass` | scissored, masked and depth clears in the middle of a pass | 0.25 | 0.15 | 9 | 2 |
-| `program_switch_every` | 1,500 draws, switching among 40 programs on every draw | 6.56 | 6.09 | 1 | 1 |
+| `game_frame_ranged` | `game_frame`, with the stream read through `glTexBufferRange` at each write, as Viewpoint does | 14.65 | 6.40 | 239 | 42 |
+| `game_frame` | 42 framebuffer switches, 40 programs, 1,500 draws with 4 textures and uniforms each, streamed writes, client arrays, a multi-draw-indirect of 300, readbacks, uploads, copies, a dispatch | 14.15 | 9.29 | 239 | 237 |
+| `stream_submit` | 100 × (4 `glBufferSubData` into an 8 MB ring, then a multi-draw-indirect of 4), as Viewpoint submits | 2.67 | 0.46 | 100 | 1 |
+| `sprite_batch_ring` | 360 × (orphan with `glBufferData(NULL)`, map unsynchronized, fill, draw) over 128 buffer pairs | 6.34 | 0.73 | 1 | 1 |
+| `redundant_state` | 1,500 identical draws plus 14 calls per draw that set what is already set | 8.22 | 0.82 | 1 | 1 |
+| `draws_uniform_table` | 1,500 draws, one of 17 float uniforms changed per draw | 11.49 | 1.09 | 1 | 1 |
+| `draws_uniforms` | 1,500 draws, each after 4 `glUniform*` calls | 1.77 | 1.44 | 1 | 1 |
+| `stream_buffer_unaligned` | 200 × (a 61-byte `glBufferSubData` at an odd offset, then a draw reading it through `glTexBuffer`) | 55.85 | 3.26 | 200 | 200 |
+| `tex_sub_image` | 50 × (a 64×64 `glTexSubImage2D`, then 2 draws) | 1.80 | 1.00 | 51 | 50 |
+| `clear_mid_pass` | scissored, masked and depth clears in the middle of a pass | 0.25 | 0.16 | 9 | 2 |
+| `program_switch_every` | 1,500 draws, switching among 40 programs on every draw | 6.50 | 6.37 | 1 | 1 |
 <!-- bench:end -->
 
 To reproduce: `make bench`, run `build/mgl_bench --save before.txt` with `DYLD_LIBRARY_PATH` set to a folder holding the older `libmoogl.dylib`, then `build/mgl_bench --compare before.txt` with this one. The full run has 27 scenarios; `build/mgl_bench --list` names them.
@@ -58,14 +58,13 @@ In Project Zomboid with Viewpoint on the same M1 Pro, the game runs at about 40 
 Khronos VK-GL-CTS, run locally with `make cts` (64×64 FBO surface, default GL config). MooGL has not been submitted to Khronos and is not an officially conformant product.
 
 <!-- cts:begin -->
-| List | Revision | Cases | Passed | Failed | Not supported | Warnings |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| KHR-GL46 | end of the performance pass | 19,716 | 17,985 | 2 | 1,728 | 1 (compatibility) |
+| List | Cases | Passed | Failed | Not supported | Warnings |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| KHR-GL46 | 19,716 | 17,985 | 2 | 1,728 | 1 (compatibility) |
 <!-- cts:end -->
 
-- The full list has not been re-run since the correctness fixes that followed the performance pass; this table will be refreshed when it has. One run in between found 74 `KHR-GL46.cull_distance` cases broken by a rework of how `gl_CullDistance` programs draw; at this commit that group is back to its original result (202 passed, 16 not supported).
+- Measured at commit `bba61f7`. No case differs from this library as it was before the performance work (commit `ac0d4da`), run in the same setup. The `texture_cube_map_array` group (27 cases) is run on its own, because in one long run it exhausts GPU memory.
 - The two failures are `framebuffer_blit` cases. Under the default config the CTS surface gets a `DEPTH32F_STENCIL8` buffer, and blitting depth/stencil between that and a `DEPTH24_STENCIL8` buffer is `GL_INVALID_OPERATION` (GL 4.6 §18.3.1). Both pass with `--deqp-gl-config-name=rgba8888d24s8ms0`. `tests/gpu/test_cts_findings.c` reproduces both sequences.
-- Upstream's library at the base of this fork gives the same result in the same setup.
 - Upstream's v0.7.0 README reports, for the same KHR-GL46 list, 17,987 passed and 0 failed: the 17,985 above plus the two `framebuffer_blit` cases. It also reports KHR-Single (8,836 passed, 0 failed) and `texture_swizzle` (505 passed, 0 failed). This fork has not re-run those two.
 - The not-supported cases are ones the suite lets a driver decline, mostly optional extensions.
 
