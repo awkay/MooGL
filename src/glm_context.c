@@ -760,8 +760,18 @@ void destroyGLMContext(GLMContext ctx)
     mglESFree(ctx);
 #endif
 
-    // the copies of programs this context drew with are its own
+    void mglDropPipelineProgram(GLMContext ctx, ProgramPipeline *pp);
+
+    // the copies of programs this context drew with are its own, and so are
+    // the programs its pipelines drew with
     mglDropContextTwins(ctx);
+    for (size_t k = 0; k < ctx->state.program_pipeline_table.size; k++)
+    {
+        ProgramPipeline *pp = (ProgramPipeline *)ctx->state.program_pipeline_table.keys[k].data;
+
+        if (pp)
+            mglDropPipelineProgram(ctx, pp);
+    }
 
     bool last = leaveShareGroup(ctx);
     MGLShareGroup *group = ctx->state.share;

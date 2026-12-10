@@ -126,7 +126,8 @@ void mglGetTransformFeedbackVarying(GLMContext ctx, GLuint program, GLuint index
 
     ERROR_CHECK_RETURN(prog, mglProgramNameError(ctx, program));
     ERROR_CHECK_RETURN(bufSize >= 0, GL_INVALID_VALUE);
-    ERROR_CHECK_RETURN(index < (GLuint)prog->xfb_varying_count, GL_INVALID_VALUE);
+    // the varyings of the last link, not those set for the next one
+    ERROR_CHECK_RETURN(index < (GLuint)prog->linked_xfb_count, GL_INVALID_VALUE);
 
     {
         GLenum t;
@@ -147,12 +148,12 @@ void mglGetTransformFeedbackVarying(GLMContext ctx, GLuint program, GLuint index
     if (name == NULL || bufSize == 0)
         return;
 
-    n = (GLsizei)strlen(prog->xfb_varyings[index]);
+    n = (GLsizei)strlen(prog->linked_xfb_varyings[index]);
 
     if (n > bufSize - 1)
         n = bufSize - 1;
 
-    memcpy(name, prog->xfb_varyings[index], (size_t)n);
+    memcpy(name, prog->linked_xfb_varyings[index], (size_t)n);
     name[n] = '\0';
 
     if (length)

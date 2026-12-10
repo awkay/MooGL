@@ -28,6 +28,7 @@
 #include <string.h>
 
 #include "glm_context.h"
+#include "shaders.h"
 #include "compat.h"
 #include "mgl_log.h"
 
@@ -68,7 +69,9 @@ static void addShader(GLMContext ctx, GLuint prog, GLenum type, const char *src,
 // A twin is MGL's own: once linked it leaves the share group's tables, so no
 // application call finds it and the name it borrowed for the link is free
 // again. The same for the shaders MGL compiled for it, which stay attached.
-static void hideTwin(GLMContext ctx, Program *twin)
+// Also the program a pipeline draws with (pipeline_draw.c) and the copy a
+// program in use links on (program.c).
+void mglHideProgram(GLMContext ctx, Program *twin)
 {
     if (findProgram(ctx, twin->name) == twin)
         deleteHashElement(&SHARED(program_table), twin->name);
@@ -81,9 +84,7 @@ static void hideTwin(GLMContext ctx, Program *twin)
             // the application's own are left where they are
             if (sh && sh->delete_status && sh->refcount == 1 && findShader(ctx, sh->name) == sh)
             {
-                // shaders take their names from the programs' table
-                deleteHashElement(&SHARED(shader_table), sh->name);
-                releaseHashName(&SHARED(program_table), sh->name);
+                mglRemoveShaderName(ctx, sh->name);
             }
         }
 }
@@ -189,7 +190,7 @@ static Program *makeTwin(GLMContext ctx, Program *p, char *gs)
             if (shaders[i][k])
                 mglDeleteShader(ctx, shaders[i][k]);
 
-    hideTwin(ctx, twin);
+    mglHideProgram(ctx, twin);
 
     if (twin->link_status != GL_TRUE)
     {

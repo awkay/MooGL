@@ -1490,6 +1490,17 @@ void mglBufferCPUReadRange(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi)
         prepareCPUReadRange(ctx, ptr, lo, hi);
 }
 
+bool mglBufferGPUWritePending(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi)
+{
+    if (ptr == NULL || ptr->data.buffer_data == 0)
+        return false;
+
+    if (hi > ptr->data.buffer_size)
+        hi = ptr->data.buffer_size;
+
+    return lo < hi && cpuReadWouldWait(ctx, ptr, lo, hi);
+}
+
 // the buffer's contents, safe to read on the CPU
 const void *mglBufferCPUData(GLMContext ctx, Buffer *ptr)
 {

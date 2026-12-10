@@ -1487,8 +1487,9 @@ static inline int mglDebugCompute(void)
 // reads a stand-in prepareShortStorage filled on the GPU just before this
 // draw or dispatch, and what the shader changes in the bytes the buffer has
 // goes back when its encoder ends (copyBackShortStorage), which is before
-// anything after it runs. Returns NULL when the block fits, or is neither
-// kind of block.
+// anything after it runs. A uniform block whose bytes GPU work before it may
+// still be writing reads a stand-in filled the same way. Returns NULL when
+// the block fits, or is neither kind of block.
 - (const void *) shortBlock: (const BufferMap *) map buffer: (Buffer *) ptr pad: (GLubyte *) pad
                       arena: (id<MTLBuffer> __strong *) arena at: (NSUInteger *) at
 {
@@ -1505,7 +1506,7 @@ static inline int mglDebugCompute(void)
 
     bool storage = map->gl_buffer_type == _SHADER_STORAGE_BUFFER;
 
-    if (storage)
+    if (_shortStandIns)
     {
         NSMutableDictionary *e = [self shortStandInFor: ptr offset: off need: map->need];
 
@@ -1513,7 +1514,7 @@ static inline int mglDebugCompute(void)
         {
             *arena = e[@"chunk"];
             *at = [e[@"at"] unsignedIntegerValue];
-            if (!map->read_only && e[@"snap"] && ![_shortStorageBacks containsObject: e])
+            if (storage && !map->read_only && e[@"snap"] && ![_shortStorageBacks containsObject: e])
             {
                 if (_shortStorageBacks == nil)
                     _shortStorageBacks = [NSMutableArray array];
@@ -1523,8 +1524,8 @@ static inline int mglDebugCompute(void)
         }
     }
 
-    // a uniform block, or a storage block prepareShortStorage did not see:
-    // filled from what the CPU has now
+    // a uniform block no GPU work before it writes, or a storage block
+    // prepareShortStorage did not see: filled from what the CPU has now
     id<MTLBuffer> mtl = (__bridge id<MTLBuffer>)ptr->data.mtl_data;
     // the bytes that are the buffer's to GL
     size_t gl_size = (size_t)MAX(ptr->size, 0);
@@ -1636,8 +1637,10 @@ static void runBytes(id<MTLComputeCommandEncoder> enc, NSUInteger n)
 // (GL 4.6 7.13.2; 6.4 leaves only those past the end undefined). So before
 // the next draw or dispatch the open encoder ends, which puts back what the
 // last one changed; and each stand-in this one binds is filled on the GPU,
-// after everything before it and before it. A program with no storage
-// blocks pays one comparison.
+// after everything before it and before it. A short uniform block gets the
+// same fill when work before it may still write its bytes, which the CPU
+// copy does not have yet (7.13.2 again); otherwise the CPU copy is current
+// and the pass goes on. A program with no blocks pays one comparison.
 - (void) prepareShortStorage: (bool) compute
 {
     if (_shortStorageBacks.count)
@@ -1646,31 +1649,35 @@ static void runBytes(id<MTLComputeCommandEncoder> enc, NSUInteger n)
 
     Program *p = ctx->state.program;
 
-    if (p == NULL || p->resources.count[MGL_RES_STORAGE_BLOCK] == 0)
+    if (p == NULL || (p->resources.count[MGL_RES_STORAGE_BLOCK] == 0 && p->resources.count[MGL_RES_UNIFORM_BLOCK] == 0))
         return;
 
-    BufferBaseTarget *bound = ctx->state.buffer_base[_SHADER_STORAGE_BUFFER].buffers;
     NSMutableArray *found = nil;
 
+    for (int pass = 0; pass < 2; pass++)
     for (int stage = 0; stage < _MAX_SHADER_TYPES; stage++)
     {
+        bool uniform = pass == 1;
+        BufferBaseTarget *bound = ctx->state.buffer_base[uniform ? _UNIFORM_BUFFER : _SHADER_STORAGE_BUFFER].buffers;
+        int type = uniform ? SPVC_RESOURCE_TYPE_UNIFORM_BUFFER : SPVC_RESOURCE_TYPE_STORAGE_BUFFER;
         SpirvResourceList *list;
 
         if ((stage == _COMPUTE_SHADER) != compute)
             continue;
-        list = &p->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_STORAGE_BUFFER];
+        list = &p->spirv_resources_list[stage][type];
 
         for (GLuint i = 0; i < list->count; i++)
         {
             SpirvResource *res = &list->list[i];
-            size_t need = res->fixed_size > 0 ? (size_t)res->fixed_size : res->block_size > 0 ? (size_t)res->block_size : 0;
+            size_t need = !uniform && res->fixed_size > 0 ? (size_t)res->fixed_size
+                        : res->block_size > 0 ? (size_t)res->block_size : 0;
             bool per_element = res->array_size >= 1 && res->element_binding;
             GLint instances = per_element ? res->array_size : 1;
 
             if (res->msl_guess || need == 0)
                 continue;
 
-            GLuint binding = (GLuint)[self getProgramBinding: stage type: SPVC_RESOURCE_TYPE_STORAGE_BUFFER index: (int)i];
+            GLuint binding = (GLuint)[self getProgramBinding: stage type: type index: (int)i];
 
             for (GLint e = 0; e < instances; e++)
             {
@@ -1684,6 +1691,11 @@ static void runBytes(id<MTLComputeCommandEncoder> enc, NSUInteger n)
                 gl_size = (size_t)MAX(buf->size, 0);
                 have = buf->data.mtl_data ? buf->data.mtl_length : gl_size;
                 if (off < have && have - off >= need)
+                    continue;
+
+                // a uniform block is read only: the CPU copy serves unless
+                // GPU work recorded before may still write what it reads
+                if (uniform && !(off < gl_size && mglBufferGPUWritePending(ctx, buf, off, gl_size)))
                     continue;
 
                 // the stand-in is filled from the Metal buffer, which a small
@@ -1709,12 +1721,12 @@ static void runBytes(id<MTLComputeCommandEncoder> enc, NSUInteger n)
                     if (found == nil)
                         found = [NSMutableArray array];
                     hit = [@{ @"buf": [NSValue valueWithPointer: buf], @"off": @(off), @"need": @(need),
-                              @"avail": @(avail), @"writes": @(!res->read_only) } mutableCopy];
+                              @"avail": @(avail), @"writes": @(!uniform && !res->read_only) } mutableCopy];
                     [found addObject: hit];
                 }
                 if (need > [hit[@"need"] unsignedLongValue])
                     hit[@"need"] = @(need);
-                if (!res->read_only)
+                if (!uniform && !res->read_only)
                     hit[@"writes"] = @YES;
             }
         }

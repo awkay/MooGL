@@ -190,11 +190,15 @@ Program *newProgram(GLMContext ctx, GLuint program)
     return ptr;
 }
 
+Program *findProgram(GLMContext ctx, GLuint program);
+
+// both find the programs MGL keeps out of the tables while it is writing them
+// (findProgram), whose state is written through their names
 Program *getProgram(GLMContext ctx, GLuint program)
 {
     Program *ptr;
 
-    ptr = (Program *)searchHashTable(&SHARED(program_table), program);
+    ptr = findProgram(ctx, program);
 
     if (!ptr)
     {
@@ -210,7 +214,7 @@ int isProgram(GLMContext ctx, GLuint program)
 {
     Program *ptr;
 
-    ptr = (Program *)searchHashTable(&SHARED(program_table), program);
+    ptr = findProgram(ctx, program);
 
     if (ptr)
         return 1;
@@ -224,6 +228,9 @@ Program *findProgram(GLMContext ctx, GLuint program)
 
     if (ctx->twin_in_hand && ctx->twin_in_hand->name == program)
         return ctx->twin_in_hand;
+
+    if (ctx->pipeline_in_hand && ctx->pipeline_in_hand->name == program)
+        return ctx->pipeline_in_hand;
 
     ptr = (Program *)searchHashTable(&SHARED(program_table), program);
 
@@ -474,7 +481,7 @@ void mglFreeProgram(GLMContext ctx, Program *ptr)
                 // linked, and its name may be someone else's by now
                 if (findShader(ctx, sptr->name) == sptr)
                 {
-                    deleteHashElement(&SHARED(shader_table), sptr->name);
+                    mglRemoveShaderName(ctx, sptr->name);
                     mglForgetObjectLabel(ctx, GL_SHADER, sptr->name, NULL);
                 }
                 mglFreeShader(ctx, sptr);
@@ -675,7 +682,7 @@ void mglDetachShader(GLMContext ctx, GLuint program, GLuint shader)
     
     if (sptr->refcount == 0 && sptr->delete_status)
     {
-        deleteHashElement(&SHARED(shader_table), sptr->name);
+        mglRemoveShaderName(ctx, sptr->name);
         mglForgetObjectLabel(ctx, GL_SHADER, sptr->name, NULL);
         mglFreeShader(ctx, sptr);
     }
@@ -4362,11 +4369,32 @@ static glslang_shader_t *companionShader(GLMContext ctx, GLenum gl_type, const c
 }
 static void scanMsl(Spirv *sp);
 
+static GLenum slotGLType(int slot)
+{
+    switch (slot)
+    {
+        case _VERTEX_SHADER:          return GL_VERTEX_SHADER;
+        case _TESS_CONTROL_SHADER:    return GL_TESS_CONTROL_SHADER;
+        case _TESS_EVALUATION_SHADER: return GL_TESS_EVALUATION_SHADER;
+        case _GEOMETRY_SHADER:        return GL_GEOMETRY_SHADER;
+        case _FRAGMENT_SHADER:        return GL_FRAGMENT_SHADER;
+        default:                      return GL_COMPUTE_SHADER;
+    }
+}
+
+static void deleteUnits(glslang_shader_t **units)
+{
+    for (int k = 0; units[k]; k++)
+    {
+        glslang_shader_delete(units[k]);
+        units[k] = NULL;
+    }
+}
 
 // A generated stage's SPIR-V depends only on its source, the stage it is
 // linked against, and how glslang is set up for them.
 static bool generatedCacheKey(GLMContext ctx, GLenum gl_type, const char *src, GLenum companion_type,
-                              const char *companion_src, char hex[65])
+                              const char *companion_src, const char *const *unit_src, int unit_count, char hex[65])
 {
     glslang_input_t in;
     MglHash h;
@@ -4379,6 +4407,9 @@ static bool generatedCacheKey(GLMContext ctx, GLenum gl_type, const char *src, G
     mglHashStr(&h, src);
     mglHashU32(&h, companion_type);
     mglHashStr(&h, companion_src);
+    mglHashU32(&h, (uint32_t)unit_count);
+    for (int k = 0; k < unit_count; k++)
+        mglHashStr(&h, unit_src[k]);
 
     initGLSLInput(ctx, gl_type, src, &in);
     mglHashU32(&h, in.stage);
@@ -4403,7 +4434,19 @@ static bool buildGeneratedStageInto(GLMContext ctx, Program *pptr, GLenum gl_typ
     glslang_stage_t stage;
     Spirv *sp = dest ? dest : (spirv_slot >= 0 ? &pptr->spirv[spirv_slot] : &pptr->gs_passthrough);
     char key[65];
-    bool keyed = generatedCacheKey(ctx, gl_type, src, companion_type, companion_src, key);
+    // a stage made of more than one shader object: the generated text stands
+    // for the one with main, and the others go into the link as they are
+    const char *unit_src[MGL_STAGE_EXTRA_UNITS] = { NULL };
+    glslang_shader_t *units[MGL_STAGE_EXTRA_UNITS + 1] = { NULL };
+    int unit_count = 0;
+
+    // (as linkProgram kept them; a generated compute stage has none)
+    if (pptr && spirv_slot >= 0 && spirv_slot < _MAX_SHADER_TYPES && gl_type == slotGLType(spirv_slot))
+        for (int k = 0; k < MGL_STAGE_EXTRA_UNITS; k++)
+            if (pptr->unit_src[spirv_slot][k])
+                unit_src[unit_count++] = pptr->unit_src[spirv_slot][k];
+
+    bool keyed = generatedCacheKey(ctx, gl_type, src, companion_type, companion_src, unit_src, unit_count, key);
     MglBlob cached = { 0 };
     bool hit = keyed && mglShaderCacheGet("generated", key, &cached);
 
@@ -4433,6 +4476,15 @@ static bool buildGeneratedStageInto(GLMContext ctx, Program *pptr, GLenum gl_typ
 
     companion = companionShader(ctx, companion_type, companion_src);
 
+    for (int k = 0; k < unit_count; k++)
+        if ((units[k] = companionShader(ctx, gl_type, unit_src[k])) == NULL)
+        {
+            MGL_ERR("MGL Error: a shader object of program %u's stage would not compile again\n", pptr->name);
+            glslang_shader_delete(companion);
+            deleteUnits(units);
+            return false;
+        }
+
     initGLSLInput(ctx, gl_type, src, &input);
     stage = input.stage;
 
@@ -4441,6 +4493,7 @@ static bool buildGeneratedStageInto(GLMContext ctx, Program *pptr, GLenum gl_typ
     if (shader == NULL)
     {
         glslang_shader_delete(companion);
+        deleteUnits(units);
         return false;
     }
 
@@ -4455,6 +4508,7 @@ static bool buildGeneratedStageInto(GLMContext ctx, Program *pptr, GLenum gl_typ
                 glslang_shader_get_info_log(shader), src);
         glslang_shader_delete(shader);
         glslang_shader_delete(companion);
+        deleteUnits(units);
 
         return false;
     }
@@ -4465,6 +4519,7 @@ static bool buildGeneratedStageInto(GLMContext ctx, Program *pptr, GLenum gl_typ
     {
         glslang_shader_delete(shader);
         glslang_shader_delete(companion);
+        deleteUnits(units);
         return false;
     }
 
@@ -4474,6 +4529,9 @@ static bool buildGeneratedStageInto(GLMContext ctx, Program *pptr, GLenum gl_typ
     // between them the same way it did for the real program
     if (companion)
         glslang_program_add_shader(prog, companion);
+
+    for (int k = 0; units[k]; k++)
+        glslang_program_add_shader(prog, units[k]);
 
     if (!glslang_program_link(prog, GLSLANG_MSG_DEFAULT_BIT) || !mapProgramIO(prog, stage))
     {
@@ -4489,6 +4547,7 @@ static bool buildGeneratedStageInto(GLMContext ctx, Program *pptr, GLenum gl_typ
         glslang_program_delete(prog);
         glslang_shader_delete(shader);
         glslang_shader_delete(companion);
+        deleteUnits(units);
         mglBlobFree(&cached);
 
         // what the retry makes is kept under its own key
@@ -4513,6 +4572,7 @@ static bool buildGeneratedStageInto(GLMContext ctx, Program *pptr, GLenum gl_typ
         glslang_program_delete(prog);
         glslang_shader_delete(shader);
         glslang_shader_delete(companion);
+        deleteUnits(units);
 
         return false;
     }
@@ -4570,6 +4630,7 @@ translate:
     glslang_program_delete(prog);
     glslang_shader_delete(shader);
     glslang_shader_delete(companion);
+        deleteUnits(units);
 
     if (sp->msl_str == NULL)
         return false;
@@ -6763,7 +6824,23 @@ static void adoptLink(Program *p, Program *twin)
 #undef MGL_KEEP
 }
 
+static void relinkInUseLocked(GLMContext ctx, Program *p);
+
+// The copy is MGL's own: the share group's lock is held from its name's first
+// use to its last, so no other context sees the name, and once linked it
+// leaves the tables (mglHideProgram) and is freed directly.
 static void relinkInUse(GLMContext ctx, Program *p)
+{
+    MGLShareGroup *g = ctx->state.share;
+
+    if (g)
+        pthread_mutex_lock(&g->lock);
+    relinkInUseLocked(ctx, p);
+    if (g)
+        pthread_mutex_unlock(&g->lock);
+}
+
+static void relinkInUseLocked(GLMContext ctx, Program *p)
 {
     GLuint name = mglCreateProgram(ctx);
     Program *twin = findProgram(ctx, name);
@@ -6823,7 +6900,8 @@ static void relinkInUse(GLMContext ctx, Program *p)
     }
 
     // the twin goes, with the old executable when the program took the new one
-    mglDeleteProgram(ctx, name);
+    mglHideProgram(ctx, twin);
+    mglFreeProgram(ctx, twin);
 }
 
 // Why glslang will not link the program's own shaders together, or NULL if
@@ -6902,9 +6980,10 @@ static void linkProgram(GLMContext ctx, GLuint program)
     // the new executable's uniforms start from their initialisers or zero
     mglResetProgramUniforms(ctx, pptr);
 
-    // every link gets a number no other link has had
+    // every link gets a number no other link has had, even with two
+    // contexts linking at once
     static GLuint serial;
-    pptr->link_serial = ++serial;
+    pptr->link_serial = __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED);
     pptr->maps_serial = mglNextMapsSerial();
     // a program in use maps its buffers again for the new link at the next
     // draw; an ended render pass no longer forces that remap
@@ -7909,21 +7988,23 @@ void mglGetProgramiv(GLMContext ctx, GLuint program, GLenum pname, GLint *params
             *params = pptr->link_status == GL_TRUE ? pptr->resources.count[MGL_RES_ATOMIC_BUFFER] : 0;
             break;
 
+        // GL 4.6 section 11.1.2.1: what the last link took, not what
+        // glTransformFeedbackVaryings has set for the next one
         case GL_TRANSFORM_FEEDBACK_VARYINGS:
-            *params = pptr->link_status == GL_TRUE ? pptr->xfb_varying_count : 0;
+            *params = pptr->link_status == GL_TRUE ? pptr->linked_xfb_count : 0;
             break;
 
         case GL_TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH:
             if (linkedFromSpirv(pptr)) { *params = 1; break; }
             *params = 0;
 
-            for (GLsizei v = 0; pptr->link_status == GL_TRUE && v < pptr->xfb_varying_count; v++)
-                if (pptr->xfb_varyings[v] && (GLint)strlen(pptr->xfb_varyings[v]) + 1 > *params)
-                    *params = (GLint)strlen(pptr->xfb_varyings[v]) + 1;
+            for (GLsizei v = 0; pptr->link_status == GL_TRUE && v < pptr->linked_xfb_count; v++)
+                if (pptr->linked_xfb_varyings[v] && (GLint)strlen(pptr->linked_xfb_varyings[v]) + 1 > *params)
+                    *params = (GLint)strlen(pptr->linked_xfb_varyings[v]) + 1;
             break;
 
         case GL_TRANSFORM_FEEDBACK_BUFFER_MODE:
-            *params = pptr->xfb_buffer_mode ? pptr->xfb_buffer_mode : GL_INTERLEAVED_ATTRIBS;
+            *params = pptr->linked_xfb_mode ? pptr->linked_xfb_mode : GL_INTERLEAVED_ATTRIBS;
             break;
         case GL_COMPUTE_WORK_GROUP_SIZE:
             // only a successfully linked program with a compute stage has one
@@ -8756,14 +8837,14 @@ static GLint shaderXfbVaryingCount(Program *p)
     return n;
 }
 
-// the recorded buffers the API varyings fill: one, one each, or one more per
-// gl_NextBuffer
+// the recorded buffers the last link's API varyings fill: one, one each, or
+// one more per gl_NextBuffer
 static GLint apiXfbBufferCount(Program *p)
 {
-    GLint n = p->xfb_varying_count > 0 ? 1 : 0;
+    GLint n = p->linked_xfb_count > 0 ? 1 : 0;
 
-    for (GLint v = 1; v < p->xfb_varying_count; v++)
-        if (p->xfb_buffer_mode == GL_SEPARATE_ATTRIBS || !strcmp(p->xfb_varyings[v - 1], "gl_NextBuffer"))
+    for (GLint v = 1; v < p->linked_xfb_count; v++)
+        if (p->linked_xfb_mode == GL_SEPARATE_ATTRIBS || !strcmp(p->linked_xfb_varyings[v - 1], "gl_NextBuffer"))
             n++;
 
     return n;
@@ -8873,7 +8954,7 @@ static GLint piqCount(Program *p, GLenum iface)
     }
 
     if (iface == GL_TRANSFORM_FEEDBACK_VARYING)
-        return xfbFromShader(p) ? shaderXfbVaryingCount(p) : p->xfb_varying_count;
+        return xfbFromShader(p) ? shaderXfbVaryingCount(p) : p->linked_xfb_count;
 
     if (iface == GL_TRANSFORM_FEEDBACK_BUFFER)
         return xfbFromShader(p) ? p->resources.count[MGL_RES_XFB_BUFFER] : apiXfbBufferCount(p);
@@ -8968,16 +9049,16 @@ static bool piqItem(Program *p, GLenum iface, GLint index, PiqItem *it)
 
         // gl_SkipComponents after a buffer's last varying report no offset of
         // their own, but the room they take is still the buffer's
-        if (!xfbFromShader(p) && p->xfb_buffer_mode != GL_SEPARATE_ATTRIBS)
+        if (!xfbFromShader(p) && p->linked_xfb_mode != GL_SEPARATE_ATTRIBS)
         {
             GLint seg = 0, trailing = 0, skip;
 
-            for (GLint v = 0; v < p->xfb_varying_count; v++)
+            for (GLint v = 0; v < p->linked_xfb_count; v++)
             {
-                if (!strcmp(p->xfb_varyings[v], "gl_NextBuffer"))
+                if (!strcmp(p->linked_xfb_varyings[v], "gl_NextBuffer"))
                     seg++;
                 else if (seg == index)
-                    trailing = xfbSpecial(p->xfb_varyings[v], &skip) ? trailing + 4 * skip : 0;
+                    trailing = xfbSpecial(p->linked_xfb_varyings[v], &skip) ? trailing + 4 * skip : 0;
             }
 
             end += trailing;
@@ -9004,10 +9085,10 @@ static bool piqItem(Program *p, GLenum iface, GLint index, PiqItem *it)
         return true;
     }
 
-    // transform feedback: the names exactly as recorded, typed from what the
-    // capturing stage writes
+    // transform feedback: the names exactly as the last link recorded them,
+    // typed from what the capturing stage writes
     {
-        const char *name = p->xfb_varyings[index];
+        const char *name = p->linked_xfb_varyings[index];
         GLint skip = 0;
         GLint buffer = 0, offset = 0;
 
@@ -9015,7 +9096,7 @@ static bool piqItem(Program *p, GLenum iface, GLint index, PiqItem *it)
 
         for (GLint i = 0; i <= index; i++)
         {
-            const char *vn = p->xfb_varyings[i];
+            const char *vn = p->linked_xfb_varyings[i];
             GLint vskip = 0, vsize = 1;
             GLenum vtype = GL_NONE;
 
@@ -9032,7 +9113,7 @@ static bool piqItem(Program *p, GLenum iface, GLint index, PiqItem *it)
                 continue;
             }
 
-            if (p->xfb_buffer_mode == GL_SEPARATE_ATTRIBS && i > 0)
+            if (p->linked_xfb_mode == GL_SEPARATE_ATTRIBS && i > 0)
             {
                 buffer = i;
                 offset = 0;
@@ -9100,10 +9181,10 @@ void mglXfbVaryingTypeSize(Program *p, GLuint index, GLenum *type, GLsizei *size
     *type = GL_NONE;
     *size = 1;
 
-    if (index >= (GLuint)p->xfb_varying_count)
+    if (index >= (GLuint)p->linked_xfb_count)
         return;
 
-    if (xfbSpecial(p->xfb_varyings[index], &skip))
+    if (xfbSpecial(p->linked_xfb_varyings[index], &skip))
     {
         *size = skip ? skip : 1;
         return;

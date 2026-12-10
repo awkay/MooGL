@@ -23,7 +23,7 @@ The first entry of the awkay/MooGL line, which continues BryanHaley/MooGL from v
   texture refills.
 - `MGL_DEBUG_FRAMES=n` prints, every n seconds, one frame's clears, draws and blits with
   their state.
-- The test suite has 1,915 tests, and all of them pass under Metal API validation
+- The test suite has 1,925 tests, and all of them pass under Metal API validation
   (`MTL_DEBUG_LAYER=1`). Tests that need to see a Metal abort run in a child process.
 
 ### Faster

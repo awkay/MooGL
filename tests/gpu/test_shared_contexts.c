@@ -2231,3 +2231,312 @@ GPU_TEST(shared_contexts, two_contexts_drawing_one_culling_program_at_once)
     destroyGLMContext(c);
     MGLsetCurrentContext(h);
 }
+
+typedef struct {
+    GLMContext ctx;
+    GLuint prog, vbo;
+    GLint first;            // 0 draws the left half, 6 the right
+    int want;               // the channel the drawn half lights: 0 red, 1 green
+    int rebind;             // glUseProgram again before drawing
+    volatile int *go;
+    MGLTestTarget t;
+    GLuint vao;
+    int ready, wrong, draws;
+    GLenum error;
+} RelinkDraw;
+
+// One phase of draws in d's context. The program stays current after it, so a
+// relink between phases finds it in use; the target and vertex array are
+// made at the first phase and kept for the next.
+static void *relinkDraws(void *arg)
+{
+    RelinkDraw *d = (RelinkDraw *)arg;
+
+    MGLsetCurrentContext(d->ctx);
+    while (!__atomic_load_n(d->go, __ATOMIC_ACQUIRE))
+        ;
+
+    if (!d->ready && mgl_target_create(&d->t, W, H, GL_RGBA8, 0))
+    {
+        mgl_target_bind(&d->t);
+        glViewport(0, 0, W, H);
+        glGenVertexArrays(1, &d->vao);
+        glBindVertexArray(d->vao);
+        glBindBuffer(GL_ARRAY_BUFFER, d->vbo);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+        glEnableVertexAttribArray(0);
+        glUseProgram(d->prog);
+        glClearColor(0, 0, 0, 1);
+        d->ready = 1;
+    }
+    else if (d->ready && d->rebind)
+        glUseProgram(d->prog);
+
+    for (int i = 0; d->ready && i < 8; i++)
+    {
+        unsigned char *px, mine[4] = { 0 }, other[4] = { 0 };
+
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_TRIANGLES, d->first, 6);
+        px = mgl_read_rgba8(&d->t);
+        if (px)
+        {
+            mgl_pixel_at(px, &d->t, d->first == 0 ? W / 4 : 3 * W / 4, H / 2, mine);
+            mgl_pixel_at(px, &d->t, d->first == 0 ? 3 * W / 4 : W / 4, H / 2, other);
+        }
+        free(px);
+        d->draws++;
+        d->wrong += !(mine[d->want] > 250 && mine[1 - d->want] < 5 && mine[2] < 5 && other[0] < 5 && other[1] < 5);
+    }
+
+    d->error = mgl_drain_errors();
+    glFinish();
+    MGLsetCurrentContext(NULL);
+    return NULL;
+}
+
+// A program with cull distances in use in two contexts, each drawing it
+// through a copy of its own (above), linked again from one of them between
+// their draws. A link that succeeds reaches both once they bind it again; one
+// refused after glslang accepted it (a feedback varying no stage writes)
+// leaves both drawing with the last good link (GL 4.6 7.3). Run under Guard
+// Malloc, so a use of a copy freed with an old link faults.
+GPU_TEST(shared_contexts, two_contexts_drawing_one_culling_program_see_its_relinks)
+{
+    static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };
+    static const GLfloat halves[24] = {
+        -1, -1, 0, -1, 0, 1,   -1, -1, 0, 1, -1, 1,
+         0, -1, 1, -1, 1, 1,    0, -1, 1, 1,  0, 1,
+    };
+    static const char *vs_cull =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "uniform float k;\n"
+        "out float gl_CullDistance[1];\n"
+        "void main() { gl_Position = vec4(pos, 0.0, 1.0); gl_CullDistance[0] = 1.0 + k; }\n";
+    static const char *fs_red =
+        "#version 460 core\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = vec4(1, 0, 0, 1); }\n";
+    static const char *misspelt[] = { "misspelt" };
+    // what each phase draws, and whether it binds the program again first: a
+    // program whose last link failed cannot be bound
+    static const struct { int want, rebind; const char *what; } phase[3] = {
+        { 1, 0, "the first link" }, { 0, 1, "after the relink" }, { 0, 0, "after the refused relink" },
+    };
+    GLMContext h = MGLgetCurrentContext(), b, c;
+    GLuint vbo, vs, fs_g, fs_r, prog;
+    GLint ok = 0;
+    RelinkDraw d[2];
+
+    if (!mgl_run_in_child("shared_contexts.two_contexts_drawing_one_culling_program_see_its_relinks", guard))
+        return;
+
+    b = newContext(h);
+    c = newContext(h);
+    CHECK(b && c);
+    if (!b || !c)
+        return;
+
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof halves, halves, GL_STATIC_DRAW);
+
+    vs = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(vs, 1, &vs_cull, NULL);
+    glCompileShader(vs);
+    fs_g = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(fs_g, 1, &FS_GREEN, NULL);
+    glCompileShader(fs_g);
+    fs_r = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(fs_r, 1, &fs_red, NULL);
+    glCompileShader(fs_r);
+    prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs_g);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK(ok);
+    if (!ok)
+        return;
+    glFinish();
+
+    memset(d, 0, sizeof d);
+    for (int k = 0; k < 2; k++)
+    {
+        d[k].ctx = k ? c : b;
+        d[k].prog = prog;
+        d[k].vbo = vbo;
+        d[k].first = k ? 6 : 0;
+    }
+
+    for (int p = 0; p < 3; p++)
+    {
+        volatile int go = 0;
+        pthread_t th[2];
+
+        // the relinks are made from b on this thread, with neither context
+        // drawing
+        if (p > 0)
+        {
+            MGLsetCurrentContext(b);
+            if (p == 1)
+            {
+                glDetachShader(prog, fs_g);
+                glAttachShader(prog, fs_r);
+            }
+            else
+                glTransformFeedbackVaryings(prog, 1, misspelt, GL_INTERLEAVED_ATTRIBS);
+            glLinkProgram(prog);
+            glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+            CHECK_MSG(ok == (p == 1 ? GL_TRUE : GL_FALSE), "%s: LINK_STATUS is %d", phase[p].what, ok);
+            mgl_drain_errors();
+            glFinish();
+            MGLsetCurrentContext(h);
+        }
+
+        for (int k = 0; k < 2; k++)
+        {
+            d[k].want = phase[p].want;
+            d[k].rebind = phase[p].rebind;
+            d[k].go = &go;
+            d[k].wrong = d[k].draws = 0;
+            d[k].error = GL_NO_ERROR;
+            pthread_create(&th[k], NULL, relinkDraws, &d[k]);
+        }
+
+        __atomic_store_n(&go, 1, __ATOMIC_RELEASE);
+        for (int k = 0; k < 2; k++)
+        {
+            pthread_join(th[k], NULL);
+            CHECK_MSG(d[k].draws == 8 && d[k].wrong == 0, "%s: context %d made %d of 8 draws, %d of the wrong colour",
+                      phase[p].what, k, d[k].draws, d[k].wrong);
+            CHECK_MSG(d[k].error == GL_NO_ERROR, "%s: context %d raised 0x%x", phase[p].what, k, d[k].error);
+        }
+    }
+
+    for (int k = 0; k < 2; k++)
+    {
+        MGLsetCurrentContext(d[k].ctx);
+        glUseProgram(0);
+        if (d[k].ready)
+        {
+            glDeleteVertexArrays(1, &d[k].vao);
+            mgl_target_destroy(&d[k].t);
+        }
+        glFinish();
+    }
+
+    MGLsetCurrentContext(h);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs_g);
+    glDeleteShader(fs_r);
+    glDeleteBuffers(1, &vbo);
+    destroyGLMContext(b);
+    destroyGLMContext(c);
+    MGLsetCurrentContext(h);
+}
+
+enum { WATCHED_NAMES = 256 };
+
+// a program whose shaders stay attached, so it can be linked again; 0 if it
+// does not link
+static GLuint keptStagesProgram(const char *vs, const char *fs)
+{
+    const char *src[2] = { vs, fs };
+    const GLenum type[2] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+    GLuint p = glCreateProgram();
+    GLint ok = 0;
+
+    for (int i = 0; i < 2; i++)
+    {
+        GLuint sh = glCreateShader(type[i]);
+
+        glShaderSource(sh, 1, &src[i], NULL);
+        glCompileShader(sh);
+        glAttachShader(p, sh);
+        glDeleteShader(sh);
+    }
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok)
+    {
+        glDeleteProgram(p);
+        return 0;
+    }
+    return p;
+}
+
+typedef struct {
+    GLMContext ctx;
+    const GLboolean *was;   // the names that were programs or shaders before
+    volatile int started, done;
+    int seen;               // lookups that found a program or shader under another name
+} NameWatch;
+
+static void *watchNames(void *arg)
+{
+    NameWatch *w = (NameWatch *)arg;
+
+    MGLsetCurrentContext(w->ctx);
+    while (!__atomic_load_n(&w->done, __ATOMIC_ACQUIRE))
+    {
+        for (GLuint n = 1; n < WATCHED_NAMES; n++)
+            if (!w->was[n] && (glIsProgram(n) || glIsShader(n)))
+                w->seen++;
+        __atomic_add_fetch(&w->started, 1, __ATOMIC_RELEASE);
+    }
+    MGLsetCurrentContext(NULL);
+    return NULL;
+}
+
+// A program in use links again on a copy of itself, which keeps the old
+// executable should the link fail. That copy is MGL's own: another context of
+// the share group, looking up names while the link runs, finds no program or
+// shader the application never made.
+GPU_TEST(shared_contexts, a_relink_in_use_shows_another_context_no_new_name)
+{
+    static GLboolean was[WATCHED_NAMES];
+    GLMContext h = MGLgetCurrentContext(), b = newContext(h);
+    GLuint prog = keptStagesProgram(VS, FS_GREEN);
+    NameWatch w;
+    pthread_t th;
+
+    CHECK(b != NULL);
+    CHECK(prog != 0);
+    if (!b || !prog)
+        return;
+
+    glUseProgram(prog);
+    for (GLuint n = 1; n < WATCHED_NAMES; n++)
+        was[n] = glIsProgram(n) || glIsShader(n);
+
+    memset(&w, 0, sizeof w);
+    w.ctx = b;
+    w.was = was;
+    pthread_create(&th, NULL, watchNames, &w);
+    while (__atomic_load_n(&w.started, __ATOMIC_ACQUIRE) < 2)
+        ;
+
+    for (int i = 0; i < 20; i++)
+    {
+        GLint ok = 0;
+
+        glLinkProgram(prog);
+        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        CHECK(ok);
+    }
+
+    __atomic_store_n(&w.done, 1, __ATOMIC_RELEASE);
+    pthread_join(th, NULL);
+    CHECK_MSG(w.seen == 0, "the other context found %d programs or shaders under names the application never made",
+              w.seen);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(h);
+}

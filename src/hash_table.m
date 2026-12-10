@@ -297,6 +297,14 @@ void releaseHashName(HashTable *table, GLuint name)
     unlockTable(table);
 }
 
+void removeHashElement(HashTable *table, GLuint name)
+{
+    lockTable(table);
+    if (name < table->size)
+        table->keys[name].data = NULL;
+    unlockTable(table);
+}
+
 void deleteHashElement(HashTable *table, GLuint name)
 {
     lockTable(table);

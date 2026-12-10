@@ -646,6 +646,8 @@ GPU_TEST(xfb, varyings_are_copied_not_referenced)
     char out[64] = { 0 };
     GLsizei len = 0, size = 0;
     GLenum type = 0;
+    GLuint vs, fs;
+    GLint ok = 0;
 
     CHECK(p != 0);
     if (!p) return;
@@ -654,7 +656,7 @@ GPU_TEST(xfb, varyings_are_copied_not_referenced)
     glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, t);
 
     strcpy(name0, "v_col");
-    strcpy(name1, "v_other");
+    strcpy(name1, "gl_SkipComponents1");
     names[0] = name0;
     names[1] = name1;
 
@@ -665,13 +667,27 @@ GPU_TEST(xfb, varyings_are_copied_not_referenced)
     memset(name0, 'X', sizeof name0);
     memset(name1, 'X', sizeof name1);
 
+    // the varyings take effect at the next link (GL 4.6 11.1.2.1), which
+    // mgl_build_program left no shaders attached for
+    vs = glCreateShader(GL_VERTEX_SHADER);
+    fs = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(vs, 1, &VS_IO, NULL);
+    glShaderSource(fs, 1, &FS_IO, NULL);
+    glCompileShader(vs);
+    glCompileShader(fs);
+    glAttachShader(p, vs);
+    glAttachShader(p, fs);
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_TRUE);
+
     glGetTransformFeedbackVarying(p, 0, sizeof out, &len, &size, &type, out);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
     CHECK_STR_EQ(out, "v_col");
     CHECK_EQ_INT(size, 1);
 
     glGetTransformFeedbackVarying(p, 1, sizeof out, &len, &size, &type, out);
-    CHECK_STR_EQ(out, "v_other");
+    CHECK_STR_EQ(out, "gl_SkipComponents1");
 
     glGetTransformFeedbackVarying(p, 5, sizeof out, &len, &size, &type, out);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
@@ -679,6 +695,8 @@ GPU_TEST(xfb, varyings_are_copied_not_referenced)
     glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, 0);
     glDeleteTransformFeedbacks(1, &t);
     glDeleteProgram(p);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
 }
 
 GPU_TEST(xfb, varyings_reject_bad_arguments)

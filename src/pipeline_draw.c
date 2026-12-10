@@ -30,6 +30,7 @@
 
 #include "glm_context.h"
 #include "mgl_log.h"
+#include "programs.h"
 
 GLuint mglCreateProgram(GLMContext ctx);
 void mglDeleteProgram(GLMContext ctx, GLuint program);
@@ -116,11 +117,15 @@ const char *mglPipelineProblem(const ProgramPipeline *pp)
 
 void mglDropPipelineProgram(GLMContext ctx, ProgramPipeline *pp)
 {
+    // MGL's own, in no table: freed here, never through a name
     if (pp->merged)
     {
-        ctx->error_suppress++;
-        mglDeleteProgram(ctx, pp->merged->name);
-        ctx->error_suppress--;
+        Program *merged = pp->merged;
+
+        if (ctx->pipeline_in_hand == merged)
+            ctx->pipeline_in_hand = NULL;
+        pp->merged = NULL;
+        mglFreeProgram(ctx, merged);
     }
 
     pp->merged = NULL;
@@ -305,7 +310,27 @@ static char *stageSource(ProgramPipeline *pp, int s)
     return src;
 }
 
+static Program *linkMergedLocked(GLMContext ctx, ProgramPipeline *pp);
+
+// The stages linked as one program, which is MGL's own: once linked it leaves
+// the share group's tables (mglHideProgram), so no application call finds it
+// by the name it borrowed. The share group's lock is held from that name's
+// first use to its last, so no other context sees it either.
 static Program *linkMerged(GLMContext ctx, ProgramPipeline *pp)
+{
+    MGLShareGroup *g = ctx->state.share;
+    Program *merged;
+
+    if (g)
+        pthread_mutex_lock(&g->lock);
+    merged = linkMergedLocked(ctx, pp);
+    if (g)
+        pthread_mutex_unlock(&g->lock);
+
+    return merged;
+}
+
+static Program *linkMergedLocked(GLMContext ctx, ProgramPipeline *pp)
 {
     GLuint name = mglCreateProgram(ctx);
     Program *merged = findProgram(ctx, name);
@@ -334,9 +359,10 @@ static Program *linkMerged(GLMContext ctx, ProgramPipeline *pp)
 
     Program *last = lastVertexStage(pp);
 
-    if (last && last->xfb_varying_count > 0)
-        mglTransformFeedbackVaryings(ctx, name, last->xfb_varying_count,
-                                     (const GLchar *const *)last->xfb_varyings, last->xfb_buffer_mode);
+    // the varyings its last link took, like the stage sources above
+    if (last && last->linked_xfb_count > 0)
+        mglTransformFeedbackVaryings(ctx, name, last->linked_xfb_count,
+                                     (const GLchar *const *)last->linked_xfb_varyings, last->linked_xfb_mode);
 
     Program *vs = pp->stage_programs[_VERTEX_SHADER];
     Program *fs = pp->stage_programs[_FRAGMENT_SHADER];
@@ -354,11 +380,13 @@ static Program *linkMerged(GLMContext ctx, ProgramPipeline *pp)
         if (shaders[s])
             mglDeleteShader(ctx, shaders[s]);
 
+    mglHideProgram(ctx, merged);
+
     if (merged->link_status != GL_TRUE)
     {
         MGL_ERR("MGL Error: program pipeline %u does not link as one program:\n%s\n",
                 pp->name, merged->log ? merged->log : "");
-        mglDeleteProgram(ctx, name);
+        mglFreeProgram(ctx, merged);
         return NULL;
     }
 
@@ -606,8 +634,15 @@ static Program *pipelineProgram(GLMContext ctx, ProgramPipeline *pp)
         }
     }
 
+    // its state is written through its name, which only this finds it by
     if (pp->merged)
+    {
+        Program *was = ctx->pipeline_in_hand;
+
+        ctx->pipeline_in_hand = pp->merged;
         copyStageState(ctx, pp, pp->merged);
+        ctx->pipeline_in_hand = was;
+    }
 
     return pp->merged;
 }
@@ -674,6 +709,10 @@ static int enter(GLMContext ctx, bool compute)
     STATE(program) = p;
     STATE(dirty_bits) |= DIRTY_PROGRAM;
 
+    // the draw finds the merged program by its name too
+    if (p == pp->merged)
+        ctx->pipeline_in_hand = p;
+
     return RUN_SWAPPED;
 }
 
@@ -681,6 +720,7 @@ static void leave(GLMContext ctx)
 {
     STATE(program) = NULL;
     STATE(dirty_bits) |= DIRTY_PROGRAM;
+    ctx->pipeline_in_hand = NULL;
 }
 
 #define WRAP(fn, params, args, compute)               \

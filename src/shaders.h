@@ -26,5 +26,8 @@
 
 Shader *findShader(GLMContext ctx, GLuint shader);
 void mglFreeShader(GLMContext ctx, Shader *ptr);
+// takes a shader out of the table, its name back to the set shaders and
+// programs share
+void mglRemoveShaderName(GLMContext ctx, GLuint shader);
 
 #endif /* shaders_h */

@@ -615,6 +615,92 @@ GPU_TEST(transform_feedback, varyings_belong_to_the_program)
     glDeleteProgram(prog);
 }
 
+// The four queries GL 4.6 section 7.14 gives for the recorded varyings, each
+// checked against what the program should report.
+static void checkRecordedVaryings(GLuint prog, const char *const *want, GLint count, GLint longest, GLint mode,
+                                  const char *when)
+{
+    GLint v = -1;
+    char name[64];
+    GLsizei len = 0, size = 0;
+    GLenum type = 0;
+
+    glGetProgramiv(prog, GL_TRANSFORM_FEEDBACK_VARYINGS, &v);
+    CHECK_MSG(v == count, "%s: TRANSFORM_FEEDBACK_VARYINGS is %d, want %d", when, v, count);
+    v = -1;
+    glGetProgramiv(prog, GL_TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH, &v);
+    CHECK_MSG(v == longest, "%s: TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH is %d, want %d", when, v, longest);
+    v = -1;
+    glGetProgramiv(prog, GL_TRANSFORM_FEEDBACK_BUFFER_MODE, &v);
+    CHECK_MSG(v == mode, "%s: TRANSFORM_FEEDBACK_BUFFER_MODE is 0x%x, want 0x%x", when, v, mode);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    for (GLint i = 0; i < count; i++)
+    {
+        name[0] = 0;
+        glGetTransformFeedbackVarying(prog, (GLuint)i, sizeof name, &len, &size, &type, name);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        CHECK_MSG(!strcmp(name, want[i]), "%s: varying %d reads back as \"%s\", want \"%s\"",
+                  when, i, name, want[i]);
+    }
+
+    glGetTransformFeedbackVarying(prog, (GLuint)count, sizeof name, &len, &size, &type, name);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
+}
+
+// GL 4.6 section 11.1.2.1: glTransformFeedbackVaryings takes effect at the
+// next link, so until then the queries still describe the last one.
+GPU_TEST(transform_feedback, queries_describe_the_last_link)
+{
+    static const char *vs =
+        "#version 410\n"
+        "layout(location = 0) in vec2 p;\n"
+        "out vec4 alpha;\n"
+        "out vec4 beta;\n"
+        "out vec4 gammaRay;\n"
+        "void main() { alpha = vec4(1); beta = vec4(2); gammaRay = vec4(3); gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 410\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(1.0); }\n";
+    static const char *first[] = { "alpha", "beta" };
+    static const char *second[] = { "gammaRay" };
+    GLuint prog, fresh;
+    GLint ok = 0, v = -1;
+    char log[2048];
+
+    prog = linkRecording(vs, fs, first, 2, GL_INTERLEAVED_ATTRIBS, log, sizeof log);
+    CHECK_MSG(prog != 0, "program did not link: %s", log);
+
+    if (!prog)
+        return;
+
+    checkRecordedVaryings(prog, first, 2, (GLint)strlen("alpha") + 1, GL_INTERLEAVED_ATTRIBS, "after the first link");
+
+    // set for the next link only
+    glTransformFeedbackVaryings(prog, 1, second, GL_SEPARATE_ATTRIBS);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    checkRecordedVaryings(prog, first, 2, (GLint)strlen("alpha") + 1, GL_INTERLEAVED_ATTRIBS,
+                          "before the relink");
+
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK_MSG(ok, "the relink failed");
+    checkRecordedVaryings(prog, second, 1, (GLint)strlen("gammaRay") + 1, GL_SEPARATE_ATTRIBS,
+                          "after the relink");
+
+    // a program never linked records nothing yet, in the initial mode
+    fresh = glCreateProgram();
+    glTransformFeedbackVaryings(fresh, 2, first, GL_SEPARATE_ATTRIBS);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    checkRecordedVaryings(fresh, NULL, 0, 0, GL_INTERLEAVED_ATTRIBS, "never linked");
+    glGetProgramiv(fresh, GL_LINK_STATUS, &v);
+    CHECK_EQ_INT(v, GL_FALSE);
+
+    glDeleteProgram(fresh);
+    glDeleteProgram(prog);
+}
+
 /* ---------- the object model around the capture ---------- */
 
 GPU_TEST(transform_feedback, gen_reserves_a_name_and_bind_makes_the_object)

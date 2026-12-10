@@ -1742,3 +1742,145 @@ GPU_TEST(cull_distance, a_culled_draw_keeps_the_linked_interface)
 
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
+
+// The shapes of the Khronos functional tests (KHR-GL46.cull_distance.
+// functional_test_item_*): the distances are written through function-like
+// macros, so only the preprocessed text says which elements are written and
+// how large the implicitly sized arrays are; and a macro for clip distances
+// may be defined and never used. The geometry stage a culling program draws
+// through has to carry every element the link saw: read from the text before
+// the preprocessor, the arrays came out one element long, so only element 0
+// of each was passed on, and an unused clip macro made it pass on a clip
+// distance the vertex stage never wrote, which then held whatever an earlier
+// culled draw left in the capture. Here only a later element decides: clip
+// distance 1 keeps the right half, cull distance 2 (or 7) culls. The second
+// case follows a culled draw whose seven clip distances are all negative, the
+// order the Khronos run failed in; what the stale slot holds depends on how
+// the capture memory is reused, so that case does not fail reliably on the
+// old code, while the first one does.
+GPU_TEST(cull_distance, distances_written_through_macros_cull_and_clip_as_linked)
+{
+    static const struct { const char *what, *vs; int clips, kept; } cases[] = {
+        { "implicit sizes, written through macros",
+          "#version 450\n"
+          "layout(location = 0) in vec2 p;\n"
+          "layout(location = 1) in float d;\n"
+          "#define ASSIGN_CLIP_DISTANCE(IDX) gl_ClipDistance[IDX] = ((IDX) == 1 ? p.x : 1.0)\n"
+          "#define ASSIGN_CULL_DISTANCE(IDX) gl_CullDistance[IDX] = ((IDX) == 2 ? d : 1.0)\n"
+          "void main()\n"
+          "{\n"
+          "    ASSIGN_CLIP_DISTANCE(0);\n"
+          "    ASSIGN_CLIP_DISTANCE(1);\n"
+          "    ASSIGN_CLIP_DISTANCE(2);\n"
+          "    ASSIGN_CULL_DISTANCE(0);\n"
+          "    ASSIGN_CULL_DISTANCE(1);\n"
+          "    ASSIGN_CULL_DISTANCE(2);\n"
+          "    gl_Position = vec4(p, 0.0, 1.0);\n"
+          "}\n", 3, 16 * 32 },
+        { "every distance a cull distance, the clip macro unused",
+          "#version 450\n"
+          "layout(location = 0) in vec2 p;\n"
+          "layout(location = 1) in float d;\n"
+          "out float gl_CullDistance[8];\n"
+          "#define ASSIGN_CLIP_DISTANCE(IDX) gl_ClipDistance[IDX] = 1.0\n"
+          "#define ASSIGN_CULL_DISTANCE(IDX) gl_CullDistance[IDX] = ((IDX) == 7 ? d : 1.0)\n"
+          "void main()\n"
+          "{\n"
+          "    ASSIGN_CULL_DISTANCE(0); ASSIGN_CULL_DISTANCE(1); ASSIGN_CULL_DISTANCE(2); ASSIGN_CULL_DISTANCE(3);\n"
+          "    ASSIGN_CULL_DISTANCE(4); ASSIGN_CULL_DISTANCE(5); ASSIGN_CULL_DISTANCE(6); ASSIGN_CULL_DISTANCE(7);\n"
+          "    gl_Position = vec4(p, 0.0, 1.0);\n"
+          "}\n", 0, 32 * 32 },
+    };
+
+    static const char *every_clip_negative =
+        "#version 450\n"
+        "layout(location = 0) in vec2 p;\n"
+        "layout(location = 1) in float d;\n"
+        "out float gl_ClipDistance[7];\n"
+        "out float gl_CullDistance[1];\n"
+        "void main()\n"
+        "{\n"
+        "    for (int i = 0; i < 7; i++) gl_ClipDistance[i] = d;\n"
+        "    gl_CullDistance[0] = 1.0;\n"
+        "    gl_Position = vec4(p, 0.0, 1.0);\n"
+        "}\n";
+
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++)
+    {
+        char log[2048] = "";
+        GLuint prog = mgl_build_program(cases[k].vs, FS, log, sizeof log);
+
+        CHECK_MSG(prog != 0, "%s: did not link: %s", cases[k].what, log);
+        if (!prog)
+            continue;
+
+        if (k == 1)
+        {
+            GLuint before = mgl_build_program(every_clip_negative, FS, log, sizeof log);
+
+            CHECK_MSG(before != 0, "the draw before did not link: %s", log);
+            for (int c = 0; c < 7; c++)
+                glEnable(GL_CLIP_DISTANCE0 + c);
+            CHECK_EQ_INT(drawWithDistances(before, -1.0f, -1.0f, -1.0f), 0);
+            for (int c = 0; c < 7; c++)
+                glDisable(GL_CLIP_DISTANCE0 + c);
+            glDeleteProgram(before);
+        }
+
+        for (int c = 0; c < cases[k].clips; c++)
+            glEnable(GL_CLIP_DISTANCE0 + c);
+
+        int kept = drawWithDistances(prog, 1.0f, 1.0f, 1.0f);
+        int one = drawWithDistances(prog, -1.0f, 1.0f, 1.0f);
+        int none = drawWithDistances(prog, -1.0f, -1.0f, -1.0f);
+
+        for (int c = 0; c < cases[k].clips; c++)
+            glDisable(GL_CLIP_DISTANCE0 + c);
+
+        CHECK_MSG(kept == cases[k].kept, "%s: no negative cull distance drew %d pixels, want %d", cases[k].what,
+                  kept, cases[k].kept);
+        CHECK_MSG(one == kept, "%s: one negative corner drew %d pixels, want %d", cases[k].what, one, kept);
+        CHECK_MSG(none == 0, "%s: every corner negative drew %d pixels, want none", cases[k].what, none);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        glDeleteProgram(prog);
+    }
+}
+
+// The same for a vertex stage that writes cull distances and is made of two
+// shader objects: the copy MGL draws it through links both.
+GPU_TEST(cull_distance, a_vertex_stage_of_two_shader_objects_culls)
+{
+    static const char *vs_main =
+        "#version 450\n"
+        "layout(location = 0) in vec2 p;\n"
+        "layout(location = 1) in float d;\n"
+        "out float gl_CullDistance[1];\n"
+        "float distanceOf(float v);\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); gl_CullDistance[0] = distanceOf(d); }\n";
+    static const char *vs_distance =
+        "#version 450\n"
+        "float distanceOf(float v) { return v; }\n";
+    GLuint prog = glCreateProgram();
+    GLuint sh[3] = { shaderFrom(GL_VERTEX_SHADER, vs_main), shaderFrom(GL_VERTEX_SHADER, vs_distance),
+                     shaderFrom(GL_FRAGMENT_SHADER, FS) };
+    GLint ok = 0;
+    char log[2048] = "";
+
+    for (int i = 0; i < 3; i++)
+    {
+        glAttachShader(prog, sh[i]);
+        glDeleteShader(sh[i]);
+    }
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    glGetProgramInfoLog(prog, sizeof log, NULL, log);
+    CHECK_MSG(ok, "did not link: %s", log);
+
+    if (ok)
+    {
+        CHECK_EQ_INT(drawWithDistances(prog, 1.0f, 1.0f, 1.0f), 32 * 32);
+        CHECK_EQ_INT(drawWithDistances(prog, -1.0f, -1.0f, -1.0f), 0);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    }
+    glDeleteProgram(prog);
+}

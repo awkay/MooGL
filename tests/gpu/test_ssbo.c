@@ -1709,6 +1709,112 @@ GPU_TEST(ssbo, a_draw_whose_uniform_block_is_too_big_for_its_buffer_still_draws)
     glDeleteProgram(prog);
 }
 
+// A uniform block too big for its bound range reads the bytes the range has
+// as they are when the draw runs: after a dispatch that wrote them through a
+// storage binding, or a GPU copy into them, recorded before it in the same
+// command buffer (GL 4.6 7.13.2), for a block sent inline and one too big
+// for that. Both blocks are bigger than what the buffer has from the range
+// on, so both are short.
+GPU_TEST(ssbo, a_uniform_block_too_big_for_its_range_reads_what_earlier_gpu_work_wrote)
+{
+    static const char *cs =
+        "#version 460 core\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(std430, binding = 6) buffer W { vec4 v[]; };\n"
+        "uniform int at;\n"
+        "void main() { v[at] = vec4(0, 1, 0, 1); }\n";
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs[2] = {
+        "#version 460 core\n"
+        "layout(std140, binding = 7) uniform U { vec4 head; vec4 w[100]; } u;\n"
+        "out vec4 o;\n"
+        "void main() { o = u.head + 0.0 * u.w[int(gl_FragCoord.x) % 100]; }\n",
+        "#version 460 core\n"
+        "layout(std140, binding = 7) uniform U { vec4 head; vec4 w[1000]; } u;\n"
+        "out vec4 o;\n"
+        "void main() { o = u.head + 0.0 * u.w[int(gl_FragCoord.x) % 1000]; }\n",
+    };
+    static const char *how[2] = { "a dispatch wrote the range", "a GPU copy filled the range" };
+    static const float red[4] = { 1, 0, 0, 1 };
+    const GLsizeiptr size = 16384;
+    GLint align = 256, at;
+    char log[2048] = "";
+    GLuint comp = mgl_build_compute_program(cs, log, sizeof log), vao, vbo;
+    MGLTestTarget t;
+
+    CHECK_MSG(comp, "%s", log);
+    if (!comp || !mgl_target_create(&t, 1, 1, GL_RGBA8, 0))
+        return;
+    vao = mgl_fullscreen_quad(&vbo);
+    glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &align);
+    // the range: 16 bytes at the buffer's last aligned offset
+    at = (GLint)size - align;
+
+    for (int f = 0; f < 2; f++)
+        for (int k = 0; k < 2; k++)
+        {
+            GLuint prog = mgl_build_program(vs, fs[f], log, sizeof log), buf[2];
+            unsigned char *px, c[4] = { 0 };
+
+            CHECK_MSG(prog, "%s", log);
+            if (!prog)
+                continue;
+
+            // red in the range
+            glGenBuffers(2, buf);
+            for (int b = 0; b < 2; b++)
+            {
+                glBindBuffer(GL_UNIFORM_BUFFER, buf[b]);
+                glBufferData(GL_UNIFORM_BUFFER, size, NULL, GL_DYNAMIC_DRAW);
+                glBufferSubData(GL_UNIFORM_BUFFER, at, sizeof red, red);
+            }
+            glBindBufferRange(GL_UNIFORM_BUFFER, 7, buf[0], at, 16);
+
+            // green into the range: written there, or into the other buffer
+            // and copied
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, buf[k]);
+            glUseProgram(comp);
+            glUniform1i(glGetUniformLocation(comp, "at"), at / 16);
+            glDispatchCompute(1, 1, 1);
+            if (k == 1)
+            {
+                glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+                glBindBuffer(GL_COPY_READ_BUFFER, buf[1]);
+                glBindBuffer(GL_COPY_WRITE_BUFFER, buf[0]);
+                glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, at, at, 16);
+            }
+            glMemoryBarrier(GL_UNIFORM_BARRIER_BIT);
+
+            mgl_target_bind(&t);
+            glViewport(0, 0, 1, 1);
+            glBindVertexArray(vao);
+            glUseProgram(prog);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+
+            px = mgl_read_rgba8(&t);
+            if (px)
+                mgl_pixel_at(px, &t, 0, 0, c);
+            free(px);
+            CHECK_MSG(c[1] > 250 && c[0] < 5, "%s block, %s: drew %d,%d,%d, want green",
+                      f ? "a large" : "a small", how[k], c[0], c[1], c[2]);
+            CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, 0);
+            glBindBufferBase(GL_UNIFORM_BUFFER, 7, 0);
+            glDeleteBuffers(2, buf);
+            glDeleteProgram(prog);
+        }
+
+    glUseProgram(0);
+    glDeleteProgram(comp);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
 GPU_TEST(ssbo, a_dispatch_with_an_unbound_storage_block_still_runs)
 {
     static const char *cs =

@@ -1421,6 +1421,99 @@ GPU_TEST(misc_core, pipeline_stages_keep_their_own_same_named_uniform)
     glDeleteProgram(fp);
 }
 
+// Separate programs in a pipeline draw as one program MGL links from their
+// stages. That program is MGL's own: it takes no program or shader name the
+// application can see, so deleting a name the application had and deleted
+// already, which the merged program would have been given, is an error and
+// frees nothing; and deleting every name the application can guess leaves the
+// pipeline drawing.
+GPU_TEST(misc_core, a_pipeline_draws_with_a_program_that_takes_no_name)
+{
+    static const char *VS =
+        "#version 450 core\n"
+        "out gl_PerVertex { vec4 gl_Position; };\n"
+        "uniform float s;\n"
+        "out float v;\n"
+        "void main() {\n" FULL_TRIANGLE "    v = s;\n}\n";
+    static const char *FS =
+        "#version 450 core\nin float v;\nout vec4 o;\nvoid main() { o = vec4(v, 1.0, 0.0, 1.0); }\n";
+    enum { NAMES = 512 };
+    static GLboolean was_program[NAMES], was_shader[NAMES];
+    MGLTestTarget t;
+    GLuint vp, fp, pipe, vao, stale;
+    int extra = 0, extra_shaders = 0;
+
+    if (!mgl_target_create(&t, 4, 4, GL_RGBA8, 0)) { CHECK(0); return; }
+
+    vp = glCreateShaderProgramv(GL_VERTEX_SHADER, 1, &VS);
+    fp = glCreateShaderProgramv(GL_FRAGMENT_SHADER, 1, &FS);
+    glProgramUniform1f(vp, glGetUniformLocation(vp, "s"), 1.0f);
+    glGenProgramPipelines(1, &pipe);
+    glUseProgramStages(pipe, GL_VERTEX_SHADER_BIT, vp);
+    glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, fp);
+    glBindProgramPipeline(pipe);
+    mgl_target_bind(&t);
+    glClearColor(0, 0, 0, 1);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+
+    // a name the application had and gave back, which the merged program
+    // would be given next
+    stale = glCreateProgram();
+    glDeleteProgram(stale);
+    for (GLuint n = 1; n < NAMES; n++)
+    {
+        was_program[n] = glIsProgram(n);
+        was_shader[n] = glIsShader(n);
+    }
+
+    for (int k = 0; k < 3; k++)
+    {
+        unsigned char *px, got[4] = { 0 };
+
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        px = mgl_read_rgba8(&t);
+        if (px)
+            mgl_pixel_at(px, &t, 1, 1, got);
+        free(px);
+        CHECK_MSG(got[0] == 255 && got[1] == 255, "draw %d gave %d %d, want 255 255", k, got[0], got[1]);
+
+        if (k == 0)
+        {
+            for (GLuint n = 1; n < NAMES; n++)
+            {
+                extra += glIsProgram(n) && !was_program[n];
+                extra_shaders += glIsShader(n) && !was_shader[n];
+            }
+            CHECK_MSG(extra == 0, "%d program names the application never made are programs", extra);
+            CHECK_MSG(extra_shaders == 0, "%d shader names the application never made are shaders", extra_shaders);
+
+            glDeleteProgram(stale);
+            CHECK_EQ_UINT(glGetError(), GL_INVALID_VALUE);
+        }
+        else if (k == 1)
+        {
+            // every name that is not the application's own
+            for (GLuint n = 1; n < NAMES; n++)
+                if (n != vp && n != fp && !was_program[n] && !was_shader[n])
+                {
+                    glDeleteProgram(n);
+                    glDeleteShader(n);
+                }
+            mgl_drain_errors();
+        }
+    }
+
+    glBindProgramPipeline(0);
+    glDeleteProgramPipelines(1, &pipe);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(vp);
+    glDeleteProgram(fp);
+    mgl_target_destroy(&t);
+}
+
 // gl_PointCoord's t runs from the point's top under the default upper-left
 // origin, and from its bottom under lower-left
 GPU_TEST(misc_core, point_coord_follows_the_sprite_origin)

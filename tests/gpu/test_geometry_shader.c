@@ -2007,3 +2007,70 @@ GPU_TEST(geometry_shader, an_output_called_v_is_drawn)
     glDeleteProgram(prog);
     mgl_target_destroy(&t);
 }
+
+// A vertex stage can be more than one shader object (GL 4.6 7.3): main in one,
+// what it calls in another. The vertex stage MGL rebuilds to feed the geometry
+// stage is linked from all of them.
+GPU_TEST(geometry_shader, a_vertex_stage_of_two_shader_objects_feeds_the_geometry_stage)
+{
+    static const GLfloat quad[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };
+    static const char *vs_main =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "vec4 place(vec2 at);\n"
+        "void main() { gl_Position = place(p); }\n";
+    static const char *vs_place =
+        "#version 460 core\n"
+        "vec4 place(vec2 at) { return vec4(at, 0.0, 1.0); }\n";
+    static const char *gs =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "void main() {\n"
+        "    for (int i = 0; i < 3; i++) { gl_Position = gl_in[i].gl_Position; EmitVertex(); }\n"
+        "    EndPrimitive();\n"
+        "}\n";
+    static const char *fs =
+        "#version 460 core\nout vec4 o;\nvoid main() { o = vec4(0,1,0,1); }\n";
+    const char *src[4] = { vs_main, vs_place, gs, fs };
+    const GLenum type[4] = { GL_VERTEX_SHADER, GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER };
+    MGLTestTarget t;
+    GLuint prog = glCreateProgram(), vao, vbo;
+    GLint ok = 0;
+    char log[2048] = "";
+
+    for (int i = 0; i < 4; i++)
+    {
+        GLuint sh = compileOne(type[i], src[i], log, sizeof log);
+
+        CHECK_MSG(sh != 0, "shader %d: %s", i, log);
+        glAttachShader(prog, sh);
+        glDeleteShader(sh);
+    }
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    glGetProgramInfoLog(prog, sizeof log, NULL, log);
+    CHECK_MSG(ok, "did not link: %s", log);
+
+    if (!ok || !mgl_target_create(&t, 32, 32, GL_RGBA8, 0))
+    {
+        glDeleteProgram(prog);
+        return;
+    }
+
+    mgl_target_bind(&t);
+    glUseProgram(prog);
+    vao = pointsVAO(quad, sizeof quad, &vbo);
+    glViewport(0, 0, 32, 32);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_EQ_INT(countWhere(&t, 0, 60, 200, 255), 32 * 32);
+
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}

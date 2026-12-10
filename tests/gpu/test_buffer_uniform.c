@@ -1815,7 +1815,7 @@ GPU_TEST(buffer, a_copy_within_one_buffer_runs_on_the_gpu)
 {
     static const float green[4] = { 0, 1, 0, 1 };
     MGLTestTarget t;
-    GLuint p, vao, vbo, src, waits;
+    GLuint p, vao, vbo, src, waits, commits;
     float back[4];
 
     if (!mgl_target_create(&t, SW, SH, GL_RGBA8, 0)) SKIP("no target");
@@ -1824,14 +1824,23 @@ GPU_TEST(buffer, a_copy_within_one_buffer_runs_on_the_gpu)
     glBindBuffer(GL_COPY_READ_BUFFER, src);
     glBindBuffer(GL_COPY_WRITE_BUFFER, src);
 
+    // recorded as a blit behind the staged write: nothing is sent and
+    // nothing waited for, which the CPU path would have to do
     waits = busyStat(MGL_STAT_GPU_WAITS);
+    commits = busyStat(MGL_STAT_COMMITS);
     glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 256, 8192, 16);
     CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - waits, 0);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_COMMITS) - commits, 0);
 
+    // the read sends the copy and has its bytes. It waits at most once: none
+    // is counted when the command buffer has already completed by the time
+    // the read looks, which a blit this small can
     glGetBufferSubData(GL_COPY_READ_BUFFER, 8192, sizeof back, back);
     CHECK_MSG(memcmp(back, green, sizeof back) == 0, "the copy read %g,%g,%g,%g, want green",
               back[0], back[1], back[2], back[3]);
-    CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - waits, 1);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_COMMITS) - commits, 1);
+    CHECK_MSG(busyStat(MGL_STAT_GPU_WAITS) - waits <= 1, "the read waited %u times, want at most 1",
+              busyStat(MGL_STAT_GPU_WAITS) - waits);
     glGetBufferSubData(GL_COPY_READ_BUFFER, 256, sizeof back, back);
     CHECK_MSG(memcmp(back, green, sizeof back) == 0, "the source read %g,%g,%g,%g, want green",
               back[0], back[1], back[2], back[3]);

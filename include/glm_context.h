@@ -1389,8 +1389,8 @@ typedef struct Program_t {
     char   **xfb_varyings;
     GLsizei  xfb_varying_count;
     GLenum   xfb_buffer_mode;
-    // the same as the last link took them, for what MGL links from the
-    // program later (wide_lines.c)
+    // the same as the last link took them, which the queries report and
+    // what MGL links from the program later (wide_lines.c) uses
     char   **linked_xfb_varyings;
     GLsizei  linked_xfb_count;
     GLenum   linked_xfb_mode;
@@ -1501,6 +1501,10 @@ typedef struct MglTwinSet {
 
 struct Program_t **mglTwinSlot(GLMContext ctx, struct Program_t *p, int kind, GLuint **serial);
 struct Program_t *mglMakeGeometryTwin(GLMContext ctx, struct Program_t *p, char *gs);
+// takes a program MGL linked for itself, and the shaders it made for it, out
+// of the share group's tables, leaving their names free; free it with
+// mglFreeProgram
+void mglHideProgram(GLMContext ctx, struct Program_t *p);
 void mglDropGeometryTwin(GLMContext ctx, struct Program_t **twin, GLuint *serial);
 void mglDropTwins(GLMContext ctx, struct Program_t *p);
 void mglDropContextTwins(GLMContext ctx);
@@ -2228,6 +2232,9 @@ typedef struct GLMContextRec_t {
     // the twin (wide_lines.c) MGL is writing the program's state onto: no
     // table holds it, so a lookup of its name finds it only from here
     struct Program_t *twin_in_hand;
+    // the same for the program a separate-program pipeline draws with
+    // (pipeline_draw.c), while the pipeline draws or writes it
+    struct Program_t *pipeline_in_hand;
 
     PixelFormat pixel_format;
     PixelFormat depth_format;

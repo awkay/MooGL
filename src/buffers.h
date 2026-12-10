@@ -29,6 +29,9 @@ void mglBufferFinishReads(GLMContext ctx, Buffer *ptr);
 // write or a shader write) overlaps those bytes. Call it between draws, never
 // while the renderer is encoding one.
 void mglBufferCPUReadRange(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi);
+// whether GPU work already recorded may write [lo, hi), so the CPU copy of it
+// is not yet what that work leaves there
+bool mglBufferGPUWritePending(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi);
 
 // whether mglBufferCPUReadRange(ctx, ptr, lo, hi) would wait for the GPU
 bool mglBufferCPUReadWouldWait(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi);

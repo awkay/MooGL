@@ -346,6 +346,15 @@ int isShader(GLMContext ctx, GLuint shader)
     return 0;
 }
 
+// Shaders take their names from the programs' table (mglCreateShader), so
+// that is where a name goes back to; the shaders' own table never hands one
+// out.
+void mglRemoveShaderName(GLMContext ctx, GLuint shader)
+{
+    removeHashElement(&SHARED(shader_table), shader);
+    releaseHashName(&SHARED(program_table), shader);
+}
+
 Shader *findShader(GLMContext ctx, GLuint shader)
 {
     Shader *ptr;
@@ -430,7 +439,7 @@ void mglDeleteShader(GLMContext ctx, GLuint shader)
     // saying yes and glShaderSource still works on it, until it is detached.
     if (ptr->refcount == 0)
     {
-        deleteHashElement(&SHARED(shader_table), shader);
+        mglRemoveShaderName(ctx, shader);
         mglForgetObjectLabel(ctx, GL_SHADER, shader, NULL);
         mglFreeShader(ctx, ptr);
     }

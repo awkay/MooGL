@@ -2994,3 +2994,63 @@ GPU_TEST(compat_profile, front_color_and_tex_coords_pass_through_an_added_geomet
     glDeleteProgram(cull);
     closeCompat(c, &t);
 }
+
+// A wide line drawn by a program whose vertex stage is two shader objects:
+// the copy MGL widens it with links both.
+GPU_TEST(compat_profile, wide_lines_from_a_vertex_stage_of_two_shader_objects)
+{
+    static const char *vs_main =
+        "#version 120\n"
+        "vec4 place(vec4 v);\n"
+        "void main() { gl_FrontColor = vec4(0, 1, 0, 1); gl_Position = place(gl_Vertex); }\n";
+    static const char *vs_place =
+        "#version 120\n"
+        "vec4 place(vec4 v) { return v; }\n";
+    static const char *fs = "#version 120\nvoid main() { gl_FragColor = gl_Color; }\n";
+    const char *src[3] = { vs_main, vs_place, fs };
+    const GLenum type[3] = { GL_VERTEX_SHADER, GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+    MGLTestTarget t;
+    unsigned char in[4], out[4];
+    GLMContext c = openCompat(&t);
+    GLint ok = 0;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    GLuint prog = glCreateProgram();
+
+    for (int i = 0; i < 3; i++)
+    {
+        GLuint sh = glCreateShader(type[i]);
+
+        glShaderSource(sh, 1, &src[i], NULL);
+        glCompileShader(sh);
+        glAttachShader(prog, sh);
+        glDeleteShader(sh);
+    }
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK(ok);
+
+    if (ok)
+    {
+        glUseProgram(prog);
+        glLineWidth(5.0f);
+        glBegin(GL_LINES);
+        glVertex2f(0, -1);
+        glVertex2f(0, 1);
+        glEnd();
+        glLineWidth(1.0f);
+
+        pixel(&t, 13, H / 2, in);
+        pixel(&t, 19, H / 2, out);
+        CHECK_MSG(IS(in, 0, 255, 0), "column 13: %d %d %d, want green", in[0], in[1], in[2]);
+        CHECK_MSG(IS(out, 0, 0, 0), "column 19: %d %d %d", out[0], out[1], out[2]);
+        CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+        glUseProgram(0);
+    }
+
+    glDeleteProgram(prog);
+    closeCompat(c, &t);
+}

@@ -88,7 +88,8 @@ void mglBeginTransformFeedback(GLMContext ctx, GLenum primitiveMode)
 				}
 		}
 
-		GLsizei recorded = prog ? prog->xfb_varying_count : 0;
+		// what the program's executable records: its last link's varyings
+		GLsizei recorded = prog ? prog->linked_xfb_count : 0;
 		GLuint needed = 0;
 
 		if (prog && prog->xfb_shader_buffers)
@@ -99,8 +100,8 @@ void mglBeginTransformFeedback(GLMContext ctx, GLenum primitiveMode)
 
 			// one buffer each, or one more for every gl_NextBuffer
 			for (GLsizei v = 0; v < recorded; v++)
-				if (prog->xfb_buffer_mode == GL_SEPARATE_ATTRIBS ? v > 0 :
-				    !strcmp(prog->xfb_varyings[v], "gl_NextBuffer"))
+				if (prog->linked_xfb_mode == GL_SEPARATE_ATTRIBS ? v > 0 :
+				    !strcmp(prog->linked_xfb_varyings[v], "gl_NextBuffer"))
 					buffers++;
 
 			for (GLsizei b = 0; b < buffers && b < MAX_TF_BUFFERS; b++)
