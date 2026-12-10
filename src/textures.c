@@ -3502,6 +3502,22 @@ void texStorage(GLMContext ctx, Texture *tex, GLuint faces, GLsizei levels, GLbo
     ERROR_CHECK_RETURN(tex, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(proxy || !tex->has_handle, GL_INVALID_OPERATION);
 
+    // GL 4.6 8.19: no more levels than the largest dimension has. An array's
+    // layers and a 1D texture's height are not dimensions that shrink.
+    {
+        bool one_d = tex->target == GL_TEXTURE_1D || tex->target == GL_PROXY_TEXTURE_1D ||
+                     tex->target == GL_TEXTURE_1D_ARRAY || tex->target == GL_PROXY_TEXTURE_1D_ARRAY;
+        bool three_d = tex->target == GL_TEXTURE_3D || tex->target == GL_PROXY_TEXTURE_3D;
+        GLsizei most = width;
+
+        if (!one_d)
+            most = MAX(most, height);
+        if (three_d)
+            most = MAX(most, depth);
+
+        ERROR_CHECK_RETURN(levels <= 0 || most <= 0 || (GLuint)levels <= ilog2((GLuint)most) + 1, GL_INVALID_OPERATION);
+    }
+
     if (!proxy)
     {
         GLenum err = mglSparseStorageError(ctx, tex, levels, internalformat, width, height, depth);

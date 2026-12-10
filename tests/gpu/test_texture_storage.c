@@ -58,6 +58,60 @@ GPU_TEST(texture_storage, create_textures_creates_1D_and_3D)
     glDeleteTextures(1, &t3d);
 }
 
+// GL 4.6 8.19: storage of more levels than the largest dimension has is
+// INVALID_OPERATION, and leaves the texture without storage. An array's layer
+// count does not add levels.
+GPU_TEST(texture_storage, storage_refuses_more_levels_than_the_size_has)
+{
+    GLuint t[6];
+    GLint fixed = -1;
+
+    glCreateTextures(GL_TEXTURE_1D, 1, &t[0]);
+    glTextureStorage1D(t[0], 5, GL_RGBA8, 8);               // 8 has 4 levels
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+
+    glCreateTextures(GL_TEXTURE_1D_ARRAY, 1, &t[1]);
+    glTextureStorage2D(t[1], 5, GL_RGBA8, 8, 64);           // 64 layers add none
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+
+    glCreateTextures(GL_TEXTURE_2D, 1, &t[2]);
+    glTextureStorage2D(t[2], 6, GL_RGBA8, 8, 16);           // 16 has 5
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+
+    glCreateTextures(GL_TEXTURE_3D, 1, &t[3]);
+    glTextureStorage3D(t[3], 7, GL_RGBA8, 8, 16, 32);       // 32 has 6
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+
+    glCreateTextures(GL_TEXTURE_2D_ARRAY, 1, &t[4]);
+    glTextureStorage3D(t[4], 6, GL_RGBA8, 8, 16, 64);       // 64 layers add none
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+
+    glGenTextures(1, &t[5]);
+    glBindTexture(GL_TEXTURE_2D, t[5]);
+    glTexStorage2D(GL_TEXTURE_2D, 5, GL_RGBA8, 8, 8);       // 8 has 4
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    // each refusal left the texture as it was: still without immutable storage
+    for (int i = 0; i < 5; i++)
+    {
+        fixed = -1;
+        glGetTextureParameteriv(t[i], GL_TEXTURE_IMMUTABLE_FORMAT, &fixed);
+        CHECK_MSG(fixed == GL_FALSE, "texture %d reports immutable format %d after a refused storage call", i, fixed);
+    }
+
+    // and exactly as many levels as the size has is accepted
+    glTextureStorage2D(t[2], 5, GL_RGBA8, 8, 16);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glTextureStorage3D(t[3], 6, GL_RGBA8, 8, 16, 32);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glTextureStorage3D(t[4], 5, GL_RGBA8, 8, 16, 64);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteTextures(6, t);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
 /* ---------- immutable 1D storage ---------- */
 
 GPU_TEST(texture_storage, tex_storage_1D_round_trips)
