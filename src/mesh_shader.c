@@ -23,6 +23,7 @@
 #include <string.h>
 #include "glcorearb.h"
 #include "glm_context.h"
+#include "buffers.h"
 
 #define CMD_SIZE (3 * sizeof(GLuint))
 
@@ -59,6 +60,7 @@ void mglDrawMeshTasks(GLMContext ctx, GLuint x, GLuint y, GLuint z)
         return;
 
     ctx->mtl_funcs.mtlDrawMeshTasks(ctx, x, y, z, -1, 0);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .opaque = true });
 }
 
 void mglMultiDrawMeshTasksIndirect(GLMContext ctx, GLintptr indirect, GLsizei drawcount, GLsizei stride)
@@ -77,7 +79,10 @@ void mglMultiDrawMeshTasksIndirect(GLMContext ctx, GLintptr indirect, GLsizei dr
         return;
 
     for (GLsizei i = 0; i < drawcount; i++)
+    {
         ctx->mtl_funcs.mtlDrawMeshTasks(ctx, 0, 0, 0, indirect + (GLintptr)i * (stride ? stride : CMD_SIZE), i);
+        mglBusyNoteDraw(ctx, &(MGLDrawUse){ .opaque = true });
+    }
 }
 
 void mglDrawMeshTasksIndirect(GLMContext ctx, GLintptr indirect)
@@ -90,7 +95,10 @@ void mglDrawMeshTasksIndirect(GLMContext ctx, GLintptr indirect)
     ERROR_CHECK_RETURN(err == GL_NO_ERROR, err);
 
     if (!mglConditionalRenderSkips(ctx))
+    {
         ctx->mtl_funcs.mtlDrawMeshTasks(ctx, 0, 0, 0, indirect, 0);
+        mglBusyNoteDraw(ctx, &(MGLDrawUse){ .opaque = true });
+    }
 }
 
 void mglMultiDrawMeshTasksIndirectCount(GLMContext ctx, GLintptr indirect, GLintptr drawcount,
@@ -118,7 +126,10 @@ void mglMultiDrawMeshTasksIndirectCount(GLMContext ctx, GLintptr indirect, GLint
     memcpy(&count, (const void *)(param->data.buffer_data + drawcount), sizeof count);
 
     for (GLuint i = 0; i < count && i < (GLuint)maxdrawcount; i++)
+    {
         ctx->mtl_funcs.mtlDrawMeshTasks(ctx, 0, 0, 0, indirect + (GLintptr)i * (stride ? stride : CMD_SIZE), i);
+        mglBusyNoteDraw(ctx, &(MGLDrawUse){ .opaque = true });
+    }
 }
 
 // GL_NV_mesh_shader: one row of groups from first, and indirect commands of
@@ -132,6 +143,7 @@ static void drawNv(GLMContext ctx, GLuint first, GLuint count, GLuint draw)
 
     mglWriteNvMeshFirst(ctx, ctx->state.program, first);
     ctx->mtl_funcs.mtlDrawMeshTasks(ctx, count, 1, 1, -1, draw);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .opaque = true });
 }
 
 static GLenum nvIndirectError(GLMContext ctx, GLintptr indirect, GLsizei drawcount, GLsizei stride)

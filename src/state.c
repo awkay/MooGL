@@ -21,6 +21,11 @@
 #include "mgl.h"
 #include "glm_context.h"
 #include "mgl_log.h"
+#include <string.h>
+
+// a no-op setter skips only a value stored bit for bit: -0.0 is not +0.0 to
+// glGet, and a NaN keeps the payload it was given
+#define SAME_BITS(a, b) (sizeof(a) == sizeof(b) && memcmp(&(a), &(b), sizeof(a)) == 0)
 
 static bool validBlendFactor(GLenum f);
 static bool validBlendEquation(GLenum mode);
@@ -45,9 +50,6 @@ static bool capInPipeline(GLenum cap)
         case GL_RASTERIZER_DISCARD:
         case GL_FRAMEBUFFER_SRGB:
         case GL_PROGRAM_POINT_SIZE:
-#ifdef MGL_COMPAT_PROFILE
-        case GL_ALPHA_TEST:
-#endif
             return true;
     }
 
@@ -58,6 +60,14 @@ static void setScissorTests(GLMContext ctx, GLboolean on)
 {
     for (int i = 0; i < MAX_VIEWPORTS; i++)
         ctx->state.caps.scissor_test_i[i] = on;
+}
+
+static bool allScissorTests(GLMContext ctx, GLboolean on)
+{
+    for (int i = 0; i < MAX_VIEWPORTS; i++)
+        if (ctx->state.caps.scissor_test_i[i] != on)
+            return false;
+    return true;
 }
 
 // the render pass writes sRGB images through a different view, so a new
@@ -102,7 +112,7 @@ void mglDisable(GLMContext ctx, GLenum cap)
         case GL_DEPTH_TEST: DISABLE_CAP(depth_test);
         case GL_STENCIL_TEST: DISABLE_CAP(stencil_test);
         case GL_DITHER: DISABLE_CAP(dither);
-        case GL_SCISSOR_TEST: changed = true; setScissorTests(ctx, false); DISABLE_CAP(scissor_test);
+        case GL_SCISSOR_TEST: changed = !allScissorTests(ctx, false); setScissorTests(ctx, false); DISABLE_CAP(scissor_test);
         case GL_COLOR_LOGIC_OP: DISABLE_CAP(color_logic_op);
         case GL_POLYGON_OFFSET_POINT: DISABLE_CAP(polygon_offset_point);
         case GL_POLYGON_OFFSET_LINE: DISABLE_CAP(polygon_offset_line);
@@ -139,6 +149,11 @@ void mglDisable(GLMContext ctx, GLenum cap)
 
     ctx->state.dirty_bits |= capInPipeline(cap) ? DIRTY_STATE | DIRTY_RENDER_STATE | DIRTY_ALPHA_STATE
                                                 : DIRTY_RENDER_STATE;
+
+    // the texture parameters the shaders read carry whether cube maps are
+    // seamless, so they are sent again
+    if (cap == GL_TEXTURE_CUBE_MAP_SEAMLESS)
+        ctx->state.dirty_bits |= DIRTY_TEX;
 }
 
 void mglEnable(GLMContext ctx, GLenum cap)
@@ -162,7 +177,7 @@ void mglEnable(GLMContext ctx, GLenum cap)
         case GL_DEPTH_TEST: ENABLE_CAP(depth_test);
         case GL_STENCIL_TEST: ENABLE_CAP(stencil_test);
         case GL_DITHER: ENABLE_CAP(dither);
-        case GL_SCISSOR_TEST: changed = true; setScissorTests(ctx, true); ENABLE_CAP(scissor_test);
+        case GL_SCISSOR_TEST: changed = !allScissorTests(ctx, true); setScissorTests(ctx, true); ENABLE_CAP(scissor_test);
         case GL_COLOR_LOGIC_OP: ENABLE_CAP(color_logic_op);
         case GL_POLYGON_OFFSET_POINT: ENABLE_CAP(polygon_offset_point);
         case GL_POLYGON_OFFSET_LINE: ENABLE_CAP(polygon_offset_line);
@@ -202,6 +217,11 @@ void mglEnable(GLMContext ctx, GLenum cap)
 
     ctx->state.dirty_bits |= capInPipeline(cap) ? DIRTY_STATE | DIRTY_RENDER_STATE | DIRTY_ALPHA_STATE
                                                 : DIRTY_RENDER_STATE;
+
+    // the texture parameters the shaders read carry whether cube maps are
+    // seamless, so they are sent again
+    if (cap == GL_TEXTURE_CUBE_MAP_SEAMLESS)
+        ctx->state.dirty_bits |= DIRTY_TEX;
 }
 
 void mglCullFace(GLMContext ctx, GLenum mode)
@@ -260,13 +280,14 @@ void mglHint(GLMContext ctx, GLenum target, GLenum mode)
         default:
             ERROR_RETURN(GL_INVALID_ENUM);
     }
-
-    ctx->state.dirty_bits |= DIRTY_STATE;
 }
 
 void mglLineWidth(GLMContext ctx, GLfloat width)
 {
     ERROR_CHECK_RETURN(width > 0, GL_INVALID_VALUE);
+
+    if (SAME_BITS(ctx->state.var.line_width, width))
+        return;
 
     ctx->state.var.line_width = width;
 
@@ -276,6 +297,9 @@ void mglLineWidth(GLMContext ctx, GLfloat width)
 void mglPointSize(GLMContext ctx, GLfloat size)
 {
     ERROR_CHECK_RETURN(size > 0, GL_INVALID_VALUE);
+
+    if (SAME_BITS(ctx->state.var.point_size, size))
+        return;
 
     ctx->state.var.point_size = size;
 
@@ -291,6 +315,8 @@ void mglPolygonMode(GLMContext ctx, GLenum face, GLenum mode)
         case GL_POINT:
         case GL_LINE:
         case GL_FILL:
+            if (ctx->state.var.polygon_mode == mode)
+                return;
             ctx->state.var.polygon_mode = mode;
             break;
 
@@ -305,6 +331,13 @@ void mglScissor(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei height)
 {
     ERROR_CHECK_RETURN(width >= 0, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(height >= 0, GL_INVALID_VALUE);
+
+    bool same = true;
+    for (int i = 0; i < MAX_VIEWPORTS; i++)
+        same &= ctx->state.scissor[i].x == x && ctx->state.scissor[i].y == y &&
+                ctx->state.scissor[i].width == width && ctx->state.scissor[i].height == height;
+    if (same)
+        return;
 
     // glScissor sets every viewport's box at once
     for (int i = 0; i < MAX_VIEWPORTS; i++)
@@ -359,6 +392,10 @@ void mglStencilFunc(GLMContext ctx, GLenum func, GLint ref, GLuint mask)
         case GL_NOTEQUAL:
         case GL_ALWAYS:
         case GL_NEVER:
+            if (ctx->state.var.stencil_func == func && ctx->state.var.stencil_back_func == func &&
+                ctx->state.var.stencil_ref == ref && ctx->state.var.stencil_back_ref == ref &&
+                ctx->state.var.stencil_value_mask == mask && ctx->state.var.stencil_back_value_mask == mask)
+                return;
             ctx->state.var.stencil_func = func;
             ctx->state.var.stencil_back_func = func;
             ctx->state.var.stencil_ref = ref;
@@ -398,6 +435,11 @@ void mglStencilOp(GLMContext ctx, GLenum fail, GLenum zfail, GLenum zpass)
     ERROR_CHECK_RETURN(validStencilOpSeparate(ctx, zfail), GL_INVALID_ENUM);
     ERROR_CHECK_RETURN(validStencilOpSeparate(ctx, zpass), GL_INVALID_ENUM);
 
+    if (ctx->state.var.stencil_fail == fail && ctx->state.var.stencil_pass_depth_fail == zfail &&
+        ctx->state.var.stencil_pass_depth_pass == zpass && ctx->state.var.stencil_back_fail == fail &&
+        ctx->state.var.stencil_back_pass_depth_fail == zfail && ctx->state.var.stencil_back_pass_depth_pass == zpass)
+        return;
+
     ctx->state.var.stencil_fail = fail;
     ctx->state.var.stencil_pass_depth_fail = zfail;
     ctx->state.var.stencil_pass_depth_pass = zpass;
@@ -411,6 +453,9 @@ void mglStencilOp(GLMContext ctx, GLenum fail, GLenum zfail, GLenum zpass)
 
 void mglStencilMask(GLMContext ctx, GLuint mask)
 {
+    if (ctx->state.var.stencil_writemask == mask && ctx->state.var.stencil_back_writemask == mask)
+        return;
+
     ctx->state.var.stencil_writemask = mask;
     ctx->state.var.stencil_back_writemask = mask;
 
@@ -422,6 +467,14 @@ void mglColorMask(GLMContext ctx, GLboolean red, GLboolean green, GLboolean blue
     // The flag is just a fast path for "some channel is off". The values have to
     // be written either way, or glGetBooleanv keeps handing back the old mask.
     bool masked = (red == false || green == false || blue == false || alpha == false);
+
+    bool same = true;
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+        same &= STATE(caps.use_color_mask[i]) == masked &&
+                ctx->state.var.color_writemask[i][0] == red && ctx->state.var.color_writemask[i][1] == green &&
+                ctx->state.var.color_writemask[i][2] == blue && ctx->state.var.color_writemask[i][3] == alpha;
+    if (same)
+        return;
 
     for(int i=0; i<MAX_COLOR_ATTACHMENTS; i++)
     {
@@ -455,18 +508,28 @@ void mglStencilOpSeparate(GLMContext ctx, GLenum face, GLenum sfail, GLenum dpfa
     switch(face)
     {
         case GL_FRONT:
+            if (ctx->state.var.stencil_fail == sfail && ctx->state.var.stencil_pass_depth_fail == dpfail &&
+                ctx->state.var.stencil_pass_depth_pass == dppass)
+                return;
             ctx->state.var.stencil_fail = sfail;
             ctx->state.var.stencil_pass_depth_fail = dpfail;
             ctx->state.var.stencil_pass_depth_pass = dppass;
             break;
 
         case GL_BACK:
+            if (ctx->state.var.stencil_back_fail == sfail && ctx->state.var.stencil_back_pass_depth_fail == dpfail &&
+                ctx->state.var.stencil_back_pass_depth_pass == dppass)
+                return;
             ctx->state.var.stencil_back_fail = sfail;
             ctx->state.var.stencil_back_pass_depth_fail = dpfail;
             ctx->state.var.stencil_back_pass_depth_pass = dppass;
             break;
 
         case GL_FRONT_AND_BACK:
+            if (ctx->state.var.stencil_fail == sfail && ctx->state.var.stencil_pass_depth_fail == dpfail &&
+                ctx->state.var.stencil_pass_depth_pass == dppass && ctx->state.var.stencil_back_fail == sfail &&
+                ctx->state.var.stencil_back_pass_depth_fail == dpfail && ctx->state.var.stencil_back_pass_depth_pass == dppass)
+                return;
             ctx->state.var.stencil_fail = sfail;
             ctx->state.var.stencil_pass_depth_fail = dpfail;
             ctx->state.var.stencil_pass_depth_pass = dppass;
@@ -503,18 +566,28 @@ void mglStencilFuncSeparate(GLMContext ctx, GLenum face, GLenum func, GLint ref,
     switch(face)
     {
         case GL_FRONT:
+            if (ctx->state.var.stencil_func == func && ctx->state.var.stencil_ref == ref &&
+                ctx->state.var.stencil_value_mask == mask)
+                return;
             ctx->state.var.stencil_func = func;
             ctx->state.var.stencil_ref = ref;
             ctx->state.var.stencil_value_mask = mask;
             break;
 
         case GL_BACK:
+            if (ctx->state.var.stencil_back_func == func && ctx->state.var.stencil_back_ref == ref &&
+                ctx->state.var.stencil_back_value_mask == mask)
+                return;
             ctx->state.var.stencil_back_func = func;
             ctx->state.var.stencil_back_ref = ref;
             ctx->state.var.stencil_back_value_mask = mask;
             break;
 
         case GL_FRONT_AND_BACK:
+            if (ctx->state.var.stencil_func == func && ctx->state.var.stencil_ref == ref &&
+                ctx->state.var.stencil_value_mask == mask && ctx->state.var.stencil_back_func == func &&
+                ctx->state.var.stencil_back_ref == ref && ctx->state.var.stencil_back_value_mask == mask)
+                return;
             ctx->state.var.stencil_func = func;
             ctx->state.var.stencil_ref = ref;
             ctx->state.var.stencil_value_mask = mask;
@@ -535,14 +608,20 @@ void mglStencilMaskSeparate(GLMContext ctx, GLenum face, GLuint mask)
     switch(face)
     {
         case GL_FRONT:
+            if (ctx->state.var.stencil_writemask == mask)
+                return;
             ctx->state.var.stencil_writemask = mask;
             break;
 
         case GL_BACK:
+            if (ctx->state.var.stencil_back_writemask == mask)
+                return;
             ctx->state.var.stencil_back_writemask = mask;
             break;
 
         case GL_FRONT_AND_BACK:
+            if (ctx->state.var.stencil_writemask == mask && ctx->state.var.stencil_back_writemask == mask)
+                return;
             ctx->state.var.stencil_writemask = mask;
             ctx->state.var.stencil_back_writemask = mask;
             break;
@@ -593,6 +672,12 @@ void mglDepthRange(GLMContext ctx, GLdouble n, GLdouble f)
     n = _clamp(n);
     f = _clamp(f);
 
+    bool same = true;
+    for (int i = 0; i < MAX_VIEWPORTS; i++)
+        same &= SAME_BITS(ctx->state.depth_range[i].znear, n) && SAME_BITS(ctx->state.depth_range[i].zfar, f);
+    if (same)
+        return;
+
     for (int i = 0; i < MAX_VIEWPORTS; i++)
     {
         ctx->state.depth_range[i].znear = n;
@@ -616,13 +701,22 @@ void mglViewport(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei height
     ERROR_CHECK_RETURN(width >= 0, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(height >= 0, GL_INVALID_VALUE);
 
+    GLfloat w = viewportSize(ctx, (GLfloat)width), h = viewportSize(ctx, (GLfloat)height);
+
+    bool same = true;
+    for (int i = 0; i < MAX_VIEWPORTS; i++)
+        same &= ctx->state.viewport[i].x == (GLfloat)x && ctx->state.viewport[i].y == (GLfloat)y &&
+                ctx->state.viewport[i].w == w && ctx->state.viewport[i].h == h;
+    if (same)
+        return;
+
     // glViewport sets every viewport at once
     for (int i = 0; i < MAX_VIEWPORTS; i++)
     {
         ctx->state.viewport[i].x = (GLfloat)x;
         ctx->state.viewport[i].y = (GLfloat)y;
-        ctx->state.viewport[i].w = viewportSize(ctx, (GLfloat)width);
-        ctx->state.viewport[i].h = viewportSize(ctx, (GLfloat)height);
+        ctx->state.viewport[i].w = w;
+        ctx->state.viewport[i].h = h;
     }
 
     ctx->state.dirty_bits |= DIRTY_RENDER_STATE;
@@ -781,12 +875,13 @@ void mglClearDepthf(GLMContext ctx, GLfloat d)
 
 void mglBlendColor(GLMContext ctx, GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha)
 {
-    ctx->state.var.blend_color[0] = red;
-    ctx->state.var.blend_color[1] = green;
-    ctx->state.var.blend_color[2] = blue;
-    ctx->state.var.blend_color[3] = alpha;
-
-    ctx->state.dirty_bits |= DIRTY_STATE | DIRTY_ALPHA_STATE;
+    GLfloat *c = ctx->state.var.blend_color;
+    GLfloat given[4] = { red, green, blue, alpha };
+    if (memcmp(c, given, sizeof given) == 0)
+        return;
+    c[0] = red; c[1] = green; c[2] = blue; c[3] = alpha;
+    // only the encoder's setBlendColor reads it; it is not in the pipeline
+    ctx->state.dirty_bits |= DIRTY_RENDER_STATE;
 }
 
 void mglBlendEquation(GLMContext ctx, GLenum mode)
@@ -803,6 +898,12 @@ void mglBlendEquation(GLMContext ctx, GLenum mode)
         default:
             ERROR_RETURN(GL_INVALID_ENUM);
     }
+
+    bool same = true;
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+        same &= ctx->state.var.blend_equation_rgb[i] == mode && ctx->state.var.blend_equation_alpha[i] == mode;
+    if (same)
+        return;
 
     for(int i=0; i<MAX_COLOR_ATTACHMENTS; i++)
     {
@@ -829,6 +930,9 @@ void mglBlendEquationi(GLMContext ctx, GLuint buf, GLenum mode)
     }
 
     ERROR_CHECK_RETURN(buf >=0 && buf < MAX_COLOR_ATTACHMENTS, GL_INVALID_VALUE);
+
+    if (ctx->state.var.blend_equation_rgb[buf] == mode && ctx->state.var.blend_equation_alpha[buf] == mode)
+        return;
 
     ctx->state.var.blend_equation_rgb[buf] = mode;
     ctx->state.var.blend_equation_alpha[buf] = mode;
@@ -866,6 +970,9 @@ void mglBlendEquationSeparatei(GLMContext ctx, GLuint buf, GLenum modeRGB, GLenu
 
     ERROR_CHECK_RETURN(buf >= 0 && buf < MAX_COLOR_ATTACHMENTS, GL_INVALID_VALUE);
 
+    if (ctx->state.var.blend_equation_rgb[buf] == modeRGB && ctx->state.var.blend_equation_alpha[buf] == modeAlpha)
+        return;
+
     ctx->state.var.blend_equation_rgb[buf] = modeRGB;
     ctx->state.var.blend_equation_alpha[buf] = modeAlpha;
 
@@ -876,6 +983,13 @@ void mglBlendFunc(GLMContext ctx, GLenum sfactor, GLenum dfactor)
 {
     ERROR_CHECK_RETURN(validBlendFactor(sfactor), GL_INVALID_ENUM);
     ERROR_CHECK_RETURN(validBlendFactor(dfactor), GL_INVALID_ENUM);
+
+    bool same = true;
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+        same &= ctx->state.var.blend_src_rgb[i] == sfactor && ctx->state.var.blend_src_alpha[i] == sfactor &&
+                ctx->state.var.blend_dst_rgb[i] == dfactor && ctx->state.var.blend_dst_alpha[i] == dfactor;
+    if (same)
+        return;
 
     for(int i=0; i<MAX_COLOR_ATTACHMENTS; i++)
     {
@@ -894,6 +1008,10 @@ void mglBlendFunci(GLMContext ctx, GLuint buf, GLenum sfactor, GLenum dfactor)
     ERROR_CHECK_RETURN(validBlendFactor(dfactor), GL_INVALID_ENUM);
 
     ERROR_CHECK_RETURN(buf >=0 && buf < MAX_COLOR_ATTACHMENTS, GL_INVALID_VALUE);
+
+    if (ctx->state.var.blend_src_rgb[buf] == sfactor && ctx->state.var.blend_src_alpha[buf] == sfactor &&
+        ctx->state.var.blend_dst_rgb[buf] == dfactor && ctx->state.var.blend_dst_alpha[buf] == dfactor)
+        return;
 
     ctx->state.var.blend_src_rgb[buf] = sfactor;
     ctx->state.var.blend_src_alpha[buf] = sfactor;
@@ -955,6 +1073,10 @@ void mglBlendFuncSeparatei(GLMContext ctx, GLuint buf, GLenum srcRGB, GLenum dst
     ERROR_CHECK_RETURN(validBlendFactor(dstAlpha), GL_INVALID_ENUM);
     ERROR_CHECK_RETURN(buf < MAX_COLOR_ATTACHMENTS, GL_INVALID_VALUE);
 
+    if (ctx->state.var.blend_src_rgb[buf] == srcRGB && ctx->state.var.blend_dst_rgb[buf] == dstRGB &&
+        ctx->state.var.blend_src_alpha[buf] == srcAlpha && ctx->state.var.blend_dst_alpha[buf] == dstAlpha)
+        return;
+
     ctx->state.var.blend_src_rgb[buf] = srcRGB;
     ctx->state.var.blend_dst_rgb[buf] = dstRGB;
     ctx->state.var.blend_src_alpha[buf] = srcAlpha;
@@ -967,6 +1089,12 @@ void mglBlendEquationSeparate(GLMContext ctx, GLenum modeRGB, GLenum modeAlpha)
 {
     ERROR_CHECK_RETURN(validBlendEquation(modeRGB), GL_INVALID_ENUM);
     ERROR_CHECK_RETURN(validBlendEquation(modeAlpha), GL_INVALID_ENUM);
+
+    bool same = true;
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+        same &= ctx->state.var.blend_equation_rgb[i] == modeRGB && ctx->state.var.blend_equation_alpha[i] == modeAlpha;
+    if (same)
+        return;
 
     for(int i=0; i<MAX_COLOR_ATTACHMENTS; i++)
     {
@@ -999,20 +1127,30 @@ void mglGetPointerv(GLMContext ctx, GLenum pname, void **params)
 
 void mglPolygonOffset(GLMContext ctx, GLfloat factor, GLfloat units)
 {
+    GLfloat no_clamp = 0.0f;
+
+    if (SAME_BITS(factor, ctx->state.var.polygon_offset_factor) && SAME_BITS(units, ctx->state.var.polygon_offset_units) &&
+        SAME_BITS(no_clamp, ctx->state.var.polygon_offset_clamp))
+        return;
+
     ctx->state.var.polygon_offset_factor = factor;
     ctx->state.var.polygon_offset_units = units;
     ctx->state.var.polygon_offset_clamp = 0.0f;
 
-    ctx->state.dirty_bits |= DIRTY_STATE | DIRTY_RENDER_STATE;
+    ctx->state.dirty_bits |= DIRTY_RENDER_STATE;
 }
 
 void mglPolygonOffsetClamp(GLMContext ctx, GLfloat factor, GLfloat units, GLfloat clamp)
 {
+    if (SAME_BITS(factor, ctx->state.var.polygon_offset_factor) && SAME_BITS(units, ctx->state.var.polygon_offset_units) &&
+        SAME_BITS(clamp, ctx->state.var.polygon_offset_clamp))
+        return;
+
     ctx->state.var.polygon_offset_factor = factor;
     ctx->state.var.polygon_offset_units = units;
     ctx->state.var.polygon_offset_clamp = clamp;
 
-    ctx->state.dirty_bits |= DIRTY_STATE | DIRTY_RENDER_STATE;
+    ctx->state.dirty_bits |= DIRTY_RENDER_STATE;
 }
 
 void mglBlendFuncSeparate(GLMContext ctx, GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha)
@@ -1021,6 +1159,13 @@ void mglBlendFuncSeparate(GLMContext ctx, GLenum sfactorRGB, GLenum dfactorRGB, 
     ERROR_CHECK_RETURN(validBlendFactor(dfactorRGB), GL_INVALID_ENUM);
     ERROR_CHECK_RETURN(validBlendFactor(sfactorAlpha), GL_INVALID_ENUM);
     ERROR_CHECK_RETURN(validBlendFactor(dfactorAlpha), GL_INVALID_ENUM);
+
+    bool same = true;
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+        same &= ctx->state.var.blend_src_rgb[i] == sfactorRGB && ctx->state.var.blend_dst_rgb[i] == dfactorRGB &&
+                ctx->state.var.blend_src_alpha[i] == sfactorAlpha && ctx->state.var.blend_dst_alpha[i] == dfactorAlpha;
+    if (same)
+        return;
 
     for(int i=0; i<MAX_COLOR_ATTACHMENTS; i++)
     {

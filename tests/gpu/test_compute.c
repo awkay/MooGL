@@ -1256,3 +1256,171 @@ GPU_TEST(compute, a_large_shared_vec3_array_fits)
     glDeleteBuffers(1, &ssbo);
     glDeleteProgram(prog);
 }
+
+/* A dispatch after another dispatch, a draw, a clear or a fence that left an
+   encoder open, reading the image that work went into: it must see it. */
+GPU_TEST(compute, dispatch_after_work_left_open)
+{
+    int how = mgl_open_work_child("compute.dispatch_after_work_left_open");
+    static const char *cs =
+        "#version 430 core\n"
+        "layout(local_size_x = 8, local_size_y = 8) in;\n"
+        "layout(binding = 0) uniform sampler2D img;\n"
+        "layout(std430, binding = 3) buffer Out { uint px[]; };\n"
+        "void main() {\n"
+        "    ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+        "    px[p.y * 8 + p.x] = packUnorm4x8(texelFetch(img, p, 0));\n"
+        "}\n";
+    MGLTestTarget t;
+    GLubyte got[8 * 8 * 4];
+    GLuint prog, out;
+    char log[512];
+    const char *why;
+
+    if (how < 0)
+        return;
+
+    prog = mgl_build_compute_program(cs, log, sizeof log);
+    CHECK_MSG(prog != 0, "%s", log);
+    CHECK(mgl_target_create(&t, 8, 8, GL_RGBA8, 0));
+    glGenBuffers(1, &out);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, out);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof got, NULL, GL_DYNAMIC_READ);
+    mgl_drain_errors();
+
+    mgl_leave_open((MGLOpenWork)how);
+    glUseProgram(prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, t.color);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, out);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    memset(got, 0xAB, sizeof got);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, out);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof got, got);
+    why = mgl_open_work_check((MGLOpenWork)how, got, 8, 8);
+    CHECK_MSG(why == NULL, "%s", why);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteBuffers(1, &out);
+    mgl_target_destroy(&t);
+}
+
+// A whole glClear waits for the next pass on its framebuffer. A dispatch
+// after it that reads or writes the cleared image comes after the clear,
+// even with the dispatch before the clear's compute encoder still open.
+static void dispatch_something(void)
+{
+    static GLuint prog, buf;
+
+    if (!prog)
+    {
+        prog = compute_program(WRITE_INDEX_CS);
+        glGenBuffers(1, &buf);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, 64 * sizeof(GLuint), NULL, GL_DYNAMIC_COPY);
+    }
+    glUseProgram(prog);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    glDispatchCompute(1, 1, 1);
+}
+
+GPU_TEST(compute, a_dispatch_writing_a_cleared_image_comes_after_the_clear)
+{
+    static const char *cs =
+        "#version 430 core\n"
+        "layout(local_size_x = 8, local_size_y = 8) in;\n"
+        "layout(rgba8, binding = 0) uniform writeonly image2D img;\n"
+        "void main() { imageStore(img, ivec2(gl_GlobalInvocationID.xy), vec4(0.0, 0.0, 1.0, 1.0)); }\n";
+    MGLTestTarget t;
+    GLuint prog;
+    unsigned char *px;
+    char log[512];
+
+    prog = mgl_build_compute_program(cs, log, sizeof log);
+    CHECK_MSG(prog != 0, "%s", log);
+    if (!prog || !mgl_target_create(&t, 8, 8, GL_RGBA8, 0))
+        return;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glFinish();
+
+    dispatch_something();
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(prog);
+    glBindImageTexture(0, t.color, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    CHECK(px != NULL);
+    if (px)
+        CHECK_MSG(px[0] == 0 && px[2] == 255 && px[4 * 63] == 0 && px[4 * 63 + 2] == 255,
+                  "the dispatch's blue was cleared over: %u,%u,%u", px[0], px[1], px[2]);
+    free(px);
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+GPU_TEST(compute, a_dispatch_reading_a_cleared_image_sees_the_clear)
+{
+    static const char *cs =
+        "#version 430 core\n"
+        "layout(local_size_x = 8, local_size_y = 8) in;\n"
+        "layout(binding = 0) uniform sampler2D img;\n"
+        "layout(std430, binding = 3) buffer Out { uint px[]; };\n"
+        "void main() {\n"
+        "    ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
+        "    px[p.y * 8 + p.x] = packUnorm4x8(texelFetch(img, p, 0));\n"
+        "}\n";
+    MGLTestTarget t;
+    GLubyte got[8 * 8 * 4];
+    GLuint prog, out;
+    char log[512];
+
+    prog = mgl_build_compute_program(cs, log, sizeof log);
+    CHECK_MSG(prog != 0, "%s", log);
+    if (!prog || !mgl_target_create(&t, 8, 8, GL_RGBA8, 0))
+        return;
+    glGenBuffers(1, &out);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, out);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof got, NULL, GL_DYNAMIC_READ);
+
+    // blue to begin with, and all of it done
+    mgl_target_bind(&t);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glFinish();
+
+    dispatch_something();
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, t.color);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, out);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    memset(got, 0xAB, sizeof got);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, out);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof got, got);
+    CHECK_MSG(got[0] == 0 && got[1] == 255 && got[2] == 0 && got[4 * 63 + 1] == 255,
+              "the dispatch read %u,%u,%u, want the clear's green", got[0], got[1], got[2]);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteBuffers(1, &out);
+    mgl_target_destroy(&t);
+}

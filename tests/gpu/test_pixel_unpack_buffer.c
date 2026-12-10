@@ -24,6 +24,7 @@
 #include <string.h>
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 
 #define TW 4
 #define TH 4
@@ -166,4 +167,207 @@ GPU_TEST(pixel_unpack_buffer, a_persistently_mapped_buffer_can_still_be_uploaded
 
     glDeleteTextures(1, &tex);
     glDeleteBuffers(1, &pbo);
+}
+
+/* ---------- uploads from bytes the GPU has not written yet ---------- */
+
+// A glBufferSubData into a buffer that recorded GPU work still reads is done
+// as a GPU copy, so the CPU copy keeps the old bytes until that copy runs.
+// An upload from the buffer must wait for it.
+
+static GLuint unpackStat(GLenum which)
+{
+    GLuint v = 0;
+
+    MGLget(NULL, which, &v);
+    return v;
+}
+
+static const char *UNPACK_VS =
+    "#version 460 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+
+static const char *UNPACK_FS =
+    "#version 460 core\n"
+    "layout(location = 0) out vec4 frag;\n"
+    "void main() { frag = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+
+// a 1 MiB buffer whose first 48 bytes are a triangle a pending draw reads
+static int unpackBusyBuffer(MGLTestTarget *t, GLuint *prog, GLuint *vao, GLuint *buf)
+{
+    static const float tri[] = { -1.0f, -1.0f, 3.0f, -1.0f, -1.0f, 3.0f };
+    char log[1024] = { 0 };
+    unsigned char *zeros = calloc(1, 1 << 20);
+
+    if (!zeros || !mgl_target_create(t, 8, 8, GL_RGBA8, 0)) { free(zeros); return 0; }
+
+    *prog = mgl_build_program(UNPACK_VS, UNPACK_FS, log, sizeof log);
+    if (!*prog) { free(zeros); mgl_target_destroy(t); return 0; }
+
+    memcpy(zeros, tri, sizeof tri);
+    glGenVertexArrays(1, vao);
+    glBindVertexArray(*vao);
+    glGenBuffers(1, buf);
+    glBindBuffer(GL_ARRAY_BUFFER, *buf);
+    glBufferData(GL_ARRAY_BUFFER, 1 << 20, zeros, GL_DYNAMIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    free(zeros);
+
+    mgl_target_bind(t);
+    glUseProgram(*prog);
+    return 1;
+}
+
+static void unpackBusyEnd(MGLTestTarget *t, GLuint prog, GLuint vao, GLuint buf, GLuint tex)
+{
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(1, &buf);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(prog);
+    mgl_target_destroy(t);
+}
+
+GPU_TEST(pixel_unpack_buffer, staged_write_reaches_a_texture_upload)
+{
+    static const unsigned char green[16] = { 0,255,0,255, 0,255,0,255, 0,255,0,255, 0,255,0,255 };
+    static const unsigned char blue3[9] = { 0,0,255, 0,0,255, 0,0,255 };
+    MGLTestTarget t;
+    GLuint prog = 0, vao = 0, buf = 0, tex = 0;
+    unsigned char got[TEXELS * 4];
+
+    if (!unpackBusyBuffer(&t, &prog, &vao, &buf))
+        SKIP("setup failed");
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, TW, TH);
+
+    // the pending draw reads [0, 48): the write is a GPU copy
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    GLuint s0 = unpackStat(MGL_STAT_STAGED_BUFFER_WRITES), w0 = unpackStat(MGL_STAT_GPU_WAITS);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buf);
+    glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, sizeof green, green);
+    CHECK_EQ_UINT(unpackStat(MGL_STAT_STAGED_BUFFER_WRITES) - s0, 1);
+
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, (const void *)0);
+    CHECK_EQ_UINT(unpackStat(MGL_STAT_GPU_WAITS) - w0, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    memset(got, 0, sizeof got);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    CHECK_MSG(got[0] == 0 && got[1] == 255 && got[2] == 0,
+              "aligned write: texel 0 = %d,%d,%d want 0,255,0", got[0], got[1], got[2]);
+
+    // an unaligned write is a widened GPU copy too
+    glFinish();
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    s0 = unpackStat(MGL_STAT_STAGED_BUFFER_WRITES);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buf);
+    glBufferSubData(GL_PIXEL_UNPACK_BUFFER, 0, sizeof blue3, blue3);
+    CHECK_EQ_UINT(unpackStat(MGL_STAT_STAGED_BUFFER_WRITES) - s0, 1);
+
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 3, 1, GL_RGB, GL_UNSIGNED_BYTE, (const void *)0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    memset(got, 0, sizeof got);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    CHECK_MSG(got[8] == 0 && got[9] == 0 && got[10] == 255,
+              "unaligned write: texel 2 = %d,%d,%d want 0,0,255", got[8], got[9], got[10]);
+
+    unpackBusyEnd(&t, prog, vao, buf, tex);
+}
+
+GPU_TEST(pixel_unpack_buffer, read_pixels_into_a_buffer_then_upload_from_it)
+{
+    MGLTestTarget t;
+    GLuint pbo = 0, tex = 0;
+    unsigned char got[TEXELS * 4];
+
+    if (!mgl_target_create(&t, 8, 8, GL_RGBA8, 0))
+        SKIP("no target");
+
+    mgl_target_bind(&t);
+    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 4096, NULL, GL_STREAM_READ);
+    glReadPixels(0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, TW, TH);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, (const void *)0);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    memset(got, 0, sizeof got);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    CHECK_MSG(got[0] == 0 && got[1] == 0 && got[2] == 255 && got[3] == 255,
+              "texel 0 = %d,%d,%d,%d want 0,0,255,255", got[0], got[1], got[2], got[3]);
+
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(1, &pbo);
+    mgl_target_destroy(&t);
+}
+
+/* Uploads into the image a dispatch, a draw, a clear or a fence was working
+   on, with its encoder still open: a 2x2 white square from a pixel unpack
+   buffer at 6,6 and one from memory at 6,0 land on top of that work. */
+GPU_TEST(pixel_unpack_buffer, uploads_after_work_left_open)
+{
+    int how = mgl_open_work_child("pixel_unpack_buffer.uploads_after_work_left_open");
+    static const GLubyte white[16] = { 255, 255, 255, 255, 255, 255, 255, 255,
+                                       255, 255, 255, 255, 255, 255, 255, 255 };
+    MGLTestTarget t;
+    GLubyte got[8 * 8 * 4];
+    GLuint pbo;
+    const char *why;
+
+    if (how < 0)
+        return;
+
+    CHECK(mgl_target_create(&t, 8, 8, GL_RGBA8, 0));
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, sizeof white, white, GL_STATIC_DRAW);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    mgl_drain_errors();
+
+    mgl_leave_open((MGLOpenWork)how);
+    glBindTexture(GL_TEXTURE_2D, t.color);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 6, 6, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 6, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, white);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    memset(got, 0xAB, sizeof got);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    for (int y = 0; y < 8; y++)
+        for (int x = 6; x < 8; x++)
+            if (y < 2 || y >= 6)
+            {
+                GLubyte *p = got + (y * 8 + x) * 4;
+
+                CHECK_MSG(p[0] == 255 && p[1] == 255 && p[2] == 255,
+                          "after %s, uploaded pixel %d,%d is %d,%d,%d, want white",
+                          mgl_open_work_names[how], x, y, p[0], p[1], p[2]);
+                mgl_open_work_pixel((MGLOpenWork)how, x, y, p);
+            }
+    why = mgl_open_work_check((MGLOpenWork)how, got, 8, 8);
+    CHECK_MSG(why == NULL, "%s", why);
+
+    glDeleteBuffers(1, &pbo);
+    mgl_target_destroy(&t);
 }

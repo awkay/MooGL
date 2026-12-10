@@ -9,6 +9,7 @@
 
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -421,6 +422,82 @@ GPU_TEST(transform_feedback, instances_record_one_after_another)
 }
 
 /* ---------- nothing is recorded while it is off ---------- */
+
+// The rewritten vertex shader declares a storage buffer for each feedback
+// buffer and writes it only while recording. A draw outside any Begin, or
+// while paused, still has to give Metal a buffer for that argument: Metal's
+// validation calls a missing one an error. Run with validation set to abort.
+GPU_TEST(transform_feedback, a_draw_that_is_not_recording_still_binds_the_capture_buffers)
+{
+    static const GLfloat pts[4] = { 0.25f, 0.5f, -0.25f, -0.5f };
+    static const GLushort idx[2] = { 1, 0 };
+    static const char *vs =
+        "#version 410\n"
+        "layout(location = 0) in vec2 p;\n"
+        "out vec4 captured;\n"
+        "void main() { captured = vec4(5.0); gl_Position = vec4(p, 0.0, 1.0); gl_PointSize = 1.0; }\n";
+    static const char *fs =
+        "#version 410\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(1.0); }\n";
+    static const char *varyings[] = { "captured" };
+    MGLTestTarget t;
+    GLuint prog, vao, vbo, ibo, tf;
+    GLfloat got[8];
+    char log[2048];
+
+    if (!mgl_run_in_child("transform_feedback.a_draw_that_is_not_recording_still_binds_the_capture_buffers",
+                          mgl_metal_validation_env))
+        return;
+
+    prog = linkRecording(vs, fs, varyings, 1, GL_INTERLEAVED_ATTRIBS, log, sizeof log);
+    if (!prog || !mgl_target_create(&t, 16, 16, GL_RGBA8, 0))
+    {
+        CHECK_MSG(0, "%s", log);
+        return;
+    }
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 16, 16);
+    glUseProgram(prog);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof pts, pts, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+    glGenBuffers(1, &ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx, idx, GL_STATIC_DRAW);
+    tf = recordingBuffer(0, 256);
+
+    // no feedback active
+    glDrawArrays(GL_POINTS, 0, 2);
+    glDrawElements(GL_POINTS, 2, GL_UNSIGNED_SHORT, 0);
+
+    // paused
+    glBeginTransformFeedback(GL_POINTS);
+    glPauseTransformFeedback();
+    glDrawArrays(GL_POINTS, 0, 2);
+    glDrawElements(GL_POINTS, 2, GL_UNSIGNED_SHORT, 0);
+    glResumeTransformFeedback();
+    glEndTransformFeedback();
+    glFinish();
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    memset(got, 0xAB, sizeof got);
+    glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof got, got);
+    for (int i = 0; i < 8; i++)
+        CHECK_MSG(got[i] == 0.0f, "a draw that was not recording wrote %f at %d", got[i], i);
+
+    glDeleteBuffers(1, &tf);
+    glDeleteBuffers(1, &ibo);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
 
 GPU_TEST(transform_feedback, paused_records_nothing)
 {
@@ -1632,5 +1709,142 @@ GPU_TEST(transform_feedback, indexed_indirect_draws_record_their_vertex_ids)
     glDeleteProgram(prog);
     glDeleteBuffers(1, &tf);
     glDeleteBuffers(1, &dbo);
+    glDeleteVertexArrays(1, &vao);
+}
+
+// glBufferData(NULL) on a buffer bound once for feedback gives it a new data
+// store every frame; each frame's recording lands there and a read after
+// glEndTransformFeedback sees it (§2.1 command order).
+GPU_TEST(transform_feedback, a_read_after_an_orphan_of_the_bound_buffer_sees_the_recording)
+{
+    static const GLfloat pts[6] = { -0.5f, -0.25f, 0.5f, 0.25f, 0.75f, -0.75f };
+    static const char *vs =
+        "#version 410\n"
+        "layout(location = 0) in vec2 p;\n"
+        "uniform float frame;\n"
+        "out vec4 captured;\n"
+        "void main() { captured = vec4(p, frame, float(gl_VertexID)); gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 410\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(1.0); }\n";
+    static const char *varyings[] = { "captured" };
+    MGLTestTarget t;
+    GLuint prog, vao, vbo, tf;
+    GLfloat got[12];
+    char log[2048];
+
+    prog = linkRecording(vs, fs, varyings, 1, GL_INTERLEAVED_ATTRIBS, log, sizeof log);
+    CHECK_MSG(prog != 0, "recording program did not link: %s", log);
+
+    if (!prog || !mgl_target_create(&t, 16, 16, GL_RGBA8, 0))
+    {
+        CHECK(0);
+        return;
+    }
+
+    mgl_target_bind(&t);
+    glUseProgram(prog);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof pts, pts, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+    glViewport(0, 0, 16, 16);
+
+    tf = recordingBuffer(0, 256);
+    for (int frame = 1; frame <= 4; frame++)
+    {
+        glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 256, NULL, GL_STREAM_READ);
+        glUniform1f(glGetUniformLocation(prog, "frame"), (float)frame);
+        glBeginTransformFeedback(GL_POINTS);
+        glDrawArrays(GL_POINTS, 0, 3);
+        glEndTransformFeedback();
+
+        memset(got, 0, sizeof got);
+        glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof got, got);
+        CHECK_MSG(got[2] == (float)frame && got[10] == (float)frame && got[11] == 2.0f,
+                  "frame %d recorded %g %g %g, want %d %d 2", frame, got[2], got[10], got[11], frame, frame);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteBuffers(1, &tf);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+/* ---------- indices the GPU has not written yet ---------- */
+
+static GLuint xfbStat(GLenum which)
+{
+    GLuint v = 0;
+
+    MGLget(NULL, which, &v);
+    return v;
+}
+
+// An indexed draw that records gathers its vertices by index on the CPU. A
+// glBufferSubData into an element buffer a pending draw reads is a GPU copy,
+// so the gather must wait for it or it records the old vertices.
+GPU_TEST(transform_feedback, staged_index_write_reaches_the_feedback_gather)
+{
+    static const char *vs =
+        "#version 430 core\n"
+        "out float id;\n"
+        "void main() { id = float(gl_VertexID); gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 430 core\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n";
+    static const GLushort first[3] = { 0, 1, 2 }, next[3] = { 5, 6, 7 };
+    const char *names[] = { "id" };
+    char log[1024];
+    GLuint prog, vao, ebo, xfb;
+    GLfloat got[3];
+
+    prog = linkRecording(vs, fs, names, 1, GL_INTERLEAVED_ATTRIBS, log, sizeof log);
+    CHECK_MSG(prog != 0, "link: %s", log);
+    if (!prog)
+        return;
+
+    GLushort *init = calloc(1, 1 << 20);
+    memcpy(init, first, sizeof first);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &ebo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, 1 << 20, init, GL_DYNAMIC_DRAW);
+    free(init);
+    xfb = recordingBuffer(0, sizeof got);
+
+    glUseProgram(prog);
+    glEnable(GL_RASTERIZER_DISCARD);
+
+    // a pending draw reads [0, 6): rewriting them is a GPU copy
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, NULL);
+    GLuint s0 = xfbStat(MGL_STAT_STAGED_BUFFER_WRITES), w0 = xfbStat(MGL_STAT_GPU_WAITS);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof next, next);
+    CHECK_EQ_UINT(xfbStat(MGL_STAT_STAGED_BUFFER_WRITES) - s0, 1);
+
+    glBeginTransformFeedback(GL_TRIANGLES);
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, NULL);
+    CHECK_EQ_UINT(xfbStat(MGL_STAT_GPU_WAITS) - w0, 1);
+    glEndTransformFeedback();
+    glDisable(GL_RASTERIZER_DISCARD);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    memset(got, 0, sizeof got);
+    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, xfb);
+    glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof got, got);
+    CHECK_MSG(got[0] == 5.0f && got[1] == 6.0f && got[2] == 7.0f,
+              "recorded %g %g %g, want 5 6 7", got[0], got[1], got[2]);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteBuffers(1, &ebo);
+    glDeleteBuffers(1, &xfb);
     glDeleteVertexArrays(1, &vao);
 }

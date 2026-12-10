@@ -1,3 +1,79 @@
+## Unreleased
+
+The first entry of the awkay/MooGL line, which continues BryanHaley/MooGL from v0.7.0
+(commit `aea0e4d`). Upstream's entries for 0.3.0 to 0.7.0 are not in this file.
+
+### Added
+- Project Zomboid (build 42) and its Viewpoint first-person mod run through LWJGL.
+  Compatibility contexts no longer report the forward-compatible flag, so LWJGL keeps the
+  deprecated functions; `glClear` takes `GL_ACCUM_BUFFER_BIT` and clears nothing for it;
+  old-style GLSL (`texture2D`, `gl_FragColor`) is rewritten in more versions and across
+  several compilation units of one stage; a shader's own functions named like built-ins are
+  renamed before Metal sees them; 192 texture units, up from 128; a UTF-8 byte order mark
+  before `#version` is skipped.
+- glslang now comes from awkay/glslang: a stage made of several compilation units can be
+  linked more than once, and the `ARB_shader_draw_parameters` built-ins are declared from
+  GLSL 1.40. SPIRV-Cross now comes from awkay/SPIRV-Cross: each element of a texture array
+  gets its own `spvTexParam` record, through helper functions too.
+- `make bench` builds `build/mgl_bench`, a headless frame benchmark of 27 pixel-checked
+  scenarios with per-frame driver counters; `--save` and `--compare` compare two runs.
+- More `MGL_STAT_*` counters for `MGLget`: samplers built, buffers made, staged and direct
+  buffer writes, commits, clear passes, buffer and texture slot sets, uniform remaps and
+  chunks, pipeline reuses, encoder state sets, back-buffer restores, window buffers made and
+  texture refills.
+- `MGL_DEBUG_FRAMES=n` prints, every n seconds, one frame's clears, draws and blits with
+  their state.
+- The test suite has 1,895 tests, and all of them pass under Metal API validation
+  (`MTL_DEBUG_LAYER=1`). Tests that need to see a Metal abort run in a child process.
+
+### Faster
+Less CPU time per frame and fewer render passes; README.md has the `build/mgl_bench`
+results measured on an M1 Pro.
+- `glBufferSubData` into a buffer a buffer texture views is staged on the GPU in order
+  instead of waiting; `glReadPixels` into a pixel pack buffer no longer waits until the bytes
+  are read; Metal samplers are cached by their GL parameters.
+- Streamed buffers clear their dirty bits once sent, and orphaned buffers reuse pooled storage.
+- State setters return early when the value is already set.
+- Uniform locations are looked up in a per-program table, and unchanged driver and built-in
+  uniforms are not written again.
+- Each buffer tracks the byte ranges pending GPU work can touch, so `glBufferSubData` writes
+  straight into memory when nothing reads those bytes, and unaligned writes are staged
+  instead of waiting.
+- A framebuffer switch commits only after 64 draws; fences ride on the command buffer;
+  clears are drawn into the open pass.
+- Each pass keeps a per-slot record of its buffers, textures, samplers and encoder state and
+  sends only changes; the last pipeline is reused when none of its inputs changed.
+- The present path hands the back buffer over without a copy, and the vsync path commits the
+  frame before waiting for a drawable.
+- `glCopyBufferSubData` runs as a GPU blit in command order when a CPU copy would wait.
+- Compressed and packed depth-stencil sub-images upload in place.
+
+### Fixed
+- A program bound in the middle of a render pass binds its own uniform buffers; blending is
+  left off for integer colour attachments, where Metal aborted.
+- Encoders on the live command buffer are made through one helper that ends whatever is
+  open: no more "encoder already encoding" aborts (for example `glCopyImageSubData` after a
+  dispatch).
+- The default framebuffer: a swap shows BACK and makes it FRONT; FRONT is the frame shown;
+  `GL_FRONT_AND_BACK` and `GL_LEFT` draw into both buffers; the window has one depth and one
+  stencil buffer, kept across swaps; `glReadBuffer` and `glDrawBuffer` pick the buffer named.
+- A block, sampler or image a program declares with nothing usable bound reads a stand-in
+  (zero-filled buffer, texture of the right type) instead of the draw being dropped.
+- A failed relink keeps the previous executable running but reports nothing of it, refuses
+  `glUseProgram`, and keeps uniform values, as GL 4.6 §7.3 has it.
+- Cull distances are drawn through the geometry path and follow restarts, instancing, base
+  instances, `gl_DrawID` and transform feedback.
+- Primitive restart in point, line and triangle lists and in indirect draws.
+- RGB32 buffer textures follow every change to their buffer, including persistent maps and
+  shader writes after `glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT)`.
+- Depth mipmaps are generated in 16-bit depth too, and only between base and max level.
+- Races between contexts of one share group on deferred pack reads, sampler variants and
+  destroyed contexts.
+- CPU readers of buffer contents wait for pending GPU writes to the bytes they read, and CPU
+  writers (pack reads, query results, compressed reads) go through the buffer write guard.
+- Metal API validation errors in framebuffer, blit, render-pass, program, uniform and
+  texture code.
+
 ## MooGL 0.2.0
 
 ### Added
@@ -25,8 +101,6 @@
 - A shader cache in `~/Library/Caches/MooGL`: a second launch skips glslang and SPIRV-Cross.
   Minecraft with BetterVoxels builds its shaders in about 6 s on a second launch, down from 20.
 - `MGL_BUILD_TIMES=1` prints how long each step of building shaders took.
-- `MGL_DEBUG_FRAMES=n` prints, every n seconds, what one frame did: its clears, draws and
-  blits with the state each was made with.
 - `GL_GENERATE_MIPMAP` in compatibility contexts: an upload to a 2D texture's base level makes
   its mipmaps again.
 - Plain pixels uploaded to an S3TC format are compressed on the way in, as Apple's driver does.
@@ -173,38 +247,6 @@
     each draw.
 
 ### Fixed
-- Project Zomboid runs on MooGL through LWJGL.
-  - A compatibility context no longer reports itself forward compatible, so LWJGL keeps the
-    deprecated functions; it dropped them all, and the first glAlphaFunc aborted the JVM.
-  - glClear takes GL_ACCUM_BUFFER_BIT in a compatibility context, where it clears nothing.
-  - A desktop shader below GLSL 4.20, or from 4.20 one that names no profile, may use the old
-    lookups and outputs (texture2D, gl_FragColor and the rest) in a compatibility context, as
-    Mesa and NVIDIA take them. Only shaders that use them are rewritten, and a name the shader
-    #defines itself is left alone. texture2D also reads integer samplers, as NVIDIA's does.
-  - A UTF-8 byte order mark ahead of #version is skipped.
-  - Several units of one stage that each use texture2D link; each unit's replacements have
-    names of its own.
-  - A shader's own function named like a built-in one, as GLSL 1.10 lets a shader define
-    clamp or min, no longer makes Metal's calls to it ambiguous.
-  - A shader function may hand one element of a sampler array, or the whole array, on to
-    another function; Metal refused the shader. Each element of a sampler array also has its
-    own LOD bias and border colour now; they all took the first element's.
-  - There are 192 texture units, up from 128, as desktop drivers give; Viewpoint binds
-    textures on units up to 159.
-  - A program bound in the middle of a render pass draws with its own uniforms. Unless one
-    had been written since it last drew, it drew with the buffers of the program before it:
-    with Viewpoint in first person the game's interface shader read 0 for `useTexture`, and
-    the screen went white whenever a menu was up.
-  - Blending is left off for an integer colour buffer, as GL has it; Metal aborted the
-    process on Viewpoint's draw into an `R16UI` target with `GL_BLEND` on.
-  - A shader's own function with an old lookup's name, `vec4 texture2D(sampler2D, vec2)`, is
-    its own again; the rewrite of the old names gave it a second definition.
-  - A shader below GLSL 4.00 that the rewrite moves to 4.10 may still name a local `sample`,
-    `patch`, `subroutine` or `precise`, which are words of the language from 4.00.
-- A stage split across several shaders links again, and so does the next program that shares
-  them. The glslang fix that did this was never published, so the submodule now points at a
-  fork that has it again: the merged stage starts from a copy of the first unit's globals
-  instead of the unit's own.
 - Metal's own shader cache now finds MooGL's shaders on a second launch. Their entry points
   were named after GL shader numbers, which change between runs, so every Metal compile
   started over; a warm Minecraft launch spent 26 s on it.

@@ -8,6 +8,7 @@
 
 #include <string.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include "mgl_test.h"
 #include "harness.h"
 
@@ -1371,4 +1372,456 @@ GPU_TEST(texture_storage, new_texture_without_data_reads_zero)
     CHECK_MSG(bad == 0, "%d bytes not zero across levels 0 and 1", bad);
 
     glDeleteTextures(1, &t);
+}
+
+/* ---------- uploads and waiting clears ---------- */
+
+static const char *UPLOAD_VS =
+    "#version 460 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+
+static const char *UPLOAD_FS =
+    "#version 460 core\n"
+    "uniform sampler2D s;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "void main() { o = texture(s, vec2(0.5)); }\n";
+
+static void uploadRgbaAt(int x, int y, GLubyte out[4])
+{
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
+}
+
+// An upload into a texture a waiting glClear is for lands after that clear
+GPU_TEST(texture_storage, an_upload_into_an_attachment_comes_after_a_waiting_clear)
+{
+    GLuint t, fbo;
+    GLubyte blue[8 * 8 * 4], c[4];
+
+    for (int i = 0; i < 8 * 8; i++)
+    {
+        blue[i * 4 + 0] = 0; blue[i * 4 + 1] = 0; blue[i * 4 + 2] = 255; blue[i * 4 + 3] = 255;
+    }
+
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 16, 16);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+    glViewport(0, 0, 16, 16);
+
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 8, 8, GL_RGBA, GL_UNSIGNED_BYTE, blue);
+
+    uploadRgbaAt(4, 4, c);
+    CHECK_MSG(c[0] == 0 && c[2] == 255, "the upload at (4,4) is %d,%d,%d, want blue", c[0], c[1], c[2]);
+    uploadRgbaAt(12, 12, c);
+    CHECK_MSG(c[0] == 255 && c[2] == 0, "the clear at (12,12) is %d,%d,%d, want red", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearColor(0, 0, 0, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &t);
+}
+
+// Draws before glTexSubImage2D see the old texels and draws after it the new,
+// with no glFinish between them, upload after upload
+GPU_TEST(texture_storage, an_upload_between_two_draws_sampling_the_texture)
+{
+    MGLTestTarget tg;
+    char log[1024];
+    GLuint prog, vao, vbo, s;
+    GLubyte px[2 * 2 * 4], c[4];
+
+    prog = mgl_build_program(UPLOAD_VS, UPLOAD_FS, log, sizeof log);
+    CHECK_MSG(prog, "%s", log);
+    if (!prog || !mgl_target_create(&tg, 64, 64, GL_RGBA8, 0)) { CHECK(0); return; }
+    vao = mgl_fullscreen_quad(&vbo);
+
+    for (int i = 0; i < 4; i++)
+    {
+        px[i * 4 + 0] = 255; px[i * 4 + 1] = 0; px[i * 4 + 2] = 0; px[i * 4 + 3] = 255;
+    }
+    glGenTextures(1, &s);
+    glBindTexture(GL_TEXTURE_2D, s);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    mgl_target_bind(&tg);
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "s"), 0);
+    glBindVertexArray(vao);
+
+    glViewport(0, 0, 32, 64);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    for (int i = 0; i < 4; i++)
+    {
+        px[i * 4 + 0] = 0; px[i * 4 + 1] = 255;
+    }
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glViewport(32, 0, 32, 64);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    uploadRgbaAt(16, 32, c);
+    CHECK_MSG(c[0] == 255 && c[1] == 0, "left %d,%d,%d, want red", c[0], c[1], c[2]);
+    uploadRgbaAt(48, 32, c);
+    CHECK_MSG(c[0] == 0 && c[1] == 255, "right %d,%d,%d, want green", c[0], c[1], c[2]);
+
+    // 32 uploads, each drawn into a tile of its own before the next
+    for (int k = 0; k < 32; k++)
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            px[i * 4 + 0] = (GLubyte)(k * 8);
+            px[i * 4 + 1] = (GLubyte)(255 - k * 8);
+            px[i * 4 + 2] = (GLubyte)((k * 37) & 0xFF);
+        }
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        glViewport((k % 8) * 8, (k / 8) * 8, 8, 8);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    for (int k = 0; k < 32; k++)
+    {
+        uploadRgbaAt((k % 8) * 8 + 4, (k / 8) * 8 + 4, c);
+        CHECK_MSG(c[0] == (GLubyte)(k * 8) && c[1] == (GLubyte)(255 - k * 8) && c[2] == (GLubyte)((k * 37) & 0xFF),
+                  "tile %d is %d,%d,%d, want %d,%d,%d", k, c[0], c[1], c[2], k * 8, 255 - k * 8, (k * 37) & 0xFF);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &s);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&tg);
+}
+
+/* glGenerateMipmap of the image a dispatch, a draw, a clear or a fence was
+   working on, with its encoder still open: level 1 is level 0 halved, so
+   the clear's 2x2 corner is its corner texel. */
+GPU_TEST(texture_storage, generate_mipmap_after_work_left_open)
+{
+    int how = mgl_open_work_child("texture_storage.generate_mipmap_after_work_left_open");
+    GLubyte got[8 * 8 * 4];
+    GLuint tex, fbo;
+    const char *why;
+
+    if (how < 0)
+        return;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 4, GL_RGBA8, 8, 8);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    CHECK_EQ_UINT(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    glViewport(0, 0, 8, 8);
+    mgl_drain_errors();
+
+    mgl_leave_open((MGLOpenWork)how);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    memset(got, 0xAB, sizeof got);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    why = mgl_open_work_check((MGLOpenWork)how, got, 8, 8);
+    CHECK_MSG(why == NULL, "level 0: %s", why);
+
+    memset(got, 0xAB, sizeof got);
+    glGetTexImage(GL_TEXTURE_2D, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++)
+        {
+            GLubyte want[4], *p = got + (y * 4 + x) * 4;
+
+            mgl_open_work_pixel((MGLOpenWork)how, 2 * x, 2 * y, want);
+            CHECK_MSG(abs(p[0] - want[0]) <= 2 && abs(p[1] - want[1]) <= 2 && abs(p[2] - want[2]) <= 2,
+                      "after %s, level 1 texel %d,%d is %d,%d,%d, want %d,%d,%d", mgl_open_work_names[how],
+                      x, y, p[0], p[1], p[2], want[0], want[1], want[2]);
+        }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+}
+
+// ---------------------------------------------------------------------------
+// Levels of a size the chain does not have (GL 4.6 section 8.17): legal in a
+// mutable texture, kept as given, and the texture is mipmap-incomplete until
+// the chain agrees with them.
+
+static GLubyte oddPixels[16 * 16 * 16 * 4];
+
+// w x w (x layers, or x w for 3D) RGBA8 of one red value, every face of a
+// cube; through an unpack buffer when pbo is set
+static void oddLevel(GLenum target, GLint level, int w, int layers, GLubyte red, GLuint pbo)
+{
+    int d = target == GL_TEXTURE_3D ? w : target == GL_TEXTURE_2D_ARRAY ? layers : 1;
+    size_t n = (size_t)w * w * d;
+    const void *src = oddPixels;
+
+    for (size_t i = 0; i < n; i++)
+    {
+        oddPixels[i * 4] = red; oddPixels[i * 4 + 1] = 0; oddPixels[i * 4 + 2] = 0; oddPixels[i * 4 + 3] = 255;
+    }
+    if (pbo)
+    {
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+        glBufferData(GL_PIXEL_UNPACK_BUFFER, (GLsizeiptr)(n * 4), oddPixels, GL_STREAM_DRAW);
+        src = NULL;
+    }
+
+    if (target == GL_TEXTURE_2D)
+        glTexImage2D(target, level, GL_RGBA8, w, w, 0, GL_RGBA, GL_UNSIGNED_BYTE, src);
+    else if (target == GL_TEXTURE_CUBE_MAP)
+        for (int f = 0; f < 6; f++)
+            glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, level, GL_RGBA8, w, w, 0, GL_RGBA, GL_UNSIGNED_BYTE, src);
+    else
+        glTexImage3D(target, level, GL_RGBA8, w, w, d, 0, GL_RGBA, GL_UNSIGNED_BYTE, src);
+
+    if (pbo)
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+}
+
+static const char *oddDecl(GLenum target)
+{
+    return target == GL_TEXTURE_2D ? "uniform sampler2D t;" : target == GL_TEXTURE_CUBE_MAP ? "uniform samplerCube t;" :
+           target == GL_TEXTURE_2D_ARRAY ? "uniform sampler2DArray t;" : "uniform sampler3D t;";
+}
+
+static const char *oddName(GLenum target)
+{
+    return target == GL_TEXTURE_2D ? "2D" : target == GL_TEXTURE_CUBE_MAP ? "cube" :
+           target == GL_TEXTURE_2D_ARRAY ? "2D array" : "3D";
+}
+
+static float oddSample(GLenum target, GLuint tex, int lod)
+{
+    char expr[128];
+    float r[4] = { -1, -1, -1, -1 };
+    const char *at = target == GL_TEXTURE_2D ? "vec2(0.3)" : target == GL_TEXTURE_CUBE_MAP ? "vec3(1.0, 0.1, 0.1)" :
+                     target == GL_TEXTURE_2D_ARRAY ? "vec3(0.3, 0.3, 1.0)" : "vec3(0.3)";
+
+    snprintf(expr, sizeof expr, "textureLod(t, %s, %d.0)", at, lod);
+    CHECK(gatherProbe(oddDecl(target), expr, tex, target, r));
+    return r[0] * 255.0f;
+}
+
+static const GLenum oddTargets[4] = { GL_TEXTURE_2D, GL_TEXTURE_CUBE_MAP, GL_TEXTURE_2D_ARRAY, GL_TEXTURE_3D };
+
+// A loader that gives a texture new levels smallest first: until level 0
+// arrives each one is the wrong size for the old chain, or past its end.
+// None of them may be lost.
+GPU_TEST(texture_storage, levels_given_smallest_first_at_a_new_size_are_all_kept)
+{
+    GLuint pbo;
+
+    glGenBuffers(1, &pbo);
+    for (int t = 0; t < 4; t++)
+        for (int use_pbo = 0; use_pbo < 2; use_pbo++)
+        {
+            GLenum target = oddTargets[t];
+            GLuint tex;
+
+            glGenTextures(1, &tex);
+            glBindTexture(target, tex);
+            for (int k = 0; k < 3; k++)
+                oddLevel(target, k, 4 >> k, 2, 5, 0);
+            glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+            glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            CHECK_NEAR(oddSample(target, tex, 0), 5.0f, 1.5f);
+
+            glBindTexture(target, tex);
+            for (int k = 4; k >= 0; k--)
+                oddLevel(target, k, 16 >> k, 2, (GLubyte)((k + 1) * 40), use_pbo ? pbo : 0);
+            CHECK_MSG(mgl_drain_errors() == GL_NO_ERROR, "%s%s: defining the levels raised an error",
+                      oddName(target), use_pbo ? " from a buffer" : "");
+
+            for (int k = 0; k < 5; k++)
+            {
+                float got = oddSample(target, tex, k);
+
+                CHECK_MSG(got > (k + 1) * 40 - 2 && got < (k + 1) * 40 + 2, "%s%s: level %d samples %.0f, want %d",
+                          oddName(target), use_pbo ? " from a buffer" : "", k, got, (k + 1) * 40);
+            }
+
+            glDeleteTextures(1, &tex);
+        }
+    glDeleteBuffers(1, &pbo);
+}
+
+// A level of the wrong size keeps what it is given and what is written into
+// it afterwards, and reads back at its own size.
+GPU_TEST(texture_storage, a_level_of_the_wrong_size_keeps_its_texels_and_sub_images)
+{
+    static GLubyte got[6 * 6 * 6 * 4];
+    GLubyte sub[2 * 2 * 4];
+    GLuint pbo;
+
+    for (int i = 0; i < 4; i++)
+    {
+        sub[i * 4] = 200; sub[i * 4 + 1] = 0; sub[i * 4 + 2] = 0; sub[i * 4 + 3] = 255;
+    }
+    glGenBuffers(1, &pbo);
+
+    for (int t = 0; t < 4; t++)
+        for (int use_pbo = 0; use_pbo < 2; use_pbo++)
+        {
+            GLenum target = oddTargets[t];
+            bool layered = target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_3D;
+            int images = target == GL_TEXTURE_3D ? 6 : target == GL_TEXTURE_2D_ARRAY ? 2 : 1;
+            GLenum face = target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_Y : target;
+            const void *src = sub;
+            GLint width = 0;
+            GLuint tex;
+
+            glGenTextures(1, &tex);
+            glBindTexture(target, tex);
+            oddLevel(target, 0, 16, 2, 10, 0);
+            glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            CHECK_NEAR(oddSample(target, tex, 0), 10.0f, 1.5f);
+
+            // the chain says 8 for level 1
+            glBindTexture(target, tex);
+            oddLevel(target, 1, 6, 2, 50, use_pbo ? pbo : 0);
+            if (use_pbo)
+            {
+                glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+                glBufferData(GL_PIXEL_UNPACK_BUFFER, sizeof sub, sub, GL_STREAM_DRAW);
+                src = NULL;
+            }
+            if (layered)
+                glTexSubImage3D(target, 1, 2, 2, 1, 2, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, src);
+            else
+                glTexSubImage2D(face, 1, 2, 2, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, src);
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            CHECK_MSG(mgl_drain_errors() == GL_NO_ERROR, "%s%s: the level or its sub-image raised an error",
+                      oddName(target), use_pbo ? " from a buffer" : "");
+
+            glGetTexLevelParameteriv(face, 1, GL_TEXTURE_WIDTH, &width);
+            CHECK_EQ_INT(width, 6);
+
+            memset(got, 0, sizeof got);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glGetTexImage(face, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+            glPixelStorei(GL_PACK_ALIGNMENT, 4);
+            CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+            {
+                int z = layered ? 1 : 0;
+                const GLubyte *in = got + ((size_t)z * 36 + 3 * 6 + 3) * 4, *out = got + ((size_t)z * 36) * 4;
+                const GLubyte *other = got + ((size_t)(images - 1 == z ? 0 : images - 1) * 36 + 3 * 6 + 3) * 4;
+
+                CHECK_MSG(in[0] == 200 && out[0] == 50, "%s%s: level 1 reads %d inside the sub-image and %d outside, "
+                          "want 200 and 50", oddName(target), use_pbo ? " from a buffer" : "", in[0], out[0]);
+                if (layered)
+                    CHECK_MSG(other[0] == 50, "%s%s: another image of level 1 reads %d, want 50",
+                              oddName(target), use_pbo ? " from a buffer" : "", other[0]);
+            }
+
+            // the base level samples as before
+            CHECK_NEAR(oddSample(target, tex, 0), 10.0f, 1.5f);
+            glDeleteTextures(1, &tex);
+        }
+
+    // depth-stencil, where the CPU copy keeps its own layout
+    {
+        GLuint tex, d[16 * 16], one[4] = { 0xFFFFFF07u, 0xFFFFFF07u, 0xFFFFFF07u, 0xFFFFFF07u }, back[6 * 6];
+
+        for (int i = 0; i < 16 * 16; i++)
+            d[i] = (0x400000u << 8) | 5;
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, 16, 16, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, d);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        CHECK(gatherProbe("uniform sampler2D t;", "textureLod(t, vec2(0.5), 0.0)", tex, GL_TEXTURE_2D,
+                          (float[4]){ 0 }));
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 1, GL_DEPTH24_STENCIL8, 6, 6, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, d);
+        glTexSubImage2D(GL_TEXTURE_2D, 1, 2, 2, 2, 2, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, one);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        memset(back, 0, sizeof back);
+        glGetTexImage(GL_TEXTURE_2D, 1, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, back);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        CHECK_MSG((back[3 * 6 + 3] >> 8) > 0xFFFF00u && (back[3 * 6 + 3] & 0xFF) == 7,
+                  "depth-stencil level 1 reads %08x inside the sub-image, want ffffff07", back[3 * 6 + 3]);
+        CHECK_MSG((back[0] >> 8) > 0x3FFF00u && (back[0] >> 8) < 0x400100u && (back[0] & 0xFF) == 5,
+                  "depth-stencil level 1 reads %08x outside it, want 40000005", back[0]);
+        glDeleteTextures(1, &tex);
+    }
+
+    glDeleteBuffers(1, &pbo);
+}
+
+// GL 4.6 section 11.1.3.5: an incomplete texture samples as (0, 0, 0, 1).
+// Once level 0 is given again at the size that makes level 1 fit, the
+// texture is complete and level 1 samples what it was given.
+GPU_TEST(texture_storage, a_wrong_size_level_samples_zero_until_the_chain_agrees_with_it)
+{
+    for (int t = 0; t < 4; t++)
+    {
+        GLenum target = oddTargets[t];
+        bool layered = target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_3D;
+        GLenum face = target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X : target;
+        GLubyte sub[4 * 4 * 4];
+        GLuint tex;
+        float got;
+
+        for (int i = 0; i < 16; i++)
+        {
+            sub[i * 4] = 220; sub[i * 4 + 1] = 0; sub[i * 4 + 2] = 0; sub[i * 4 + 3] = 255;
+        }
+
+        glGenTextures(1, &tex);
+        glBindTexture(target, tex);
+        oddLevel(target, 0, 16, 2, 10, 0);
+        glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+        glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, 1);
+        oddLevel(target, 1, 8, 2, 10, 0);
+        CHECK_NEAR(oddSample(target, tex, 1), 10.0f, 1.5f);
+
+        // level 1 at 6 where the chain says 8, part of it written again
+        glBindTexture(target, tex);
+        oddLevel(target, 1, 6, 2, 120, 0);
+        if (layered)
+            glTexSubImage3D(target, 1, 0, 0, 1, 4, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, sub);
+        else
+            glTexSubImage2D(face, 1, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, sub);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+        got = oddSample(target, tex, 0);
+        CHECK_MSG(got < 0.5f, "%s with a wrong-size level 1 samples %.0f at level 0, want 0 (incomplete)",
+                  oddName(target), got);
+
+        // a 12 texel base makes 6 the chain's size for level 1
+        glBindTexture(target, tex);
+        oddLevel(target, 0, 12, 2, 30, 0);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+        got = oddSample(target, tex, 0);
+        CHECK_MSG(got > 28 && got < 32, "%s once the chain agrees samples %.0f at level 0, want 30", oddName(target), got);
+        got = oddSample(target, tex, 1);
+        CHECK_MSG(got > 218 && got < 222, "%s once the chain agrees samples %.0f in level 1's sub-image, want 220",
+                  oddName(target), got);
+        {
+            char expr[128];
+            float r[4] = { -1, -1, -1, -1 };
+            const char *at = target == GL_TEXTURE_2D ? "vec2(0.9)" : target == GL_TEXTURE_CUBE_MAP ? "vec3(1.0, -0.9, -0.9)" :
+                             target == GL_TEXTURE_2D_ARRAY ? "vec3(0.9, 0.9, 0.0)" : "vec3(0.9, 0.9, 0.1)";
+
+            snprintf(expr, sizeof expr, "textureLod(t, %s, 1.0)", at);
+            CHECK(gatherProbe(oddDecl(target), expr, tex, target, r));
+            CHECK_MSG(r[0] * 255.0f > 118 && r[0] * 255.0f < 122, "%s level 1 outside the sub-image samples %.0f, want 120",
+                      oddName(target), r[0] * 255.0f);
+        }
+
+        glDeleteTextures(1, &tex);
+    }
 }

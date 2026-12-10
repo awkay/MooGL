@@ -35,6 +35,7 @@
 #define C (ctx->compat)
 
 extern Program *findProgram(GLMContext ctx, GLuint program);
+void mglSyncTextureBindings(GLMContext ctx);
 GLuint mglCreateProgram(GLMContext ctx);
 void mglDeleteProgram(GLMContext ctx, GLuint program);
 void mglLinkProgram(GLMContext ctx, GLuint program);
@@ -243,6 +244,8 @@ static bool programs(GLMContext ctx)
 typedef struct {
     GLuint active;
     Texture *unit0;
+    Texture *active0;
+    GLuint mask0;
     Sampler *sampler0;
     Buffer *unpack;
     PixelStore store;
@@ -253,6 +256,8 @@ static void takeUnit(GLMContext ctx, TexSave *s, bool plain_unpack)
 {
     s->active = STATE(active_texture);
     s->unit0 = STATE(texture_units[0].textures[_TEXTURE_2D]);
+    s->active0 = STATE(active_textures[0]);
+    s->mask0 = STATE(active_texture_mask[0]) & 1u;
     s->sampler0 = STATE(texture_samplers[0]);
     s->unpack = STATE(buffers[_PIXEL_UNPACK_BUFFER]);
     s->store = STATE(unpack);
@@ -277,11 +282,17 @@ static void takeUnit(GLMContext ctx, TexSave *s, bool plain_unpack)
 static void giveUnit(GLMContext ctx, TexSave *s)
 {
     STATE(texture_units[0].textures[_TEXTURE_2D]) = s->unit0;
+    STATE(active_textures[0]) = s->active0;
+    STATE(active_texture_mask[0]) = (STATE(active_texture_mask[0]) & ~1u) | s->mask0;
     STATE(texture_samplers[0]) = s->sampler0;
     STATE(active_texture) = s->active;
     STATE(buffers[_PIXEL_UNPACK_BUFFER]) = s->unpack;
     STATE(unpack) = s->store;
     STATE(dirty_bits) |= DIRTY_TEX_BINDING | DIRTY_TEX | DIRTY_SAMPLER;
+
+    // the binding queries follow the active unit, which the scratch bind
+    // pointed at unit 0
+    mglSyncTextureBindings(ctx);
 }
 
 // draws the window rectangle [x0, x1] x [y0, y1] with prog

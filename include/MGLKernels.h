@@ -76,6 +76,19 @@ enum {
                       destination: (id<MTLBuffer>) dst
                             count: (NSUInteger) count;
 
+// one depth level, width x height x layers floats (16-bit unorm values with
+// unorm16), from src (a one-level 2D array view of the level above,
+// srcWidth x srcHeight)
+- (bool) encodeDownsampleDepth: (id<MTLComputeCommandEncoder>) enc
+                          from: (id<MTLTexture>) src
+                         width: (NSUInteger) srcWidth
+                        height: (NSUInteger) srcHeight
+                            to: (id<MTLBuffer>) dst
+                         width: (NSUInteger) width
+                        height: (NSUInteger) height
+                        layers: (NSUInteger) layers
+                       unorm16: (bool) unorm16;
+
 - (bool) encodeRemapRestartIndex: (id<MTLComputeCommandEncoder>) enc
                           buffer: (id<MTLBuffer>) buf
                           offset: (NSUInteger) offset

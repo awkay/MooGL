@@ -176,7 +176,7 @@ OpenGL 4.6 core on Metal, for Apple silicon Macs on macOS $MACOSX_DEPLOYMENT_TAR
 - \`bin/moogl-dropin\` and \`lib/MooGL.framework\`: run an existing app on MooGL without rebuilding it,
   \`bin/moogl-dropin Some.app -o Some-MooGL.app\`
 
-The full guide is at https://github.com/BryanHaley/MGL.
+The full guide is at https://github.com/awkay/MooGL.
 EOF
 
 # the examples have to build against what was just packed

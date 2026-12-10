@@ -322,6 +322,7 @@ void mglApplyClearsFor(GLMContext ctx, Framebuffer *fbo)
 void mglBindFramebuffer(GLMContext ctx, GLenum target, GLuint framebuffer)
 {
     Framebuffer *ptr;
+    bool draw_changed = false;
 
     ERROR_CHECK_RETURN(target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER || target == GL_READ_FRAMEBUFFER,
                        GL_INVALID_ENUM);
@@ -341,15 +342,14 @@ void mglBindFramebuffer(GLMContext ctx, GLenum target, GLuint framebuffer)
     {
         mglApplyClearsFor(ctx, ctx->state.framebuffer);
 
-        // A framebuffer left after real drawing goes to the GPU now, as a
-        // glFlush would, so the GPU works on it while the next is built.
-        // Otherwise a frame of many passes only starts at the swap.
-        if (ctx->gpu_epoch - ctx->switch_flush_epoch >= 16 && ctx->mtl_funcs.mtlFlush)
-        {
-            ctx->mtl_funcs.mtlFlush(ctx, false);
-            ctx->switch_flush_epoch = ctx->gpu_epoch;
-        }
+        // Enough recorded work goes to the GPU at a framebuffer boundary, so it
+        // starts on the frame early. Fewer, larger command buffers: one per
+        // switch cost a commit each and left the GPU gaps between them.
+        if (ctx->mtl_funcs.mtlCommitWork && ctx->work_since_commit >= MGL_COMMIT_WORK_BUDGET)
+            ctx->mtl_funcs.mtlCommitWork(ctx);
     }
+
+    Framebuffer *was_draw = ctx->state.framebuffer;
 
     switch(target) {
         case GL_DRAW_FRAMEBUFFER:
@@ -365,14 +365,19 @@ void mglBindFramebuffer(GLMContext ctx, GLenum target, GLuint framebuffer)
             ctx->state.readbuffer = ptr;
             break;
     }
-    
+
+    draw_changed = (ctx->state.framebuffer != was_draw);
+
     // the draw buffer belongs to the framebuffer, so swap in the new one's
     if (ctx->state.framebuffer)
         STATE(draw_buffer) = ctx->state.framebuffer->draw_buffer;
     else
         STATE(draw_buffer) = STATE(default_draw_buffer);
 
-    STATE(dirty_bits) |= DIRTY_FBO;
+    // rebinding the bound draw framebuffer, or binding only for reading,
+    // leaves the render pass as it is unless its attachments changed
+    if (draw_changed || (ctx->state.framebuffer && (ctx->state.framebuffer->dirty_bits & DIRTY_FBO_BINDING)))
+        STATE(dirty_bits) |= DIRTY_FBO;
 
     if (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER)
         STATE(var.draw_framebuffer_binding) = framebuffer;
@@ -726,6 +731,27 @@ static bool framebufferHoldsRenderbuffer(GLMContext ctx, const Renderbuffer *rbo
     return false;
 }
 
+// new storage for a renderbuffer: a pass open on a framebuffer that holds it
+// still draws into the old, so the next clear or draw starts one on the new
+static void markFramebuffersHoldingRenderbuffer(GLMContext ctx, const Renderbuffer *rbo)
+{
+    for (size_t k = 0; k < STATE(framebuffer_table).size; k++)
+    {
+        Framebuffer *fb = (Framebuffer *)STATE(framebuffer_table).keys[k].data;
+        bool holds = false;
+
+        if (fb == NULL)
+            continue;
+
+        for (int i = 0; i < MAX_COLOR_ATTACHMENTS && !holds; i++)
+            holds = fb->color_attachments[i].textarget == GL_RENDERBUFFER && fb->color_attachments[i].buf.rbo == rbo;
+
+        if (holds || (fb->depth.textarget == GL_RENDERBUFFER && fb->depth.buf.rbo == rbo) ||
+            (fb->stencil.textarget == GL_RENDERBUFFER && fb->stencil.buf.rbo == rbo))
+            fb->dirty_bits |= DIRTY_FBO_BINDING;
+    }
+}
+
 static void freeRenderbuffer(GLMContext ctx, Renderbuffer *rbo)
 {
     if (ctx->state.renderbuffer == rbo)
@@ -862,6 +888,7 @@ static void renderbufferStorage(GLMContext ctx, Renderbuffer *rbo, GLsizei sampl
 
     rbo->tex = tex;
     rbo->dirty_bits |= DIRTY_FBO_BINDING;
+    markFramebuffersHoldingRenderbuffer(ctx, rbo);
 
     STATE(dirty_bits) |= DIRTY_FBO;
 }
@@ -1915,7 +1942,7 @@ static void getFramebufferParameter(GLMContext ctx, Framebuffer *fbo, GLenum pna
     {
         switch(pname)
         {
-            case GL_DOUBLEBUFFER:            *params = GL_FALSE; return;
+            case GL_DOUBLEBUFFER:            *params = !ctx->present_on_flush; return;
             case GL_STEREO:                  *params = GL_FALSE; return;
             case GL_SAMPLES:                 *params = 0;        return;
             case GL_SAMPLE_BUFFERS:          *params = 0;        return;

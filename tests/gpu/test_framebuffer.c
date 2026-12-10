@@ -8,6 +8,15 @@
 
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
+
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <spawn.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define FW 64
 #define FH 64
@@ -569,6 +578,69 @@ GPU_TEST(framebuffer, swapped_attachments_keep_what_was_drawn)
     glDeleteBuffers(1, &vbo);
 }
 
+// glBindFramebuffer of the framebuffer already bound skips the render pass
+// change, unless its attachments changed since: then the next draw has to go
+// into the new texture.
+GPU_TEST(framebuffer, reattaching_on_the_bound_framebuffer_then_rebinding_it_draws_to_the_new_texture)
+{
+    static const char *vs =
+        "#version 430 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 430 core\n"
+        "uniform vec4 c;\n"
+        "out vec4 o;\n"
+        "void main() { o = c; }\n";
+    char log[1024] = "";
+    GLuint prog = mgl_build_program(vs, fs, log, sizeof log);
+
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    if (!prog)
+        return;
+
+    GLuint tex[2], fbo = 0, vbo = 0;
+    GLuint vao = mgl_fullscreen_quad(&vbo);
+    GLubyte px[4];
+
+    glGenTextures(2, tex);
+    for (int i = 0; i < 2; i++)
+    {
+        glBindTexture(GL_TEXTURE_2D, tex[i]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 8, 8);
+    }
+
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[0], 0);
+    glViewport(0, 0, 8, 8);
+    glUseProgram(prog);
+    glUniform4f(glGetUniformLocation(prog, "c"), 1.0f, 0.0f, 0.0f, 1.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[1], 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glUniform4f(glGetUniformLocation(prog, "c"), 0.0f, 1.0f, 0.0f, 1.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    CHECK_MSG(px[0] == 0 && px[1] == 255, "new texture reads %u %u %u, want green", px[0], px[1], px[2]);
+
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[0], 0);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    CHECK_MSG(px[0] == 255 && px[1] == 0, "old texture reads %u %u %u, want red", px[0], px[1], px[2]);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(2, tex);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+}
+
 /* ---------- completeness is actually worked out ---------- */
 
 // glCheckFramebufferStatus answered COMPLETE for everything, and read colour
@@ -1044,6 +1116,119 @@ GPU_TEST(framebuffer, stretched_blits_keep_rows_in_order)
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDeleteFramebuffers(2, fbo);
     glDeleteTextures(2, tex);
+    glClearColor(0, 0, 0, 0);
+}
+
+// A blit drawn into part of a target (here into another format, so it is
+// drawn, not copied) leaves the rest of the target as it was; one over all of
+// it replaces every pixel. Reads the whole target, not a sample of it.
+static GLuint blit_fbo(GLuint *tex, GLenum format, int size)
+{
+    GLuint fbo;
+
+    glGenTextures(1, tex);
+    glBindTexture(GL_TEXTURE_2D, *tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, format, size, size);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, *tex, 0);
+    return fbo;
+}
+
+// how many pixels of the 64x64 target are green inside [x0,x1)x[y0,y1) and blue outside it
+static int blit_count_right(GLuint fbo, int x0, int y0, int x1, int y1)
+{
+    static GLubyte px[64 * 64 * 4];
+    int right = 0;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    for (int y = 0; y < 64; y++)
+        for (int x = 0; x < 64; x++)
+        {
+            const GLubyte *p = px + (y * 64 + x) * 4;
+            int in = x >= x0 && x < x1 && y >= y0 && y < y1;
+
+            if (in ? (p[0] < 8 && p[1] > 247 && p[2] < 8) : (p[0] < 8 && p[1] < 8 && p[2] > 247))
+                right++;
+        }
+    return right;
+}
+
+GPU_TEST(framebuffer, a_drawn_blit_over_part_of_the_target_keeps_the_rest)
+{
+    GLuint stex, dtex, src = blit_fbo(&stex, GL_RGBA8, 32), dst = blit_fbo(&dtex, GL_RGBA16F, 64);
+    // destination rectangles, and one set by the scissor around a whole-target blit
+    static const int rects[4][4] = { { 16, 16, 48, 48 }, { 0, 0, 64, 32 }, { 0, 0, 32, 64 }, { 8, 0, 64, 64 } };
+
+    glBindFramebuffer(GL_FRAMEBUFFER, src);
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    for (int i = 0; i < 4; i++)
+    {
+        const int *r = rects[i];
+
+        glBindFramebuffer(GL_FRAMEBUFFER, dst);
+        glClearColor(0, 0, 1, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, src);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst);
+        if (i == 3)
+        {
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(r[0], r[1], r[2] - r[0], r[3] - r[1]);
+            glBlitFramebuffer(0, 0, 32, 32, 0, 0, 64, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            glDisable(GL_SCISSOR_TEST);
+        }
+        else
+            glBlitFramebuffer(0, 0, 32, 32, r[0], r[1], r[2], r[3], GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+        int right = blit_count_right(dst, r[0], r[1], r[2], r[3]);
+        CHECK_MSG(right == 64 * 64, "blit %d into (%d,%d)-(%d,%d): %d of 4096 pixels right",
+                  i, r[0], r[1], r[2], r[3], right);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &src);
+    glDeleteFramebuffers(1, &dst);
+    glDeleteTextures(1, &stex);
+    glDeleteTextures(1, &dtex);
+    glClearColor(0, 0, 0, 0);
+}
+
+GPU_TEST(framebuffer, a_drawn_blit_over_all_of_the_target_replaces_it)
+{
+    GLuint stex, dtex, src = blit_fbo(&stex, GL_RGBA8, 32), dst = blit_fbo(&dtex, GL_RGBA16F, 64);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, src);
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // stretched with either filter
+    for (int i = 0; i < 2; i++)
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, dst);
+        glClearColor(0, 0, 1, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, src);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst);
+        if (i == 0)
+            glBlitFramebuffer(0, 0, 32, 32, 0, 0, 64, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        else
+            glBlitFramebuffer(0, 0, 32, 32, 0, 0, 64, 64, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+        int right = blit_count_right(dst, 0, 0, 64, 64);
+        CHECK_MSG(right == 64 * 64, "blit %d over the whole target: %d of 4096 pixels green", i, right);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &src);
+    glDeleteFramebuffers(1, &dst);
+    glDeleteTextures(1, &stex);
+    glDeleteTextures(1, &dtex);
     glClearColor(0, 0, 0, 0);
 }
 
@@ -1708,4 +1893,2375 @@ GPU_TEST(framebuffer, blending_is_skipped_for_an_integer_target)
     glDeleteTextures(1, &tex);
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
+}
+
+/* ---------- clears between draws ---------- */
+
+static const char *CLEAR_VS =
+    "#version 460 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "uniform float z;\n"
+    "void main() { gl_Position = vec4(pos, z, 1.0); }\n";
+
+static const char *CLEAR_FS =
+    "#version 460 core\n"
+    "uniform vec4 c;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "void main() { o = c; }\n";
+
+// a uniform-colour program drawing a full-viewport quad
+typedef struct {
+    GLuint prog, vao, vbo;
+    GLint c, z;
+} ClearKit;
+
+static int clearKitMake(ClearKit *k)
+{
+    char log[1024];
+
+    k->prog = mgl_build_program(CLEAR_VS, CLEAR_FS, log, sizeof log);
+    if (!k->prog)
+        return 0;
+    k->vao = mgl_fullscreen_quad(&k->vbo);
+    k->c = glGetUniformLocation(k->prog, "c");
+    k->z = glGetUniformLocation(k->prog, "z");
+    glUseProgram(k->prog);
+    glBindVertexArray(k->vao);
+    glUniform1f(k->z, 0.0f);
+    return 1;
+}
+
+static void clearKitFree(ClearKit *k)
+{
+    glUseProgram(0);
+    glDeleteProgram(k->prog);
+    glDeleteVertexArrays(1, &k->vao);
+    glDeleteBuffers(1, &k->vbo);
+}
+
+// one draw of colour (r,g,b,a) over the viewport box (x,y,w,h) at NDC depth z
+static void clearKitDraw(const ClearKit *k, int x, int y, int w, int h, float r, float g, float b, float a, float z)
+{
+    glUseProgram(k->prog);
+    glBindVertexArray(k->vao);
+    glViewport(x, y, w, h);
+    glUniform4f(k->c, r, g, b, a);
+    glUniform1f(k->z, z);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+static void rgbaAt(int x, int y, GLubyte out[4])
+{
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
+}
+
+#define NEAR8(c, r, g, b) (abs((int)(c)[0] - (r)) <= 2 && abs((int)(c)[1] - (g)) <= 2 && abs((int)(c)[2] - (b)) <= 2)
+#define CHECK_PX(x, y, r, g, b, what) do { GLubyte _c[4]; rgbaAt(x, y, _c); \
+    CHECK_MSG(NEAR8(_c, r, g, b), "%s at (%d,%d) is %d,%d,%d, want %d,%d,%d", what, x, y, _c[0], _c[1], _c[2], r, g, b); } while (0)
+
+GPU_TEST(framebuffer, a_masked_scissored_clear_between_draws_lands_between_them)
+{
+    ClearKit k;
+    GLuint tex, fbo;
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+    fbo = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &tex);
+
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    clearKitDraw(&k, 0, 0, FW, FH, 0, 1, 0, 1, 0);
+
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 32, 64);
+    glColorMask(GL_TRUE, GL_FALSE, GL_TRUE, GL_TRUE);
+    glClearColor(1, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    clearKitDraw(&k, 0, 0, 64, 32, 0, 0, 1, 1, 0);
+
+    CHECK_PX(16, 48, 255, 255, 255, "top left");
+    CHECK_PX(48, 48, 0, 255, 0, "top right");
+    CHECK_PX(16, 16, 0, 0, 255, "bottom left");
+    CHECK_PX(48, 16, 0, 0, 255, "bottom right");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearColor(0, 0, 0, 0);
+    clearKitFree(&k);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+}
+
+GPU_TEST(framebuffer, clear_buffer_between_draws_clears_one_of_two_draw_buffers)
+{
+    static const char *FS2 =
+        "#version 460 core\n"
+        "layout(location = 0) out vec4 o0;\n"
+        "layout(location = 1) out vec4 o1;\n"
+        "void main() { o0 = vec4(1, 0, 0, 1); o1 = vec4(0, 1, 0, 1); }\n";
+    static const GLenum bufs[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+    static const GLfloat blue[4] = { 0, 0, 1, 1 };
+    char log[1024];
+    GLuint prog, vao, vbo, tex[2], fbo;
+
+    prog = mgl_build_program(CLEAR_VS, FS2, log, sizeof log);
+    CHECK_MSG(prog, "%s", log);
+    if (!prog) return;
+    vao = mgl_fullscreen_quad(&vbo);
+
+    glGenTextures(2, tex);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    for (int i = 0; i < 2; i++)
+    {
+        glBindTexture(GL_TEXTURE_2D, tex[i]);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, FW, FH);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, bufs[i], GL_TEXTURE_2D, tex[i], 0);
+    }
+    glDrawBuffers(2, bufs);
+    glUseProgram(prog);
+    glBindVertexArray(vao);
+
+    glViewport(0, 0, FW, FH);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(32, 0, 32, 64);
+    glClearBufferfv(GL_COLOR, 1, blue);
+    glDisable(GL_SCISSOR_TEST);
+
+    glViewport(0, 0, 64, 32);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    CHECK_PX(16, 48, 255, 0, 0, "ATT0 top left");
+    CHECK_PX(48, 48, 255, 0, 0, "ATT0 top right");
+    CHECK_PX(48, 16, 255, 0, 0, "ATT0 bottom right");
+    glReadBuffer(GL_COLOR_ATTACHMENT1);
+    CHECK_PX(16, 48, 0, 255, 0, "ATT1 top left");
+    CHECK_PX(48, 48, 0, 0, 255, "ATT1 top right");
+    CHECK_PX(16, 16, 0, 255, 0, "ATT1 bottom left");
+    CHECK_PX(48, 16, 0, 255, 0, "ATT1 bottom right");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(2, tex);
+}
+
+// glClearBuffer* writes through the colour mask as glClear does (GL 4.6
+// 17.4.3.1), also when it opens a pass of its own
+GPU_TEST(framebuffer, a_masked_clear_buffer_keeps_the_masked_channels)
+{
+    static const GLfloat white[4] = { 1, 1, 1, 1 };
+    ClearKit k;
+    GLuint tex[2], fbo[2];
+    GLubyte c[4];
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+    fbo[1] = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &tex[1]);
+    fbo[0] = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &tex[0]);
+
+    // content in an earlier pass, then a pass on another framebuffer
+    clearKitDraw(&k, 0, 0, FW, FH, 0.2f, 0, 0, 1, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+    clearKitDraw(&k, 0, 0, FW, FH, 0, 0, 1, 1, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+
+    glColorMask(GL_FALSE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearBufferfv(GL_COLOR, 0, white);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    rgbaAt(32, 32, c);
+    CHECK_MSG(abs(c[0] - 51) <= 2 && c[1] == 255 && c[2] == 255,
+              "masked glClearBufferfv gave %d,%d,%d, want 51,255,255 (red kept)", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    clearKitFree(&k);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(2, fbo);
+    glDeleteTextures(2, tex);
+}
+
+GPU_TEST(framebuffer, an_integer_attachment_clears_between_draws)
+{
+    static const char *FSU =
+        "#version 460 core\n"
+        "layout(location = 0) out uvec4 o;\n"
+        "void main() { o = uvec4(7); }\n";
+    static const GLuint v[4] = { 1, 2, 3, 4 };
+    char log[1024];
+    GLuint prog, vao, vbo, tex, fbo, got[4];
+
+    prog = mgl_build_program(CLEAR_VS, FSU, log, sizeof log);
+    CHECK_MSG(prog, "%s", log);
+    if (!prog) return;
+    vao = mgl_fullscreen_quad(&vbo);
+    fbo = colorFbo(GL_FRAMEBUFFER, GL_RGBA32UI, FW, FH, &tex);
+    glUseProgram(prog);
+    glBindVertexArray(vao);
+    glViewport(0, 0, FW, FH);
+
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 32, 64);
+    glClearBufferuiv(GL_COLOR, 0, v);
+    glDisable(GL_SCISSOR_TEST);
+
+    glReadPixels(16, 32, 1, 1, GL_RGBA_INTEGER, GL_UNSIGNED_INT, got);
+    CHECK_MSG(got[0] == 1 && got[1] == 2 && got[2] == 3 && got[3] == 4, "left %u,%u,%u,%u, want 1,2,3,4",
+              got[0], got[1], got[2], got[3]);
+    glReadPixels(48, 32, 1, 1, GL_RGBA_INTEGER, GL_UNSIGNED_INT, got);
+    CHECK_MSG(got[0] == 7 && got[1] == 7 && got[2] == 7 && got[3] == 7, "right %u,%u,%u,%u, want 7",
+              got[0], got[1], got[2], got[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+}
+
+// a colour + depth/stencil framebuffer object
+static GLuint depthStencilFbo(GLuint tex[2])
+{
+    GLuint fbo = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &tex[0]);
+
+    glGenTextures(1, &tex[1]);
+    glBindTexture(GL_TEXTURE_2D, tex[1]);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH24_STENCIL8, FW, FH);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, tex[1], 0);
+    return fbo;
+}
+
+GPU_TEST(framebuffer, a_depth_and_stencil_clear_between_draws)
+{
+    ClearKit k;
+    GLuint tex[2], fbo;
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+    fbo = depthStencilFbo(tex);
+    glViewport(0, 0, FW, FH);
+    glClearColor(0, 0, 0, 1);
+    glClearDepth(1.0);
+    glClearStencil(0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+
+    clearKitDraw(&k, 0, 0, FW, FH, 0, 1, 0, 1, 0.0f);
+
+    glClearDepth(1.0);
+    glClearStencil(3);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 32, 64);
+    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_EQUAL, 3, 0xFF);
+    clearKitDraw(&k, 0, 0, FW, FH, 1, 0, 0, 1, 0.5f);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_DEPTH_TEST);
+
+    CHECK_PX(16, 32, 255, 0, 0, "left");
+    CHECK_PX(48, 32, 0, 255, 0, "right");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearStencil(0);
+    glClearColor(0, 0, 0, 0);
+    clearKitFree(&k);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(2, tex);
+}
+
+GPU_TEST(framebuffer, a_depth_clear_with_depth_writes_off_keeps_the_depth)
+{
+    ClearKit k;
+    GLuint tex[2], fbo;
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+    fbo = depthStencilFbo(tex);
+    glViewport(0, 0, FW, FH);
+    glClearColor(0, 0, 0, 1);
+    glClearDepth(1.0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+
+    clearKitDraw(&k, 0, 0, FW, FH, 0, 1, 0, 1, 0.0f);
+    glDepthMask(GL_FALSE);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glDepthMask(GL_TRUE);
+    clearKitDraw(&k, 0, 0, FW, FH, 1, 0, 0, 1, 0.5f);
+    glDisable(GL_DEPTH_TEST);
+
+    CHECK_PX(32, 32, 0, 255, 0, "after a depth clear with writes off");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearColor(0, 0, 0, 0);
+    clearKitFree(&k);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(2, tex);
+}
+
+// A clear drawn in an open pass converts to sRGB as a load action does
+GPU_TEST(framebuffer, srgb_clears_match_in_and_out_of_a_pass)
+{
+    ClearKit k;
+    GLuint tex[2], fbo[2];
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+    fbo[0] = colorFbo(GL_FRAMEBUFFER, GL_SRGB8_ALPHA8, FW, FH, &tex[0]);
+    fbo[1] = colorFbo(GL_FRAMEBUFFER, GL_SRGB8_ALPHA8, FW, FH, &tex[1]);
+
+    for (int srgb = 1; srgb >= 0; srgb--)
+    {
+        GLubyte x[4], y[4];
+
+        if (srgb)
+            glEnable(GL_FRAMEBUFFER_SRGB);
+        else
+            glDisable(GL_FRAMEBUFFER_SRGB);
+        glClearColor(0.5f, 0.5f, 0.5f, 1);
+
+        // X: the clear alone, a load action
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+        glViewport(0, 0, FW, FH);
+        glClear(GL_COLOR_BUFFER_BIT);
+        rgbaAt(32, 32, x);
+
+        // Y: a draw, then the same clear through a scissor box over the whole target
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+        clearKitDraw(&k, 0, 0, FW, FH, 1, 0, 0, 1, 0);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, 0, FW, FH);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDisable(GL_SCISSOR_TEST);
+        rgbaAt(32, 32, y);
+
+        CHECK_MSG(abs(x[0] - y[0]) <= 1 && abs(x[1] - y[1]) <= 1 && abs(x[2] - y[2]) <= 1,
+                  "sRGB %s: load action %d,%d,%d, drawn %d,%d,%d", srgb ? "on" : "off",
+                  x[0], x[1], x[2], y[0], y[1], y[2]);
+        CHECK_MSG(abs(x[0] - (srgb ? 188 : 128)) <= 2, "sRGB %s: cleared to %d", srgb ? "on" : "off", x[0]);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDisable(GL_FRAMEBUFFER_SRGB);
+    glClearColor(0, 0, 0, 0);
+    clearKitFree(&k);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(2, fbo);
+    glDeleteTextures(2, tex);
+}
+
+GPU_TEST(framebuffer, a_clear_after_binding_away_and_back_lands_in_order)
+{
+    ClearKit k;
+    GLuint tex[2], fbo[2];
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+    fbo[1] = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &tex[1]);
+    fbo[0] = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &tex[0]);
+
+    clearKitDraw(&k, 0, 0, FW, FH, 0, 1, 0, 1, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 32, 64);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    clearKitDraw(&k, 0, 0, 64, 32, 0, 0, 1, 1, 0);
+
+    CHECK_PX(16, 48, 255, 0, 0, "top left");
+    CHECK_PX(48, 48, 0, 255, 0, "top right");
+    CHECK_PX(16, 16, 0, 0, 255, "bottom left");
+    CHECK_PX(48, 16, 0, 0, 255, "bottom right");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearColor(0, 0, 0, 0);
+    clearKitFree(&k);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(2, fbo);
+    glDeleteTextures(2, tex);
+}
+
+// The clear drawn into an open pass reaches memory when a switch ends the pass
+GPU_TEST(framebuffer, a_clear_with_no_draw_after_it_on_a_framebuffer_left)
+{
+    ClearKit k;
+    GLuint tex[2], fbo[2];
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+    fbo[1] = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &tex[1]);
+    fbo[0] = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &tex[0]);
+
+    clearKitDraw(&k, 0, 0, FW, FH, 0, 1, 0, 1, 0);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 32, 64);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+    clearKitDraw(&k, 0, 0, FW, FH, 0, 0, 1, 1, 0);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+    CHECK_PX(16, 32, 255, 0, 0, "A left");
+    CHECK_PX(48, 32, 0, 255, 0, "A right");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearColor(0, 0, 0, 0);
+    clearKitFree(&k);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(2, fbo);
+    glDeleteTextures(2, tex);
+}
+
+// A scissor box covering a smaller target drawn earlier does not cover this
+// one: the clear stays in its box
+GPU_TEST(framebuffer, a_scissored_clear_after_a_smaller_target_stays_in_its_box)
+{
+    ClearKit k;
+    GLuint tex[2], fbo[2];
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+    fbo[0] = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, 32, 32, &tex[0]);
+    fbo[1] = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &tex[1]);
+    glViewport(0, 0, FW, FH);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    CHECK_PX(48, 48, 0, 0, 255, "B before");
+
+    // the last pass is on the 32x32 target
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+    clearKitDraw(&k, 0, 0, 32, 32, 0, 1, 0, 1, 0);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 32, 32);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+
+    CHECK_PX(16, 16, 255, 0, 0, "inside the box");
+    CHECK_PX(48, 48, 0, 0, 255, "outside the box");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearColor(0, 0, 0, 0);
+    clearKitFree(&k);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(2, fbo);
+    glDeleteTextures(2, tex);
+}
+
+// A glClear waiting as a load action, then a scissored glClearBuffer*: the
+// second keeps its scissor box
+GPU_TEST(framebuffer, a_scissored_clear_buffer_after_a_waiting_clear_keeps_its_box)
+{
+    static const GLfloat blue[4] = { 0, 0, 1, 1 };
+    GLuint tex, fbo;
+
+    fbo = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &tex);
+    glViewport(0, 0, FW, FH);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 32, 64);
+    glClearBufferfv(GL_COLOR, 0, blue);
+    glDisable(GL_SCISSOR_TEST);
+
+    CHECK_PX(16, 32, 0, 0, 255, "inside the box");
+    CHECK_PX(48, 32, 255, 0, 0, "outside the box");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearColor(0, 0, 0, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+}
+
+/* ---------- the pipeline across framebuffers of other formats ---------- */
+
+// A float target drawn after an 8-bit one, in a pass of its own, keeps
+// values above one.
+GPU_TEST(framebuffer, an_rgba16f_target_after_an_rgba8_one_keeps_its_values)
+{
+    ClearKit k;
+    GLuint tex[2], fbo[2];
+    GLubyte c8[4] = { 0 };
+    GLfloat cf[4] = { 0 };
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+    fbo[0] = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &tex[0]);
+    fbo[1] = colorFbo(GL_FRAMEBUFFER, GL_RGBA16F, FW, FH, &tex[1]);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+    clearKitDraw(&k, 0, 0, FW, FH, 2.5f, 0.5f, 0, 1, 0.0f);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+    clearKitDraw(&k, 0, 0, FW, FH, 2.5f, 0.5f, 0, 1, 0.0f);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[1]);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_FLOAT, cf);
+    CHECK_MSG(fabsf(cf[0] - 2.5f) < 0.01f && fabsf(cf[1] - 0.5f) < 0.01f, "float target %f,%f, want 2.5,0.5",
+              cf[0], cf[1]);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[0]);
+    rgbaAt(4, 4, c8);
+    CHECK_MSG(c8[0] == 255 && abs(c8[1] - 128) <= 1, "8-bit target %d,%d, want 255,128", c8[0], c8[1]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    clearKitFree(&k);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(2, fbo);
+    glDeleteTextures(2, tex);
+}
+
+// An RGB target drawn after an RGBA one of the same Metal format keeps its
+// alpha at one, while the RGBA one takes the shader's alpha. GL reads an RGB
+// buffer's alpha as one, so what is stored shows through a blend that
+// multiplies by the destination alpha.
+GPU_TEST(framebuffer, an_rgb_target_after_an_rgba_one_keeps_alpha_one)
+{
+    ClearKit k;
+    GLuint tex[2], fbo[2];
+    GLubyte a[4] = { 0 }, b[4] = { 0 };
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+    fbo[0] = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &tex[0]);
+    fbo[1] = colorFbo(GL_FRAMEBUFFER, GL_RGB8, FW, FH, &tex[1]);
+
+    glClearColor(0, 0, 0, 1);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+    clearKitDraw(&k, 0, 0, FW, FH, 1, 0, 0, 0.25f, 0.0f);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+    clearKitDraw(&k, 0, 0, FW, FH, 1, 0, 0, 0.25f, 0.0f);
+
+    // green scaled by the destination alpha: all of it where the alpha is one
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_DST_ALPHA, GL_ZERO);
+    clearKitDraw(&k, 0, 0, FW, FH, 0, 1, 0, 1, 0.0f);
+    glDisable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ZERO);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[0]);
+    rgbaAt(4, 4, a);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[1]);
+    rgbaAt(4, 4, b);
+    CHECK_MSG(a[0] == 255 && abs(a[3] - 64) <= 1, "RGBA target %d,%d,%d,%d, want red with alpha 64",
+              a[0], a[1], a[2], a[3]);
+    CHECK_MSG(b[0] == 0 && b[1] == 255, "RGB target %d,%d,%d,%d, want full green (alpha one)", b[0], b[1], b[2], b[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    clearKitFree(&k);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(2, fbo);
+    glDeleteTextures(2, tex);
+}
+
+// Switching to a second framebuffer of the same formats starts a new pass
+// that reuses the pipeline; every piece of state set before still applies.
+GPU_TEST(framebuffer, a_new_pass_after_a_framebuffer_switch_has_all_state)
+{
+    // in the viewport: the left half counter-clockwise (front), the right
+    // half clockwise (back)
+    static const GLfloat quads[] = {
+        -1,-1,  0,-1,  0, 1,  -1,-1,  0, 1,  -1, 1,
+         0,-1,  0, 1,  1, 1,   0,-1,  1, 1,   1,-1,
+    };
+    ClearKit k;
+    GLuint tex[2][2], fbo[2], vao, vbo;
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+    fbo[0] = depthStencilFbo(tex[0]);
+    fbo[1] = depthStencilFbo(tex[1]);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quads, quads, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    glEnableVertexAttribArray(0);
+
+    glClearColor(0.25f, 0.25f, 0.25f, 1);
+    glClearDepth(0.0);
+    glClearStencil(0);
+    for (int i = 0; i < 2; i++)
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    }
+
+    glUseProgram(k.prog);
+    glUniform1f(k.z, 0.0f);
+    glUniform4f(k.c, 0.5f, 0.5f, 0.5f, 1);
+    glViewport(FW / 2, 0, FW / 2, FH);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, FH / 2, FW, FH / 2);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_GREATER);
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_FRONT);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_EQUAL, 0, 0xFF);
+    glColorMask(GL_TRUE, GL_TRUE, GL_FALSE, GL_TRUE);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+    glDrawArrays(GL_TRIANGLES, 0, 12);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+    glDrawArrays(GL_TRIANGLES, 0, 12);
+
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDisable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    glDisable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ZERO);
+    glDisable(GL_STENCIL_TEST);
+    glStencilFunc(GL_ALWAYS, 0, 0xFFFFFFFF);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[1]);
+    // drawn: blended onto the clear, blue masked
+    CHECK_PX(7 * FW / 8, 3 * FH / 4, 191, 191, 64, "drawn quarter");
+    // the culled front face
+    CHECK_PX(5 * FW / 8, 3 * FH / 4, 64, 64, 64, "culled half of the viewport");
+    // scissored out
+    CHECK_PX(7 * FW / 8, FH / 4, 64, 64, 64, "below the scissor box");
+    // outside the viewport
+    CHECK_PX(FW / 4, 3 * FH / 4, 64, 64, 64, "left of the viewport");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearColor(0, 0, 0, 0);
+    glClearDepth(1.0);
+    glViewport(0, 0, FW, FH);
+    clearKitFree(&k);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(2, fbo);
+    glDeleteTextures(2, tex[0]);
+    glDeleteTextures(2, tex[1]);
+}
+
+// A target with a depth and/or stencil image, one without, and the first
+// again: each pass's pipeline names the depth and stencil formats the pass
+// has (Metal's validation layer reports a mismatch).
+GPU_TEST(framebuffer, targets_with_and_without_depth_alternate_cleanly)
+{
+    static const struct { GLenum format, attach; const char *what; } kinds[] = {
+        { GL_DEPTH24_STENCIL8,  GL_DEPTH_STENCIL_ATTACHMENT, "depth-stencil" },
+        { GL_DEPTH_COMPONENT32F, GL_DEPTH_ATTACHMENT,        "depth only" },
+        { GL_STENCIL_INDEX8,    GL_STENCIL_ATTACHMENT,       "stencil only" },
+    };
+    ClearKit k;
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+
+    for (int n = 0; n < 3; n++)
+    {
+        GLuint tex[3], fbo[2];
+        int depth = kinds[n].attach != GL_STENCIL_ATTACHMENT;
+
+        fbo[0] = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &tex[0]);
+        glGenTextures(1, &tex[1]);
+        glBindTexture(GL_TEXTURE_2D, tex[1]);
+        glTexStorage2D(GL_TEXTURE_2D, 1, kinds[n].format, FW, FH);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, kinds[n].attach, GL_TEXTURE_2D, tex[1], 0);
+        CHECK_MSG(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s incomplete", kinds[n].what);
+        fbo[1] = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &tex[2]);
+
+        glClearColor(0, 0, 0, 1);
+        glClearDepth(1.0);
+        for (int i = 0; i < 2; i++)
+        {
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        }
+        if (depth)
+        {
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(GL_LESS);
+        }
+
+        // the first target: near red, then (with depth) a far green it hides
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+        clearKitDraw(&k, 0, 0, FW, FH, 1, 0, 0, 1, -0.5f);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+        clearKitDraw(&k, 0, 0, FW, FH, 0, 0, 1, 1, -0.5f);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+        clearKitDraw(&k, 0, 0, FW, FH, 0, 1, 0, 1, 0.5f);
+        glDisable(GL_DEPTH_TEST);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[0]);
+        if (depth)
+            CHECK_PX(FW / 2, FH / 2, 255, 0, 0, kinds[n].what);
+        else
+            CHECK_PX(FW / 2, FH / 2, 0, 255, 0, kinds[n].what);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[1]);
+        CHECK_PX(FW / 2, FH / 2, 0, 0, 255, "target without depth or stencil");
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(2, fbo);
+        glDeleteTextures(3, tex);
+    }
+
+    clearKitFree(&k);
+}
+
+// GL_FRAMEBUFFER_SRGB switched on after a glFlush: the next draw into an
+// sRGB target is encoded
+GPU_TEST(framebuffer, framebuffer_srgb_enabled_after_a_new_pass_encodes)
+{
+    ClearKit k;
+    GLuint tex, fbo;
+    GLubyte l[4] = { 0 }, r[4] = { 0 };
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+    fbo = colorFbo(GL_FRAMEBUFFER, GL_SRGB8_ALPHA8, FW, FH, &tex);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    clearKitDraw(&k, 0, 0, FW, FH, 0.5f, 0.5f, 0.5f, 1, 0.0f);
+    glFlush();
+    glEnable(GL_FRAMEBUFFER_SRGB);
+    clearKitDraw(&k, FW / 2, 0, FW / 2, FH, 0.5f, 0.5f, 0.5f, 1, 0.0f);
+    glDisable(GL_FRAMEBUFFER_SRGB);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    rgbaAt(FW / 4, FH / 2, l);
+    rgbaAt(3 * FW / 4, FH / 2, r);
+    // stored as written, 128; encoded, 0.5 linear is 188
+    CHECK_MSG(abs(l[0] - 128) <= 2, "left (unencoded) %d, want 128", l[0]);
+    CHECK_MSG(abs(r[0] - 188) <= 3, "right (encoded) %d, want 188", r[0]);
+
+    clearKitFree(&k);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+}
+
+// glClear writes the buffers selected for drawing now (§17.4.3): after
+// glDrawBuffer(GL_FRONT) on the default framebuffer, a clear lands in FRONT
+// and leaves what was drawn into BACK alone, even with BACK's pass open.
+GPU_TEST(framebuffer, a_clear_after_switching_the_default_draw_buffer_leaves_the_old_one)
+{
+    static const char *vs =
+        "#version 420 core\nlayout(location = 0) in vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 420 core\nout vec4 o;\nvoid main() { o = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+    char log[512] = "";
+    GLuint prog = mgl_build_program(vs, fs, log, sizeof log), vao, vbo;
+    GLubyte back[4] = { 0 }, front[4] = { 0 };
+
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog)
+        return;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, 8, 8);
+    glDrawBuffer(GL_BACK);
+    glUseProgram(prog);
+    vao = mgl_fullscreen_quad(&vbo);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    glDrawBuffer(GL_FRONT);
+    glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glReadBuffer(GL_BACK);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, back);
+    glReadBuffer(GL_FRONT);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, front);
+    CHECK_MSG(back[0] == 255 && back[1] == 0, "BACK is %u,%u,%u, want the red draw", back[0], back[1], back[2]);
+    CHECK_MSG(front[0] == 0 && front[1] == 255, "FRONT is %u,%u,%u, want the green clear", front[0], front[1], front[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+}
+
+// glClearBuffer* depth outside [0,1] while the pass is open (§17.4.3.1): a
+// fixed-point depth buffer takes it clamped, with glClearBufferfi's stencil
+// as well; a floating-point one takes it as given.
+GPU_TEST(framebuffer, a_depth_clear_buffer_outside_zero_one_between_draws)
+{
+    static const GLfloat two = 2.0f;
+    ClearKit k;
+    GLuint tex[2], fbo;
+    GLfloat depth = 0.0f;
+    GLubyte st = 0;
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+
+    // D24S8: clamped to 1, and the stencil is cleared too
+    fbo = depthStencilFbo(tex);
+    glViewport(0, 0, FW, FH);
+    glClearColor(0, 0, 0, 1);
+    glClearDepth(1.0);
+    glClearStencil(0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    clearKitDraw(&k, 0, 0, FW, FH, 0, 1, 0, 1, 0.0f);
+    glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.5f, 7);
+    glDisable(GL_DEPTH_TEST);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(32, 32, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+    glReadPixels(32, 32, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &st);
+    CHECK_MSG(depth > 0.999f, "D24S8 depth is %g after clearing to 1.5, want 1", depth);
+    CHECK_MSG(st == 7, "D24S8 stencil is %u after clearing to 7", st);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(2, tex);
+
+    // D32F keeps 2.0 as given
+    fbo = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &tex[0]);
+    glGenTextures(1, &tex[1]);
+    glBindTexture(GL_TEXTURE_2D, tex[1]);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT32F, FW, FH);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tex[1], 0);
+    glViewport(0, 0, FW, FH);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    clearKitDraw(&k, 0, 0, FW, FH, 0, 1, 0, 1, 0.0f);
+    glClearBufferfv(GL_DEPTH, 0, &two);
+    glDisable(GL_DEPTH_TEST);
+    depth = 0.0f;
+    glReadPixels(32, 32, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+    CHECK_MSG(depth == 2.0f, "D32F depth is %g after clearing to 2, want 2", depth);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearColor(0, 0, 0, 0);
+    clearKitFree(&k);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(2, tex);
+}
+
+// New storage for an attached texture or renderbuffer while its framebuffer's
+// pass is open: the clear and the draws after it reach the new image (§9.2.8).
+GPU_TEST(framebuffer, a_clear_and_draw_after_respecifying_an_attachment_reach_the_new_image)
+{
+    ClearKit k;
+    GLuint tex, rbo, fbo;
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+
+    for (int pass = 0; pass < 2; pass++)
+    {
+        const char *what = pass == 0 ? "texture" : "renderbuffer";
+
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        if (pass == 0)
+        {
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 32, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        }
+        else
+        {
+            glGenRenderbuffers(1, &rbo);
+            glBindRenderbuffer(GL_RENDERBUFFER, rbo);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 32, 32);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo);
+        }
+
+        clearKitDraw(&k, 0, 0, 32, 32, 1, 0, 0, 1, 0.0f);
+
+        if (pass == 0)
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, FW, FH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        else
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, FW, FH);
+        CHECK_EQ_UINT(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+
+        glClearColor(0, 1, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        clearKitDraw(&k, 0, 0, FW / 2, FH, 0, 0, 1, 1, 0.0f);
+
+        GLubyte c[4] = { 0 };
+
+        rgbaAt(48, 48, c);
+        CHECK_MSG(NEAR8(c, 0, 255, 0), "%s (48,48) is %d,%d,%d, want the clear's green", what, c[0], c[1], c[2]);
+        rgbaAt(8, 8, c);
+        CHECK_MSG(NEAR8(c, 0, 0, 255), "%s (8,8) is %d,%d,%d, want the draw's blue", what, c[0], c[1], c[2]);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fbo);
+        if (pass == 0)
+            glDeleteTextures(1, &tex);
+        else
+            glDeleteRenderbuffers(1, &rbo);
+    }
+
+    glClearColor(0, 0, 0, 0);
+    clearKitFree(&k);
+}
+
+// The same with the attachment's storage remade at the same size: by
+// glTexStorage2D on a mutable texture, or glTexImage2D again.
+GPU_TEST(framebuffer, a_clear_and_draw_after_remaking_an_attachment_at_the_same_size_reach_the_new_image)
+{
+    ClearKit k;
+    GLuint tex, fbo;
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+
+    for (int pass = 0; pass < 2; pass++)
+    {
+        const char *what = pass == 0 ? "glTexStorage2D" : "glTexImage2D";
+
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, FW, FH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+
+        clearKitDraw(&k, 0, 0, FW, FH, 1, 0, 0, 1, 0.0f);
+
+        if (pass == 0)
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, FW, FH);
+        else
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, FW, FH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        CHECK_EQ_UINT(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+
+        glClearColor(0, 1, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        clearKitDraw(&k, 0, 0, FW / 2, FH, 0, 0, 1, 1, 0.0f);
+
+        GLubyte c[4] = { 0 };
+
+        rgbaAt(3 * FW / 4, FH / 2, c);
+        CHECK_MSG(NEAR8(c, 0, 255, 0), "%s right is %d,%d,%d, want the clear's green", what, c[0], c[1], c[2]);
+        rgbaAt(FW / 4, FH / 2, c);
+        CHECK_MSG(NEAR8(c, 0, 0, 255), "%s left is %d,%d,%d, want the draw's blue", what, c[0], c[1], c[2]);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &tex);
+    }
+
+    glClearColor(0, 0, 0, 0);
+    clearKitFree(&k);
+}
+
+/* glBlitFramebuffer after a dispatch, a draw, a clear or a fence that left an
+   encoder open: a resolve out of a multisampled framebuffer, then a blit
+   twice the size, which is drawn across. Neither may open its encoder while
+   another is open, and both see the work. */
+GPU_TEST(framebuffer, blit_after_work_left_open)
+{
+    int how = mgl_open_work_child("framebuffer.blit_after_work_left_open");
+    MGLTestTarget t, big;
+    GLuint ms_fbo, ms_rbo;
+    GLubyte got[8 * 8 * 4], *px;
+    const char *why;
+
+    if (how < 0)
+        return;
+
+    CHECK(mgl_target_create(&big, 16, 16, GL_RGBA8, 0));
+    CHECK(mgl_target_create(&t, 8, 8, GL_RGBA8, 0));
+    glGenRenderbuffers(1, &ms_rbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, ms_rbo);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_RGBA8, 8, 8);
+    glGenFramebuffers(1, &ms_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, ms_fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, ms_rbo);
+    CHECK_EQ_UINT(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    glViewport(0, 0, 8, 8);
+    mgl_drain_errors();
+
+    mgl_leave_open((MGLOpenWork)how);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
+    glBlitFramebuffer(0, 0, 8, 8, 0, 0, 8, 8, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    px = mgl_read_rgba8(&t);
+    why = px ? mgl_open_work_check((MGLOpenWork)how, px, 8, 8) : "no pixels";
+    CHECK_MSG(why == NULL, "resolved: %s", why);
+    free(px);
+
+    mgl_target_bind(&t);
+    mgl_leave_open((MGLOpenWork)how);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, big.fbo);
+    glBlitFramebuffer(0, 0, 8, 8, 0, 0, 16, 16, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    px = mgl_read_rgba8(&big);
+    for (int y = 0; px && y < 8; y++)
+        for (int x = 0; x < 8; x++)
+            memcpy(got + (y * 8 + x) * 4, px + ((2 * y) * 16 + 2 * x) * 4, 4);
+    why = px ? mgl_open_work_check((MGLOpenWork)how, got, 8, 8) : "no pixels";
+    CHECK_MSG(why == NULL, "scaled: %s", why);
+    free(px);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &ms_fbo);
+    glDeleteRenderbuffers(1, &ms_rbo);
+    mgl_target_destroy(&t);
+    mgl_target_destroy(&big);
+}
+
+// Reads one pixel of a default-framebuffer colour buffer
+static void read_default_buffer(GLenum buf, GLubyte rgba[4])
+{
+    glReadBuffer(buf);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+}
+
+static GLuint solid_colour_program(void)
+{
+    static const char *vs =
+        "#version 420 core\nlayout(location = 0) in vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 420 core\nuniform vec4 colour;\nout vec4 o;\nvoid main() { o = colour; }\n";
+    char log[512] = "";
+    GLuint prog = mgl_build_program(vs, fs, log, sizeof log);
+
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    return prog;
+}
+
+// GL 4.6 17.4.1 / 17.4.3.2: with glDrawBuffer(GL_NONE) on the default
+// framebuffer no colour buffer is written, by a draw, a glClear or a
+// glClearBuffer. GL_NONE (0) was taken for GL_BACK.
+GPU_TEST(framebuffer, default_draw_buffer_none_writes_no_colour)
+{
+    GLuint prog = solid_colour_program(), vao, vbo;
+    GLubyte back[4] = { 0 };
+    static const GLfloat blue[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+
+    if (!prog)
+        return;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, 8, 8);
+    glDrawBuffer(GL_BACK);
+    glUseProgram(prog);
+    vao = mgl_fullscreen_quad(&vbo);
+    glUniform4f(glGetUniformLocation(prog, "colour"), 1.0f, 0.0f, 0.0f, 1.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    // the pass for BACK is open
+    glDrawBuffer(GL_NONE);
+    glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glClearBufferfv(GL_COLOR, 0, blue);
+    glUniform4f(glGetUniformLocation(prog, "colour"), 1.0f, 1.0f, 1.0f, 1.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    // and with no pass open
+    glFinish();
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFinish();
+
+    read_default_buffer(GL_BACK, back);
+    CHECK_MSG(back[0] == 255 && back[1] == 0 && back[2] == 0,
+              "BACK is %u,%u,%u, want the red drawn before glDrawBuffer(GL_NONE)", back[0], back[1], back[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+}
+
+// A draw after glDrawBuffer switches the default framebuffer's draw buffer
+// lands in the new buffer, even with the old buffer's pass still open.
+GPU_TEST(framebuffer, a_draw_after_switching_the_default_draw_buffer_leaves_the_old_one)
+{
+    GLuint prog = solid_colour_program(), vao, vbo;
+    GLubyte back[4] = { 0 }, front[4] = { 0 };
+
+    if (!prog)
+        return;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, 8, 8);
+    glUseProgram(prog);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    glDrawBuffer(GL_FRONT);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawBuffer(GL_BACK);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUniform4f(glGetUniformLocation(prog, "colour"), 1.0f, 0.0f, 0.0f, 1.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    // BACK's pass is open
+    glDrawBuffer(GL_FRONT);
+    glUniform4f(glGetUniformLocation(prog, "colour"), 0.0f, 1.0f, 0.0f, 1.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    read_default_buffer(GL_BACK, back);
+    read_default_buffer(GL_FRONT, front);
+    CHECK_MSG(back[0] == 255 && back[1] == 0, "BACK is %u,%u,%u, want the red draw", back[0], back[1], back[2]);
+    CHECK_MSG(front[0] == 0 && front[1] == 255, "FRONT is %u,%u,%u, want the green draw", front[0], front[1], front[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+}
+
+// glClearBuffer* takes its value as an argument and leaves the glClearColor,
+// glClearDepth and glClearStencil state alone (GL 4.6 17.4.3.1), on the
+// default framebuffer too.
+GPU_TEST(framebuffer, clear_buffer_on_the_default_framebuffer_keeps_the_clear_values)
+{
+    static const GLfloat red[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+    static const GLfloat depth = 0.25f;
+    static const GLint stencil = 7;
+    GLfloat colour[4] = { 0 }, d = 0.0f;
+    GLint s = 0;
+    GLubyte back[4] = { 0 };
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDrawBuffer(GL_BACK);
+    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    glClearDepth(0.5);
+    glClearStencil(3);
+
+    glClearBufferfv(GL_COLOR, 0, red);
+    glClearBufferfv(GL_DEPTH, 0, &depth);
+    glClearBufferiv(GL_STENCIL, 0, &stencil);
+    glClearBufferfi(GL_DEPTH_STENCIL, 0, 0.75f, 9);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, colour);
+    glGetFloatv(GL_DEPTH_CLEAR_VALUE, &d);
+    glGetIntegerv(GL_STENCIL_CLEAR_VALUE, &s);
+    CHECK_MSG(colour[0] == 0.0f && colour[2] == 1.0f, "GL_COLOR_CLEAR_VALUE is %g,%g,%g, want 0,0,1",
+              colour[0], colour[1], colour[2]);
+    CHECK_MSG(d == 0.5f, "GL_DEPTH_CLEAR_VALUE is %g, want 0.5", d);
+    CHECK_EQ_INT(s, 3);
+
+    // the clear itself landed
+    read_default_buffer(GL_BACK, back);
+    CHECK_MSG(back[0] == 255 && back[2] == 0, "BACK is %u,%u,%u, want glClearBuffer's red", back[0], back[1], back[2]);
+
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClearDepth(1.0);
+    glClearStencil(0);
+}
+
+// A glClear waiting on a framebuffer object stays its own: a DSA clear of the
+// default framebuffer must not apply it to the window.
+GPU_TEST(framebuffer, dsa_clear_of_the_default_framebuffer_leaves_another_framebuffers_clear)
+{
+    GLuint fbo, tex;
+    GLubyte back[4] = { 0 }, mine[4] = { 0 };
+    static const GLfloat depth = 0.5f;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDrawBuffer(GL_BACK);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glFinish();
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 8, 8);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    glFinish();
+
+    // no pass is open, so this clear waits for the next pass on fbo
+    glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glClearNamedFramebufferfv(0, GL_DEPTH, 0, &depth);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mine);
+    CHECK_MSG(mine[1] == 255, "the framebuffer object is %u,%u,%u, want its green clear", mine[0], mine[1], mine[2]);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    read_default_buffer(GL_BACK, back);
+    CHECK_MSG(back[0] == 0 && back[1] == 0 && back[2] == 0,
+              "BACK is %u,%u,%u, want the black it was cleared to", back[0], back[1], back[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+}
+
+// glClearBuffer* depth outside [0,1] is stored as given in a floating-point
+// depth buffer (GL 4.6 17.4.3.1 clamps only fixed-point ones), whole or
+// scissored, with or without a pass open, and glClearBufferfi's stencil lands
+// beside it. Metal refuses a clearDepth outside [0,1] and clamps drawn depth,
+// so the value goes in by a blit copy. A multisampled depth buffer cannot be
+// a blit destination, so it gets the value clamped (not tested here).
+GPU_TEST(framebuffer, a_float_depth_buffer_keeps_a_clear_buffer_depth_outside_zero_one)
+{
+    static const GLenum formats[2] = { GL_DEPTH_COMPONENT32F, GL_DEPTH32F_STENCIL8 };
+    ClearKit k;
+
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+
+    for (int f = 0; f < 2; f++)
+    {
+        GLuint tex[2], fbo;
+        GLenum at = f == 0 ? GL_DEPTH_ATTACHMENT : GL_DEPTH_STENCIL_ATTACHMENT;
+        GLfloat d = 0.0f, inside = 0.0f, outside = 0.0f;
+        GLubyte st = 0;
+        static const GLfloat two = 2.0f, minus = -0.5f;
+
+        fbo = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &tex[0]);
+        glGenTextures(1, &tex[1]);
+        glBindTexture(GL_TEXTURE_2D, tex[1]);
+        glTexStorage2D(GL_TEXTURE_2D, 1, formats[f], FW, FH);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, at, GL_TEXTURE_2D, tex[1], 0);
+        glViewport(0, 0, FW, FH);
+
+        // no pass open
+        glFinish();
+        glClearBufferfv(GL_DEPTH, 0, &two);
+        glReadPixels(32, 32, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &d);
+        CHECK_MSG(d == 2.0f, "%s: depth %g after glClearBufferfv(2) with no pass open", f ? "D32F_S8" : "D32F", d);
+
+        // a pass open
+        glClearDepth(0.5);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        clearKitDraw(&k, 0, 0, FW, FH, 0, 1, 0, 1, 0.0f);
+        glClearBufferfv(GL_DEPTH, 0, &minus);
+        glReadPixels(32, 32, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &d);
+        CHECK_MSG(d == -0.5f, "%s: depth %g after glClearBufferfv(-0.5) between draws", f ? "D32F_S8" : "D32F", d);
+
+        // scissored
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, 0, FW / 2, FH / 2);
+        glClearBufferfv(GL_DEPTH, 0, &two);
+        glDisable(GL_SCISSOR_TEST);
+        glReadPixels(2, 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &inside);
+        glReadPixels(FW - 2, FH - 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &outside);
+        CHECK_MSG(inside == 2.0f && outside == -0.5f, "%s: scissored clear to 2 gives %g inside, %g outside (want 2, -0.5)",
+                  f ? "D32F_S8" : "D32F", inside, outside);
+
+        // a masked depth write clears nothing
+        glDepthMask(GL_FALSE);
+        glClearBufferfv(GL_DEPTH, 0, &minus);
+        glDepthMask(GL_TRUE);
+        glReadPixels(2, 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &d);
+        CHECK_MSG(d == 2.0f, "%s: depth %g after a clear with the depth mask off, want 2", f ? "D32F_S8" : "D32F", d);
+
+        if (f == 1)
+        {
+            glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.5f, 7);
+            glReadPixels(32, 32, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &d);
+            glReadPixels(32, 32, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &st);
+            CHECK_MSG(d == 1.5f && st == 7, "D32F_S8: glClearBufferfi(1.5, 7) gives %g, %u", d, st);
+        }
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+        glClearDepth(1.0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(2, tex);
+    }
+
+    clearKitFree(&k);
+}
+
+// Clears the window's colour buffer buf to (r, g, b) with nothing else
+// selected afterwards changed: glDrawBuffer is left at buf.
+static void clear_default_buffer(GLenum buf, GLfloat r, GLfloat g, GLfloat b)
+{
+    glDrawBuffer(buf);
+    glClearColor(r, g, b, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+}
+
+// GL 4.6 17.4.1, table 17.4: the window is mono and double-buffered, so the
+// right buffers do not exist (INVALID_OPERATION); a glDrawBuffers list may not
+// name FRONT, LEFT, RIGHT or FRONT_AND_BACK (INVALID_ENUM). A failed call
+// leaves the draw buffer as it was.
+GPU_TEST(framebuffer, default_draw_buffer_errors_follow_the_buffers_the_window_has)
+{
+    static const GLenum missing[] = { GL_FRONT_RIGHT, GL_BACK_RIGHT, GL_RIGHT };
+    static const GLenum present[] = { GL_FRONT_LEFT, GL_BACK_LEFT, GL_LEFT, GL_FRONT_AND_BACK, GL_FRONT, GL_BACK, GL_NONE };
+    static const GLenum multi[] = { GL_FRONT, GL_LEFT, GL_RIGHT, GL_FRONT_AND_BACK };
+    GLint db = 0;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    mgl_drain_errors();
+
+    for (unsigned i = 0; i < sizeof present / sizeof present[0]; i++)
+    {
+        glDrawBuffer(present[i]);
+        CHECK_MSG(glGetError() == GL_NO_ERROR, "glDrawBuffer(0x%x) on the window raised an error", present[i]);
+        glGetIntegerv(GL_DRAW_BUFFER, &db);
+        CHECK_MSG((GLenum)db == present[i], "GL_DRAW_BUFFER is 0x%x after glDrawBuffer(0x%x)", db, present[i]);
+    }
+
+    glDrawBuffer(GL_BACK);
+    for (unsigned i = 0; i < sizeof missing / sizeof missing[0]; i++)
+    {
+        glDrawBuffer(missing[i]);
+        CHECK_MSG(glGetError() == GL_INVALID_OPERATION, "glDrawBuffer(0x%x) on a mono window, want INVALID_OPERATION", missing[i]);
+        glDrawBuffers(1, &missing[i]);
+        CHECK_MSG(glGetError() == (missing[i] == GL_RIGHT ? GL_INVALID_ENUM : GL_INVALID_OPERATION),
+                  "glDrawBuffers(0x%x) on a mono window raised the wrong error", missing[i]);
+        glReadBuffer(missing[i]);
+        CHECK_MSG(glGetError() == GL_INVALID_OPERATION, "glReadBuffer(0x%x) on a mono window, want INVALID_OPERATION", missing[i]);
+        glGetIntegerv(GL_DRAW_BUFFER, &db);
+        CHECK_MSG(db == GL_BACK, "GL_DRAW_BUFFER is 0x%x after a refused call, want BACK", db);
+    }
+
+    for (unsigned i = 0; i < sizeof multi / sizeof multi[0]; i++)
+    {
+        glDrawBuffers(1, &multi[i]);
+        CHECK_MSG(glGetError() == GL_INVALID_ENUM, "glDrawBuffers(0x%x), want INVALID_ENUM", multi[i]);
+    }
+
+    glDrawBuffers(1, (const GLenum[]){ GL_BACK_LEFT });
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+}
+
+// FRONT_LEFT and BACK_LEFT are the mono window's FRONT and BACK buffers, not
+// buffers of their own; a draw under GL_LEFT is drawn, not dropped.
+GPU_TEST(framebuffer, left_buffers_are_the_mono_windows_front_and_back)
+{
+    GLuint prog = solid_colour_program(), vao, vbo;
+    GLubyte front[4] = { 0 }, back[4] = { 0 };
+    GLint colour;
+
+    if (!prog)
+        return;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, 8, 8);
+    clear_default_buffer(GL_FRONT, 0, 0, 0);
+    clear_default_buffer(GL_BACK, 0, 0, 0);
+    glUseProgram(prog);
+    vao = mgl_fullscreen_quad(&vbo);
+    colour = glGetUniformLocation(prog, "colour");
+
+    glDrawBuffer(GL_FRONT_LEFT);
+    glUniform4f(colour, 1.0f, 0.0f, 0.0f, 1.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDrawBuffer(GL_BACK_LEFT);
+    glUniform4f(colour, 0.0f, 1.0f, 0.0f, 1.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    read_default_buffer(GL_FRONT, front);
+    read_default_buffer(GL_BACK, back);
+    CHECK_MSG(front[0] == 255 && front[1] == 0, "FRONT is %u,%u,%u, want the red drawn under FRONT_LEFT",
+              front[0], front[1], front[2]);
+    CHECK_MSG(back[0] == 0 && back[1] == 255, "BACK is %u,%u,%u, want the green drawn under BACK_LEFT",
+              back[0], back[1], back[2]);
+
+    glDrawBuffer(GL_LEFT);
+    glUniform4f(colour, 0.0f, 0.0f, 1.0f, 1.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    read_default_buffer(GL_BACK, back);
+    CHECK_MSG(back[2] == 255 && back[1] == 0, "BACK is %u,%u,%u after a blue draw under GL_LEFT", back[0], back[1], back[2]);
+
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+    glClearColor(0, 0, 0, 0);
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+}
+
+// GL_FRONT_AND_BACK and GL_LEFT select both the front and the back buffer of a
+// mono double-buffered window: glClear and glClearBuffer(GL_COLOR, 0) clear both.
+GPU_TEST(framebuffer, front_and_back_clears_both_window_buffers)
+{
+    static const GLenum both[2] = { GL_FRONT_AND_BACK, GL_LEFT };
+    static const GLfloat white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    GLubyte front[4] = { 0 }, back[4] = { 0 };
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    for (int i = 0; i < 2; i++)
+    {
+        clear_default_buffer(GL_FRONT, 1, 0, 0);
+        clear_default_buffer(GL_BACK, 0, 0, 1);
+        clear_default_buffer(both[i], 0, 1, 0);
+        read_default_buffer(GL_FRONT, front);
+        read_default_buffer(GL_BACK, back);
+        CHECK_MSG(front[1] == 255 && front[0] == 0 && back[1] == 255 && back[2] == 0,
+                  "glClear under 0x%x: FRONT %u,%u,%u BACK %u,%u,%u, want both green", both[i],
+                  front[0], front[1], front[2], back[0], back[1], back[2]);
+
+        glDrawBuffer(both[i]);
+        glClearBufferfv(GL_COLOR, 0, white);
+        read_default_buffer(GL_FRONT, front);
+        read_default_buffer(GL_BACK, back);
+        CHECK_MSG(front[0] == 255 && front[2] == 255 && back[0] == 255 && back[2] == 255,
+                  "glClearBuffer under 0x%x: FRONT %u,%u,%u BACK %u,%u,%u, want both white", both[i],
+                  front[0], front[1], front[2], back[0], back[1], back[2]);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    }
+
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+    glClearColor(0, 0, 0, 0);
+}
+
+// glReadPixels, glCopyTexSubImage2D and glBlitFramebuffer read the window
+// buffer glReadBuffer names (GL 4.6 18.2.1), not the one drawn into last.
+// GL_NONE is INVALID_OPERATION for the first two; a blit ignores its colour bit.
+GPU_TEST(framebuffer, reads_from_the_window_follow_glreadbuffer)
+{
+    GLubyte front[4] = { 0 }, back[4] = { 0 }, texel[4] = { 0 };
+    GLuint tex, fbo;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    clear_default_buffer(GL_FRONT, 1, 0, 0);
+    clear_default_buffer(GL_BACK, 0, 1, 0);
+
+    glReadBuffer(GL_FRONT);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, front);
+    glReadBuffer(GL_BACK);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, back);
+    CHECK_MSG(front[0] == 255 && front[1] == 0, "glReadPixels from FRONT gave %u,%u,%u, want red", front[0], front[1], front[2]);
+    CHECK_MSG(back[0] == 0 && back[1] == 255, "glReadPixels from BACK gave %u,%u,%u, want green", back[0], back[1], back[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    // a copy into a texture
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 8, 8);
+    glReadBuffer(GL_FRONT);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, 8, 8);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    CHECK_MSG(texel[0] == 255 && texel[1] == 0, "glCopyTexSubImage2D from FRONT gave %u,%u,%u, want red",
+              texel[0], texel[1], texel[2]);
+
+    // a blit out of the window into the texture
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glReadBuffer(GL_BACK);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    glBlitFramebuffer(0, 0, 8, 8, 0, 0, 8, 8, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    CHECK_MSG(texel[1] == 255 && texel[0] == 0, "a blit from BACK gave %u,%u,%u, want green", texel[0], texel[1], texel[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    // nothing to read
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glReadBuffer(GL_NONE);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, back);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, 8, 8);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
+
+    // a blit's colour bit is ignored when the read buffer is NONE (18.3.1)
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBlitFramebuffer(0, 0, 8, 8, 0, 0, 8, 8, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    CHECK_MSG(texel[0] == 0 && texel[1] == 0, "a blit with read buffer NONE copied %u,%u,%u", texel[0], texel[1], texel[2]);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+    glClearColor(0, 0, 0, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+}
+
+// Under glDrawBuffer(GL_FRONT_AND_BACK) or GL_LEFT a draw writes both colour
+// buffers of the double-buffered mono window, each blended against its own
+// contents and under the same write mask (GL 4.6 17.4.1, 17.3.6), whatever
+// stages the program has.
+
+#ifndef GL_MESH_SHADER_EXT
+#define GL_MESH_SHADER_EXT 0x9559
+#endif
+
+static const char *both_vs =
+    "#version 450 core\nlayout(location = 0) in vec2 p;\n"
+    "out gl_PerVertex { vec4 gl_Position; };\n"
+    "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+static const char *both_fs =
+    "#version 450 core\nuniform vec4 colour;\nout vec4 o;\nvoid main() { o = colour; }\n";
+
+static GLuint both_compile(GLenum type, const char *src, char *log, int n)
+{
+    GLuint sh = glCreateShader(type);
+    GLint ok = 0;
+
+    glShaderSource(sh, 1, &src, NULL);
+    glCompileShader(sh);
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok)
+        glGetShaderInfoLog(sh, n, NULL, log);
+    return ok ? sh : 0;
+}
+
+static GLuint both_link(const GLenum *types, const char **srcs, int count)
+{
+    GLuint prog = glCreateProgram();
+    GLint ok = 0;
+    char log[1024] = "";
+
+    for (int i = 0; i < count; i++)
+    {
+        GLuint sh = both_compile(types[i], srcs[i], log, sizeof log);
+
+        CHECK_MSG(sh != 0, "stage 0x%x did not compile: %s", types[i], log);
+        if (!sh)
+            return 0;
+        glAttachShader(prog, sh);
+        glDeleteShader(sh);
+    }
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok)
+        glGetProgramInfoLog(prog, sizeof log, NULL, log);
+    CHECK_MSG(ok, "did not link: %s", log);
+    return ok ? prog : 0;
+}
+
+typedef enum { BOTH_TRIANGLES, BOTH_PATCHES, BOTH_MESH } BothDraw;
+
+static void both_draw(BothDraw how)
+{
+    if (how == BOTH_PATCHES)
+    {
+        glPatchParameteri(GL_PATCH_VERTICES, 3);
+        glDrawArrays(GL_PATCHES, 0, 6);
+    }
+    else if (how == BOTH_MESH)
+    {
+        void (*draw)(GLuint, GLuint, GLuint) =
+            (void (*)(GLuint, GLuint, GLuint))dlsym(RTLD_DEFAULT, "glDrawMeshTasksEXT");
+
+        CHECK(draw != NULL);
+        if (draw)
+            draw(1, 1, 1);
+    }
+    else
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+static int both_is(const GLubyte p[4], int r, int g, int b)
+{
+    return abs(p[0] - r) <= 2 && abs(p[1] - g) <= 2 && abs(p[2] - b) <= 2;
+}
+
+// Draws with prog (or the bound pipeline, colour set in colour_prog) under
+// FRONT_AND_BACK with additive blending, then under LEFT with a write mask
+static void both_buffers_check(const char *what, GLuint colour_prog, BothDraw how)
+{
+    GLint colour = glGetUniformLocation(colour_prog, "colour");
+    GLubyte front[4] = { 0 }, back[4] = { 0 };
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, 8, 8);
+    clear_default_buffer(GL_FRONT, 1, 0, 0);
+    clear_default_buffer(GL_BACK, 0, 0, 1);
+
+    glDrawBuffer(GL_FRONT_AND_BACK);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+    glProgramUniform4f(colour_prog, colour, 0, 1, 0, 1);
+    both_draw(how);
+    glDisable(GL_BLEND);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    read_default_buffer(GL_FRONT, front);
+    read_default_buffer(GL_BACK, back);
+    CHECK_MSG(both_is(front, 255, 255, 0) && both_is(back, 0, 255, 255),
+              "%s under FRONT_AND_BACK, green added: FRONT %u,%u,%u (want yellow), BACK %u,%u,%u (want cyan)",
+              what, front[0], front[1], front[2], back[0], back[1], back[2]);
+
+    glDrawBuffer(GL_LEFT);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glColorMask(GL_TRUE, GL_FALSE, GL_TRUE, GL_TRUE);
+    glProgramUniform4f(colour_prog, colour, 1, 1, 1, 1);
+    both_draw(how);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    read_default_buffer(GL_FRONT, front);
+    read_default_buffer(GL_BACK, back);
+    CHECK_MSG(both_is(front, 255, 0, 255) && both_is(back, 255, 0, 255),
+              "%s under LEFT, white with green masked: FRONT %u,%u,%u, BACK %u,%u,%u, want magenta in both",
+              what, front[0], front[1], front[2], back[0], back[1], back[2]);
+
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+}
+
+GPU_TEST(framebuffer, front_and_back_draws_write_both_window_buffers)
+{
+    GLuint vao, vbo, prog;
+
+    vao = mgl_fullscreen_quad(&vbo);
+
+    // vertex and fragment
+    {
+        const GLenum t[] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+        const char *s[] = { both_vs, both_fs };
+
+        if ((prog = both_link(t, s, 2)))
+        {
+            glUseProgram(prog);
+            both_buffers_check("vertex and fragment", prog, BOTH_TRIANGLES);
+            glUseProgram(0);
+            glDeleteProgram(prog);
+        }
+    }
+
+    // with a geometry stage
+    {
+        static const char *gs =
+            "#version 450 core\nlayout(triangles) in;\nlayout(triangle_strip, max_vertices = 3) out;\n"
+            "in gl_PerVertex { vec4 gl_Position; } gl_in[];\nout gl_PerVertex { vec4 gl_Position; };\n"
+            "void main() { for (int i = 0; i < 3; i++) { gl_Position = gl_in[i].gl_Position; EmitVertex(); } "
+            "EndPrimitive(); }\n";
+        const GLenum t[] = { GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER };
+        const char *s[] = { both_vs, gs, both_fs };
+
+        if ((prog = both_link(t, s, 3)))
+        {
+            glUseProgram(prog);
+            both_buffers_check("with a geometry stage", prog, BOTH_TRIANGLES);
+            glUseProgram(0);
+            glDeleteProgram(prog);
+        }
+    }
+
+    // tessellating
+    {
+        static const char *tcs =
+            "#version 450 core\nlayout(vertices = 3) out;\n"
+            "in gl_PerVertex { vec4 gl_Position; } gl_in[];\nout gl_PerVertex { vec4 gl_Position; } gl_out[];\n"
+            "void main() { gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;\n"
+            "  if (gl_InvocationID == 0) { gl_TessLevelOuter[0] = 1.0; gl_TessLevelOuter[1] = 1.0;\n"
+            "    gl_TessLevelOuter[2] = 1.0; gl_TessLevelInner[0] = 1.0; } }\n";
+        static const char *tes =
+            "#version 450 core\nlayout(triangles) in;\n"
+            "in gl_PerVertex { vec4 gl_Position; } gl_in[];\nout gl_PerVertex { vec4 gl_Position; };\n"
+            "void main() { gl_Position = gl_TessCoord.x * gl_in[0].gl_Position + gl_TessCoord.y * "
+            "gl_in[1].gl_Position + gl_TessCoord.z * gl_in[2].gl_Position; }\n";
+        const GLenum t[] = { GL_VERTEX_SHADER, GL_TESS_CONTROL_SHADER, GL_TESS_EVALUATION_SHADER, GL_FRAGMENT_SHADER };
+        const char *s[] = { both_vs, tcs, tes, both_fs };
+
+        if ((prog = both_link(t, s, 4)))
+        {
+            glUseProgram(prog);
+            both_buffers_check("tessellating", prog, BOTH_PATCHES);
+            glUseProgram(0);
+            glDeleteProgram(prog);
+        }
+    }
+
+    // a mesh stage
+    {
+        static const char *ms =
+            "#version 460\n#extension GL_EXT_mesh_shader : require\nlayout(local_size_x = 1) in;\n"
+            "layout(triangles, max_vertices = 3, max_primitives = 1) out;\n"
+            "void main() { SetMeshOutputsEXT(3u, 1u);\n"
+            "  gl_MeshVerticesEXT[0].gl_Position = vec4(-1.0, -1.0, 0.0, 1.0);\n"
+            "  gl_MeshVerticesEXT[1].gl_Position = vec4(3.0, -1.0, 0.0, 1.0);\n"
+            "  gl_MeshVerticesEXT[2].gl_Position = vec4(-1.0, 3.0, 0.0, 1.0);\n"
+            "  gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0u, 1u, 2u); }\n";
+        static const char *mfs =
+            "#version 460\nuniform vec4 colour;\nlayout(location = 0) out vec4 o;\nvoid main() { o = colour; }\n";
+        const GLenum t[] = { GL_MESH_SHADER_EXT, GL_FRAGMENT_SHADER };
+        const char *s[] = { ms, mfs };
+
+        if ((prog = both_link(t, s, 2)))
+        {
+            glUseProgram(prog);
+            both_buffers_check("a mesh stage", prog, BOTH_MESH);
+            glUseProgram(0);
+            glDeleteProgram(prog);
+        }
+    }
+
+    // a program pipeline of separate stages
+    {
+        GLuint vp = glCreateShaderProgramv(GL_VERTEX_SHADER, 1, &both_vs);
+        GLuint fp = glCreateShaderProgramv(GL_FRAGMENT_SHADER, 1, &both_fs);
+        GLuint pipe;
+
+        glGenProgramPipelines(1, &pipe);
+        glUseProgramStages(pipe, GL_VERTEX_SHADER_BIT, vp);
+        glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, fp);
+        glBindProgramPipeline(pipe);
+        both_buffers_check("a program pipeline", fp, BOTH_TRIANGLES);
+        glBindProgramPipeline(0);
+        glDeleteProgramPipelines(1, &pipe);
+        glDeleteProgram(vp);
+        glDeleteProgram(fp);
+    }
+
+    glBindVertexArray(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+}
+
+// A fragment shader writing no colour leaves both buffers as they were; a
+// switch between BACK and FRONT_AND_BACK with a pass open draws each draw
+// where it belongs
+GPU_TEST(framebuffer, front_and_back_draws_follow_the_draw_buffer_and_the_shader)
+{
+    static const char *nothing = "#version 450 core\nvoid main() { }\n";
+    const GLenum t[] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+    const char *plain[] = { both_vs, both_fs }, *silent[] = { both_vs, nothing };
+    GLuint vao, vbo, prog = both_link(t, plain, 2), quiet = both_link(t, silent, 2);
+    GLubyte front[4] = { 0 }, back[4] = { 0 };
+    GLint colour;
+
+    if (!prog || !quiet)
+        return;
+
+    vao = mgl_fullscreen_quad(&vbo);
+    colour = glGetUniformLocation(prog, "colour");
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, 8, 8);
+    clear_default_buffer(GL_FRONT, 1, 0, 0);
+    clear_default_buffer(GL_BACK, 0, 0, 1);
+
+    glDrawBuffer(GL_FRONT_AND_BACK);
+    glUseProgram(quiet);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    read_default_buffer(GL_FRONT, front);
+    read_default_buffer(GL_BACK, back);
+    CHECK_MSG(both_is(front, 255, 0, 0) && both_is(back, 0, 0, 255),
+              "a shader writing no colour changed FRONT to %u,%u,%u or BACK to %u,%u,%u",
+              front[0], front[1], front[2], back[0], back[1], back[2]);
+
+    // black in both, then red into BACK and green added to both, one pass
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(prog);
+    glDrawBuffer(GL_BACK);
+    glUniform4f(colour, 1, 0, 0, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDrawBuffer(GL_FRONT_AND_BACK);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+    glUniform4f(colour, 0, 1, 0, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_BLEND);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    read_default_buffer(GL_FRONT, front);
+    read_default_buffer(GL_BACK, back);
+    CHECK_MSG(both_is(front, 0, 255, 0) && both_is(back, 255, 255, 0),
+              "FRONT %u,%u,%u (want green), BACK %u,%u,%u (want yellow)",
+              front[0], front[1], front[2], back[0], back[1], back[2]);
+
+    // a scissored clear and a colour-masked one, both drawn rather than
+    // loaded, reach both buffers
+    glDisable(GL_BLEND);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 6, 6);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_FALSE, GL_FALSE, GL_TRUE);
+    glClearColor(1, 1, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    read_default_buffer(GL_FRONT, front);
+    read_default_buffer(GL_BACK, back);
+    CHECK_MSG(both_is(front, 255, 0, 255) && both_is(back, 255, 0, 255),
+              "scissored blue then red-only white: FRONT %u,%u,%u, BACK %u,%u,%u, want magenta in both",
+              front[0], front[1], front[2], back[0], back[1], back[2]);
+    glReadBuffer(GL_FRONT);
+    glReadPixels(7, 7, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, front);
+    glReadBuffer(GL_BACK);
+    glReadPixels(7, 7, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, back);
+    CHECK_MSG(both_is(front, 255, 0, 0) && both_is(back, 255, 0, 0),
+              "outside the scissor: FRONT %u,%u,%u, BACK %u,%u,%u, want red in both",
+              front[0], front[1], front[2], back[0], back[1], back[2]);
+
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteProgram(quiet);
+    glBindVertexArray(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+}
+
+// These tests each made Metal's API validation report a misuse: a window depth
+// buffer sampled without ShaderRead (the window blit's mgl_fill_d/mgl_fill_s),
+// an X32_Stencil8 view of a D32F_S8 image made without PixelFormatView (blit
+// into multisample), a pass with no attachment and no size (a framebuffer left
+// empty by deleting its texture), a clearDepth outside [0,1], and the
+// default framebuffer's GL_NONE draw buffer, and a shader writing gl_Layer into
+// a pass with no layer count. This runs them in a child process
+// of this binary with validation on, which aborts the child on the first error.
+extern char **environ;
+
+GPU_TEST(framebuffer, framebuffer_paths_pass_metal_validation)
+{
+    static const char *tests[] = {
+        "framebuffer_dsa.depth_and_stencil_blit_into_multisample",
+        "framebuffer_dsa.a_depth_ramp_round_trips_through_multisample",
+        "framebuffer.deleting_an_attached_texture_detaches_it",
+        "framebuffer.blits_depth_and_stencil_out_of_the_window",
+        "framebuffer.a_float_depth_buffer_keeps_a_clear_buffer_depth_outside_zero_one",
+        "framebuffer.default_draw_buffer_none_writes_no_colour",
+        "framebuffer.front_and_back_draws_write_both_window_buffers",
+        "framebuffer.front_and_back_draws_follow_the_draw_buffer_and_the_shader",
+        "framebuffer.stencil_blits_off_the_edge_and_between_multisample_packed_images",
+        "framebuffer.depth_and_stencil_read_from_the_window_are_depth_and_stencil",
+        "layered_rendering.gl_layer_is_ignored_on_a_framebuffer_that_is_not_layered",
+        "transform_feedback_gs.gl_layer_is_captured",
+        "ssbo.a_draw_whose_storage_blocks_have_too_small_buffers_still_draws",
+        "ssbo.a_draw_writing_a_storage_block_too_big_for_its_buffer_lands_the_bytes_there_are",
+        "ssbo.a_dispatch_whose_storage_block_is_too_big_for_its_buffer_runs_and_lands_the_bytes_there_are",
+        "ssbo.a_draw_whose_uniform_block_is_too_big_for_its_buffer_still_draws",
+    };
+    const int count = sizeof tests / sizeof tests[0];
+    const char *tmp = getenv("TMPDIR");
+    char exe[4096], out[1024], filter[4096] = "", line[512], first[512] = "", want[64];
+    uint32_t len = sizeof exe;
+    char *argv[] = { exe, "--filter", filter, NULL };
+    char *envp[512];
+    int n = 0, fd, status = 0, passed = 0;
+    posix_spawn_file_actions_t fa;
+    pid_t pid;
+    FILE *f;
+
+    for (int i = 0; i < count; i++)
+    {
+        strlcat(filter, i ? "," : "", sizeof filter);
+        strlcat(filter, tests[i], sizeof filter);
+    }
+    snprintf(want, sizeof want, "%d passed, 0 failed", count);
+
+    CHECK(_NSGetExecutablePath(exe, &len) == 0);
+    snprintf(out, sizeof out, "%s/mgl_validation_XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    fd = mkstemp(out);
+    CHECK(fd >= 0);
+    if (fd < 0)
+        return;
+
+    for (char **e = environ; *e && n < 509; e++)
+        if (strncmp(*e, "MTL_DEBUG_LAYER", 15))
+            envp[n++] = *e;
+    envp[n++] = "MTL_DEBUG_LAYER=1";
+    envp[n++] = "MTL_DEBUG_LAYER_ERROR_MODE=assert";
+    envp[n] = NULL;
+
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fd, 1);
+    posix_spawn_file_actions_adddup2(&fa, fd, 2);
+    CHECK(posix_spawn(&pid, exe, &fa, NULL, argv, envp) == 0 && waitpid(pid, &status, 0) == pid);
+    posix_spawn_file_actions_destroy(&fa);
+    close(fd);
+
+    f = fopen(out, "r");
+    while (f && fgets(line, sizeof line, f))
+    {
+        passed |= strstr(line, want) != NULL;
+        if (!first[0] && (strstr(line, "assertion") || strstr(line, "FAIL")))
+            snprintf(first, sizeof first, "%s", line);
+    }
+    if (f)
+        fclose(f);
+    unlink(out);
+
+    CHECK_MSG(WIFEXITED(status) && WEXITSTATUS(status) == 0 && passed,
+              "under validation the child %s %d: %s", WIFSIGNALED(status) ? "died of signal" : "exited",
+              WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status), first[0] ? first : "(no message)");
+}
+
+// GL_DOUBLEBUFFER and GL_STEREO are state of the draw framebuffer (GL 4.6
+// table 23.73), queried with every glGet form; GL_DRAW_BUFFER follows the
+// bound draw framebuffer too, whichever object a DSA call changed last
+GPU_TEST(framebuffer, doublebuffer_stereo_and_draw_buffer_follow_the_draw_framebuffer)
+{
+    GLboolean b = 9;
+    GLint i = 9, db = 0;
+    GLfloat f = 9;
+    GLuint fbo = 0, rb = 0;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    mgl_drain_errors();
+    glGetBooleanv(GL_DOUBLEBUFFER, &b);
+    glGetIntegerv(GL_DOUBLEBUFFER, &i);
+    glGetFloatv(GL_DOUBLEBUFFER, &f);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    CHECK_MSG(b == GL_TRUE && i == 1 && f == 1.0f, "the window's GL_DOUBLEBUFFER is %d %d %f", b, i, f);
+    glGetBooleanv(GL_STEREO, &b);
+    glGetIntegerv(GL_STEREO, &i);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    CHECK_MSG(b == GL_FALSE && i == 0, "the window's GL_STEREO is %d %d", b, i);
+
+    glGenRenderbuffers(1, &rb);
+    glBindRenderbuffer(GL_RENDERBUFFER, rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 4, 4);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+    glGetBooleanv(GL_DOUBLEBUFFER, &b);
+    glGetIntegerv(GL_STEREO, &i);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    CHECK_MSG(b == GL_FALSE && i == 0, "an FBO's GL_DOUBLEBUFFER/GL_STEREO are %d %d", b, i);
+
+    // the window's draw buffer changed while the FBO is bound
+    glNamedFramebufferDrawBuffer(0, GL_FRONT);
+    glGetIntegerv(GL_DRAW_BUFFER, &db);
+    CHECK_MSG(db == GL_COLOR_ATTACHMENT0, "GL_DRAW_BUFFER with the FBO bound is 0x%x", db);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glGetIntegerv(GL_DRAW_BUFFER, &db);
+    CHECK_MSG(db == GL_FRONT, "GL_DRAW_BUFFER of the window is 0x%x, want FRONT", db);
+
+    // and the FBO's changed while the window is bound
+    glNamedFramebufferDrawBuffer(fbo, GL_NONE);
+    glGetIntegerv(GL_DRAW_BUFFER, &db);
+    CHECK_MSG(db == GL_FRONT, "GL_DRAW_BUFFER of the window is 0x%x after a DSA call on the FBO", db);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glGetIntegerv(GL_DRAW_BUFFER, &db);
+    CHECK_MSG(db == GL_NONE, "GL_DRAW_BUFFER of the FBO is 0x%x, want NONE", db);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDrawBuffer(GL_BACK);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteRenderbuffers(1, &rb);
+}
+
+// GL_LEFT and GL_FRONT_AND_BACK as the window's read buffer read the front
+// left buffer (GL 4.6 18.2.1), for glReadPixels and glCopyTexSubImage alike
+GPU_TEST(framebuffer, left_and_front_and_back_read_the_windows_front_buffer)
+{
+    static const GLenum which[] = { GL_LEFT, GL_FRONT_AND_BACK };
+    GLubyte px[4], texel[4];
+    GLuint tex, fbo;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 8, 8);
+    glGenFramebuffers(1, &fbo);
+
+    for (unsigned i = 0; i < 2; i++)
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        clear_default_buffer(GL_FRONT, 1, 0, 0);
+        clear_default_buffer(GL_BACK, 0, 1, 0);
+        mgl_drain_errors();
+
+        memset(px, 0, sizeof px);
+        glReadBuffer(which[i]);
+        CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+        glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+        CHECK_MSG(px[0] == 255 && px[1] == 0, "glReadPixels under 0x%x gave %u,%u,%u, want FRONT's red",
+                  which[i], px[0], px[1], px[2]);
+
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, 8, 8);
+        CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+        memset(texel, 0, sizeof texel);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+        CHECK_MSG(texel[0] == 255 && texel[1] == 0, "glCopyTexSubImage2D under 0x%x gave %u,%u,%u, want red",
+                  which[i], texel[0], texel[1], texel[2]);
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glReadBuffer(GL_BACK);
+    glDrawBuffer(GL_BACK);
+    glClearColor(0, 0, 0, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+}
+
+// Stencil-only blits between packed depth-stencil images: a source region
+// running off the edge (the pixels outside are undefined, but nothing fails),
+// and two multisample images of one size, which keep their depth
+static GLuint packedFbo(GLuint *tex, int samples, int size)
+{
+    GLuint fbo;
+    GLenum target = samples ? GL_TEXTURE_2D_MULTISAMPLE : GL_TEXTURE_2D;
+
+    glGenTextures(1, tex);
+    glBindTexture(target, *tex);
+    if (samples)
+        glTexImage2DMultisample(target, samples, GL_DEPTH32F_STENCIL8, size, size, GL_TRUE);
+    else
+        glTexStorage2D(target, 1, GL_DEPTH32F_STENCIL8, size, size);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, target, *tex, 0);
+    glDrawBuffer(GL_NONE);
+    glReadBuffer(GL_NONE);
+    return fbo;
+}
+
+static void clearDepthStencil(GLuint fbo, float depth, int stencil)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glClearBufferfi(GL_DEPTH_STENCIL, 0, depth, stencil);
+}
+
+GPU_TEST(framebuffer, stencil_blits_off_the_edge_and_between_multisample_packed_images)
+{
+    GLuint t[5], src, dst, msa, msb, res;
+    GLubyte s = 0;
+    GLfloat d = 0;
+
+    src = packedFbo(&t[0], 0, 8);
+    dst = packedFbo(&t[1], 0, 8);
+    clearDepthStencil(src, 0.5f, 5);
+    clearDepthStencil(dst, 1.0f, 0);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst);
+    glBlitFramebuffer(4, 4, 12, 12, 0, 0, 8, 8, GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, dst);
+    glReadPixels(1, 1, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &s);
+    CHECK_MSG(s == 5, "the part of the region inside the source copied stencil %u, want 5", s);
+
+    msa = packedFbo(&t[2], 4, 8);
+    msb = packedFbo(&t[3], 4, 8);
+    res = packedFbo(&t[4], 0, 8);
+    clearDepthStencil(msa, 0.25f, 7);
+    clearDepthStencil(msb, 1.0f, 0);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, msa);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, msb);
+    glBlitFramebuffer(0, 0, 8, 8, 0, 0, 8, 8, GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, msb);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, res);
+    glBlitFramebuffer(0, 0, 8, 8, 0, 0, 8, 8, GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, res);
+    glReadPixels(3, 3, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &s);
+    glReadPixels(3, 3, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &d);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_MSG(s == 7, "the multisample stencil blit gave %u, want 7", s);
+    CHECK_MSG(d > 0.99f, "the multisample stencil blit changed depth to %f", d);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    GLuint fbos[5] = { src, dst, msa, msb, res };
+    glDeleteFramebuffers(5, fbos);
+    glDeleteTextures(5, t);
+}
+
+// The window has one depth buffer and one stencil buffer whichever colour
+// buffer is drawn (GL 4.6 9.2, 17.4.1): what a pass into FRONT leaves in them
+// is what the next pass into BACK tests against
+GPU_TEST(framebuffer, the_window_has_one_depth_and_stencil_buffer_for_both_colour_buffers)
+{
+    static const char *vs =
+        "#version 330 core\nlayout(location = 0) in vec2 p;\nuniform float z;\n"
+        "void main() { gl_Position = vec4(p, z, 1.0); }\n";
+    static const char *fs =
+        "#version 330 core\nout vec4 o;\nvoid main() { o = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+    char log[512] = "";
+    GLuint prog = mgl_build_program(vs, fs, log, sizeof log), vao, vbo;
+    GLubyte px[4];
+    GLint depth_bits = 0, stencil_bits = 0;
+
+    CHECK_MSG(prog != 0, "%s", log);
+    if (!prog)
+        return;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_DEPTH, GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE, &depth_bits);
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_STENCIL, GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, &stencil_bits);
+    mgl_drain_errors();
+    if (depth_bits == 0)
+        SKIP("the window has no depth buffer");
+
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glUniform1f(glGetUniformLocation(prog, "z"), 0.0f);
+
+    // the quad lands where it is read
+    glDrawBuffer(GL_BACK);
+    glViewport(0, 0, 8, 8);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glReadBuffer(GL_BACK);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    CHECK_MSG(px[1] == 255, "the quad did not land: %u,%u,%u", px[0], px[1], px[2]);
+
+    // BACK: black, depth 1
+    glDrawBuffer(GL_BACK);
+    glClearColor(0, 0, 0, 1);
+    glClearDepth(1.0);
+    glClearStencil(0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+    // FRONT: depth 0 and stencil 3, both the window's only ones
+    glDrawBuffer(GL_FRONT);
+    glClearDepth(0.0);
+    glClearStencil(3);
+    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+    // BACK again: a draw at z 0 (depth 0.5) fails a LESS test against 0
+    glDrawBuffer(GL_BACK);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_DEPTH_TEST);
+    glReadBuffer(GL_BACK);
+    glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    CHECK_MSG(px[1] == 0, "a draw into BACK passed against FRONT's depth clear of 0: %u,%u,%u", px[0], px[1], px[2]);
+
+    if (stencil_bits)
+    {
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(GL_EQUAL, 3, 0xFF);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glDisable(GL_STENCIL_TEST);
+        glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        CHECK_MSG(px[1] == 255, "a draw into BACK did not see FRONT's stencil clear of 3: %u,%u,%u", px[0], px[1], px[2]);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearDepth(1.0);
+    glClearStencil(0);
+    glClearColor(0, 0, 0, 0);
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+}
+
+// Depth and stencil read back from the window come from its depth and stencil
+// buffers, whatever its read buffer -- GL_NONE included, since that only
+// governs colour (GL 4.6 18.2.2) -- and a copy into a depth texture copies depth
+GPU_TEST(framebuffer, depth_and_stencil_read_from_the_window_are_depth_and_stencil)
+{
+    GLfloat d = -1;
+    GLubyte s = 0;
+    GLuint ds = 0, tex, fbo;
+    GLint depth_bits = 0, stencil_bits = 0;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_DEPTH, GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE, &depth_bits);
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_STENCIL, GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, &stencil_bits);
+    mgl_drain_errors();
+    if (depth_bits == 0 || stencil_bits == 0)
+        SKIP("the window has no depth or stencil buffer");
+
+    glDrawBuffer(GL_BACK);
+    glClearColor(1, 1, 1, 1);
+    glClearDepth(0.25);
+    glClearStencil(9);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+    for (int none = 0; none < 2; none++)
+    {
+        glReadBuffer(none ? GL_NONE : GL_BACK);
+        d = -1;
+        s = 0;
+        ds = 0;
+        glReadPixels(2, 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &d);
+        glReadPixels(2, 2, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &s);
+        glReadPixels(2, 2, 1, 1, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, &ds);
+        CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+        CHECK_MSG(d > 0.249f && d < 0.251f, "depth read from the window (read buffer %s) is %f, want 0.25",
+                  none ? "NONE" : "BACK", d);
+        CHECK_MSG(s == 9, "stencil read from the window (read buffer %s) is %u, want 9", none ? "NONE" : "BACK", s);
+        CHECK_MSG((ds & 0xFF) == 9 && (ds >> 8) > 0x3FFF00u && (ds >> 8) < 0x400100u,
+                  "depth-stencil read from the window is 0x%08x, want depth 0.25, stencil 9", ds);
+    }
+
+    glReadBuffer(GL_BACK);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT32F, 8, 8);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, 8, 8);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tex, 0);
+    d = -1;
+    glReadPixels(2, 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &d);
+    CHECK_MSG(d > 0.249f && d < 0.251f, "a copy of the window's depth into a texture holds %f, want 0.25", d);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    // Texture copies (GL 4.6 8.6): read buffer NONE is INVALID_OPERATION for
+    // a colour destination, from the window or a framebuffer object; a depth
+    // destination needs the read framebuffer's depth buffer, not its read
+    // buffer (as Mesa and the desktop drivers have it), so the window's depth
+    // still copies with NONE, and an FBO with no depth image is
+    // INVALID_OPERATION. A failed glCopyTexImage leaves the level undefined.
+    {
+        GLuint cfbo, ctex, cdst, ddst, fresh;
+        GLint lw;
+
+        glGenTextures(1, &cdst);
+        glBindTexture(GL_TEXTURE_2D, cdst);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 8, 8);
+        glGenTextures(1, &ddst);
+        glBindTexture(GL_TEXTURE_2D, ddst);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT32F, 8, 8);
+        glGenTextures(1, &ctex);
+        glBindTexture(GL_TEXTURE_2D, ctex);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 8, 8);
+        glGenFramebuffers(1, &cfbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, cfbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ctex, 0);
+        CHECK_EQ_UINT(glCheckFramebufferStatus(GL_READ_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+        mgl_drain_errors();
+
+        for (int window = 0; window < 2; window++)
+        {
+            const char *from = window ? "the window" : "an FBO";
+
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, window ? 0 : cfbo);
+            glReadBuffer(GL_NONE);
+            mgl_drain_errors();
+            glBindTexture(GL_TEXTURE_2D, cdst);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, 8, 8);
+            CHECK_MSG(glGetError() == GL_INVALID_OPERATION,
+                      "glCopyTexSubImage2D of colour from %s with read buffer NONE raised no INVALID_OPERATION", from);
+            glGenTextures(1, &fresh);
+            glBindTexture(GL_TEXTURE_2D, fresh);
+            glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 0, 0, 8, 8, 0);
+            CHECK_MSG(glGetError() == GL_INVALID_OPERATION,
+                      "glCopyTexImage2D of colour from %s with read buffer NONE raised no INVALID_OPERATION", from);
+            lw = -1;
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &lw);
+            CHECK_MSG(lw == 0, "a failed glCopyTexImage2D from %s defined the level (width %d)", from, lw);
+            glDeleteTextures(1, &fresh);
+        }
+
+        // the window's depth, read buffer still NONE: allowed
+        glBindTexture(GL_TEXTURE_2D, ddst);
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, 8, 8);
+        CHECK_MSG(glGetError() == GL_NO_ERROR, "a depth copy from the window with read buffer NONE was refused");
+
+        // an FBO with colour only has no depth to copy
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, cfbo);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        mgl_drain_errors();
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, 8, 8);
+        CHECK_MSG(glGetError() == GL_INVALID_OPERATION,
+                  "glCopyTexSubImage2D of depth from an FBO with no depth raised no INVALID_OPERATION");
+        glGenTextures(1, &fresh);
+        glBindTexture(GL_TEXTURE_2D, fresh);
+        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, 0, 0, 8, 8, 0);
+        CHECK_MSG(glGetError() == GL_INVALID_OPERATION,
+                  "glCopyTexImage2D of depth from an FBO with no depth raised no INVALID_OPERATION");
+        glDeleteTextures(1, &fresh);
+
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glReadBuffer(GL_BACK);
+        mgl_drain_errors();
+        glDeleteFramebuffers(1, &cfbo);
+        GLuint texs[3] = { ctex, cdst, ddst };
+        glDeleteTextures(3, texs);
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glClearDepth(1.0);
+    glClearStencil(0);
+    glClearColor(0, 0, 0, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+}
+
+// A swap on the double-buffered window, headless too, shows BACK's frame and
+// makes it FRONT (GL 4.6 17.4.1), even when the last thing drawn went into
+// FRONT; a swap with nothing drawn since shows the same frame again
+GPU_TEST(framebuffer, a_swap_makes_backs_frame_the_front_buffer)
+{
+    GLboolean dbl = GL_FALSE;
+    GLubyte px[4];
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glGetBooleanv(GL_DOUBLEBUFFER, &dbl);
+    CHECK(dbl == GL_TRUE);
+    glDisable(GL_SCISSOR_TEST);
+
+    clear_default_buffer(GL_FRONT, 0, 0, 0);
+    clear_default_buffer(GL_BACK, 1, 0, 0);
+    MGLswapBuffers(NULL);
+    glReadBuffer(GL_FRONT);
+    glReadPixels(2, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    CHECK_MSG(px[0] == 255 && px[1] == 0 && px[2] == 0, "after a swap FRONT is %u,%u,%u, want BACK's red",
+              px[0], px[1], px[2]);
+
+    clear_default_buffer(GL_BACK, 0, 0, 1);
+    clear_default_buffer(GL_FRONT, 0, 1, 0);
+    MGLswapBuffers(NULL);
+    glReadPixels(2, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    CHECK_MSG(px[0] == 0 && px[1] == 0 && px[2] == 255,
+              "a swap after drawing into FRONT left FRONT %u,%u,%u, want BACK's blue", px[0], px[1], px[2]);
+
+    MGLswapBuffers(NULL);
+    glReadPixels(2, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    CHECK_MSG(px[0] == 0 && px[1] == 0 && px[2] == 255,
+              "a swap with nothing drawn left FRONT %u,%u,%u, want the blue shown", px[0], px[1], px[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glReadBuffer(GL_BACK);
+    glDrawBuffer(GL_BACK);
+    glClearColor(0, 0, 0, 0);
 }

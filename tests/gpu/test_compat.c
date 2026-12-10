@@ -106,6 +106,7 @@ GPU_TEST(compat, alpha_test_discards_below_the_reference)
     CHECK_EQ_INT(drawAndReadRed(prog, 0.75f), 255);
 
     glDisable(MGL_GL_ALPHA_TEST);
+    glAlphaFunc(GL_ALWAYS, 0.0f);
     glDeleteProgram(prog);
 }
 
@@ -122,6 +123,7 @@ GPU_TEST(compat, alpha_test_does_nothing_until_it_is_enabled)
     glAlphaFunc(GL_GREATER, 0.5f);
     CHECK_EQ_INT(drawAndReadRed(prog, 0.25f), 255);
 
+    glAlphaFunc(GL_ALWAYS, 0.0f);
     glDeleteProgram(prog);
 }
 
@@ -158,6 +160,7 @@ GPU_TEST(compat, alpha_test_honours_every_compare)
     }
 
     glDisable(MGL_GL_ALPHA_TEST);
+    glAlphaFunc(GL_ALWAYS, 0.0f);
     glDeleteProgram(prog);
 }
 
@@ -185,6 +188,7 @@ GPU_TEST(compat, alpha_test_state_reads_back)
     CHECK_MSG(ref > 0.99f && ref < 1.01f, "reference 4.0 stored as %f", ref);
 
     glDisable(MGL_GL_ALPHA_TEST);
+    glAlphaFunc(GL_ALWAYS, 0.0f);
     CHECK_EQ_INT(glIsEnabled(MGL_GL_ALPHA_TEST), GL_FALSE);
 }
 
@@ -194,6 +198,61 @@ GPU_TEST(compat, alpha_func_rejects_a_compare_it_does_not_know)
 
     glAlphaFunc(GL_TRIANGLES, 0.5f);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_ENUM);
+}
+
+// The alpha test is not part of the pipeline; toggling it between two draws
+// with one program in one pass must still change what the second draw keeps.
+GPU_TEST(compat, alpha_test_toggled_between_draws_with_one_program_takes_effect)
+{
+    char log[2048] = "";
+    GLuint prog = mgl_build_program(QUAD_VS, ALPHA_FS, log, sizeof log);
+    MGLTestTarget target;
+    GLuint vbo = 0, vao;
+    unsigned char l[4] = {0}, r[4] = {0};
+    unsigned char *px;
+
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    if (!prog)
+        return;
+    if (!mgl_target_create(&target, 8, 8, GL_RGBA8, 0))
+        SKIP("no target");
+
+    mgl_target_bind(&target);
+    vao = mgl_fullscreen_quad(&vbo);
+    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(prog);
+    glUniform1f(glGetUniformLocation(prog, "a"), 0.25f);
+    glAlphaFunc(GL_GREATER, 0.5f);
+
+    glEnable(MGL_GL_ALPHA_TEST);
+    glViewport(0, 0, 4, 8);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    glDisable(MGL_GL_ALPHA_TEST);
+    glViewport(4, 0, 4, 8);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&target);
+    if (px)
+    {
+        mgl_pixel_at(px, &target, 2, 4, l);
+        mgl_pixel_at(px, &target, 6, 4, r);
+    }
+    free(px);
+
+    // the test discarded 0.25 on the left, and was off on the right
+    CHECK_MSG(l[0] == 0 && l[2] == 255, "left %d,%d,%d, want blue", l[0], l[1], l[2]);
+    CHECK_MSG(r[0] == 255 && r[2] == 0, "right %d,%d,%d, want red", r[0], r[1], r[2]);
+
+    glViewport(0, 0, 8, 8);
+    glAlphaFunc(GL_ALWAYS, 0.0f);
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&target);
 }
 
 /* ---------- GL_CLAMP, the wrap mode that came before the two ---------- */

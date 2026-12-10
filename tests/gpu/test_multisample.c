@@ -147,6 +147,231 @@ GPU_TEST(multisample, edge_resolves_to_partial_coverage)
     mgl_target_destroy(&resolved);
 }
 
+// Drawing into a 4x target, then a 1x one, then the 4x one again: each pass
+// gets the pipeline of its own sample count.
+GPU_TEST(multisample, alternating_a_4x_and_a_1x_target_keeps_each_right)
+{
+    static const GLfloat tri[6] = { -1,-1, 1,-1, -1,1 };
+    MGLTestTarget resolved, one;
+    GLuint msfbo, ms, prog, vao, vbo;
+    unsigned char *px;
+    int partial = 0, inside = 0, outside = 0, one_partial = 0, one_inside = 0, one_outside = 0;
+
+    prog = buildFor("#version 420\nout vec4 o;\nvoid main(){ o = vec4(0,1,0,1); }\n");
+    CHECK(prog != 0);
+
+    if (!prog || !mgl_target_create(&resolved, 64, 64, GL_RGBA8, 0) || !mgl_target_create(&one, 64, 64, GL_RGBA8, 0))
+    {
+        CHECK(0);
+        return;
+    }
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof tri, tri, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+    glUseProgram(prog);
+    glViewport(0, 0, 64, 64);
+    glClearColor(0, 0, 0, 1);
+
+    msfbo = msTarget(4, &ms);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    mgl_target_bind(&one);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, msfbo);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, msfbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolved.fbo);
+    glBlitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, resolved.fbo);
+    px = mgl_read_rgba8(&resolved);
+    if (px)
+    {
+        unsigned char c[4];
+
+        for (int i = 0; i < 64 * 64; i++)
+            if (px[i * 4 + 1] > 20 && px[i * 4 + 1] < 235)
+                partial++;
+        mgl_pixel_at(px, &resolved, 2, 2, c);
+        inside = c[1];
+        mgl_pixel_at(px, &resolved, 61, 61, c);
+        outside = c[1];
+        free(px);
+    }
+
+    px = mgl_read_rgba8(&one);
+    if (px)
+    {
+        unsigned char c[4];
+
+        for (int i = 0; i < 64 * 64; i++)
+            if (px[i * 4 + 1] > 20 && px[i * 4 + 1] < 235)
+                one_partial++;
+        mgl_pixel_at(px, &one, 2, 2, c);
+        one_inside = c[1];
+        mgl_pixel_at(px, &one, 61, 61, c);
+        one_outside = c[1];
+        free(px);
+    }
+
+    CHECK_MSG(partial > 8, "4x: resolved edge had %d partly covered pixels", partial);
+    CHECK_EQ_INT(inside, 255);
+    CHECK_EQ_INT(outside, 0);
+    CHECK_MSG(one_partial == 0, "1x: %d partly covered pixels", one_partial);
+    CHECK_EQ_INT(one_inside, 255);
+    CHECK_EQ_INT(one_outside, 0);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &msfbo);
+    glDeleteTextures(1, &ms);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    glUseProgram(0);
+    mgl_target_destroy(&resolved);
+    mgl_target_destroy(&one);
+}
+
+// A 4x target: draw 1 over all of it, a glFlush, one change, draw 2 over the
+// right half; returns the resolved left and right pixels
+static int msPassPair(const char *fs, void (*change)(void), float r1, float g1, float b1, float a1,
+                      float r2, float g2, float b2, float a2, unsigned char left[4], unsigned char right[4])
+{
+    static const GLfloat quad[12] = { -1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1 };
+    MGLTestTarget resolved;
+    GLuint msfbo, ms, prog, vao, vbo;
+    GLint loc;
+    unsigned char *px;
+
+    memset(left, 0, 4);
+    memset(right, 0, 4);
+    prog = buildFor(fs);
+    CHECK(prog != 0);
+    if (!prog || !mgl_target_create(&resolved, 64, 64, GL_RGBA8, 0))
+        return 0;
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+    glUseProgram(prog);
+    loc = glGetUniformLocation(prog, "c");
+
+    msfbo = msTarget(4, &ms);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glViewport(0, 0, 64, 64);
+    glUniform4f(loc, r1, g1, b1, a1);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFlush();
+    change();
+    glViewport(32, 0, 32, 64);
+    glUniform4f(loc, r2, g2, b2, a2);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glViewport(0, 0, 64, 64);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, msfbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolved.fbo);
+    glBlitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, resolved.fbo);
+    px = mgl_read_rgba8(&resolved);
+    if (px)
+    {
+        mgl_pixel_at(px, &resolved, 16, 32, left);
+        mgl_pixel_at(px, &resolved, 48, 32, right);
+        free(px);
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &msfbo);
+    glDeleteTextures(1, &ms);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&resolved);
+    return 1;
+}
+
+static const char *FS_UNIFORM_COLOUR =
+    "#version 420\nuniform vec4 c;\nout vec4 o;\nvoid main(){ o = c; }\n";
+
+// red where the sample sits right of the pixel's centre: run once per pixel
+// at the centre that is never, run per sample half the samples are
+static const char *FS_SAMPLE_SIDE =
+    "#version 420\nuniform vec4 c;\nout vec4 o;\n"
+    "void main(){ o = vec4(fract(gl_FragCoord.x) > 0.5 ? 1.0 : 0.0, c.g, 0.0, 1.0); }\n";
+
+static void enableAlphaToCoverage(void) { glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE); }
+static void enableAlphaToOne(void) { glEnable(GL_SAMPLE_ALPHA_TO_ONE); }
+static void enableSampleShading(void) { glEnable(GL_SAMPLE_SHADING); }
+static void fullSampleShading(void) { glMinSampleShading(1.0f); }
+
+GPU_TEST(multisample, alpha_to_coverage_enabled_after_a_new_pass_applies)
+{
+    unsigned char l[4], r[4];
+
+    if (!msPassPair(FS_UNIFORM_COLOUR, enableAlphaToCoverage, 0, 1, 0, 0.5f, 1, 0, 0, 0.5f, l, r))
+        return;
+    glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    CHECK_MSG(l[1] == 255 && l[0] == 0, "left %d,%d,%d, want full green", l[0], l[1], l[2]);
+    CHECK_MSG(r[0] > 20 && r[0] < 235, "right %d,%d,%d, want partly covered red", r[0], r[1], r[2]);
+}
+
+GPU_TEST(multisample, alpha_to_one_enabled_after_a_new_pass_applies)
+{
+    unsigned char l[4], r[4];
+
+    if (!msPassPair(FS_UNIFORM_COLOUR, enableAlphaToOne, 0, 1, 0, 0.5f, 1, 0, 0, 0.5f, l, r))
+        return;
+    glDisable(GL_SAMPLE_ALPHA_TO_ONE);
+    CHECK_MSG(l[1] == 255 && abs(l[3] - 128) <= 2, "left %d,%d,%d,%d, want green with alpha 128",
+              l[0], l[1], l[2], l[3]);
+    CHECK_MSG(r[0] == 255 && r[3] == 255, "right %d,%d,%d,%d, want red with alpha 255", r[0], r[1], r[2], r[3]);
+}
+
+GPU_TEST(multisample, sample_shading_enabled_after_a_new_pass_shades_each_sample)
+{
+    unsigned char l[4], r[4];
+
+    glMinSampleShading(1.0f);
+    if (!msPassPair(FS_SAMPLE_SIDE, enableSampleShading, 0, 0, 0, 1, 0, 0, 0, 1, l, r))
+        return;
+    glDisable(GL_SAMPLE_SHADING);
+    glMinSampleShading(0.0f);
+    CHECK_MSG(l[0] == 0, "left %d,%d,%d, want no red (shaded at the centre)", l[0], l[1], l[2]);
+    CHECK_MSG(r[0] > 20 && r[0] < 235, "right %d,%d,%d, want some red (shaded per sample)", r[0], r[1], r[2]);
+}
+
+GPU_TEST(multisample, min_sample_shading_raised_after_a_new_pass_shades_each_sample)
+{
+    unsigned char l[4], r[4];
+
+    glEnable(GL_SAMPLE_SHADING);
+    glMinSampleShading(0.0f);
+    if (!msPassPair(FS_SAMPLE_SIDE, fullSampleShading, 0, 0, 0, 1, 0, 0, 0, 1, l, r))
+        return;
+    glDisable(GL_SAMPLE_SHADING);
+    glMinSampleShading(0.0f);
+    CHECK_MSG(l[0] == 0, "left %d,%d,%d, want no red (shaded at the centre)", l[0], l[1], l[2]);
+    CHECK_MSG(r[0] > 20 && r[0] < 235, "right %d,%d,%d, want some red (shaded per sample)", r[0], r[1], r[2]);
+}
+
 /* ---------- gl_NumSamples ---------- */
 
 // glslang drops gl_NumSamples when it targets SPIR-V, so MGL rewrites it into

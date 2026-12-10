@@ -11,6 +11,8 @@
 #include "mgl_test.h"
 #include "harness.h"
 #include "MGLContext.h"
+#include "mgl_compat.h"
+#include "legacy_gl.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -234,6 +236,770 @@ GPU_TEST(perf, a_partial_buffer_update_after_a_draw_does_not_wait)
     mgl_target_destroy(&t);
 }
 
+// A buffer a buffer texture views cannot be swapped for a new one, so a write
+// into it after a draw waited for the GPU. Project Zomboid's Viewpoint mod
+// streams its per-frame data through one 8 MB buffer of this kind, and the
+// render thread spent a third of its time in those waits.
+GPU_TEST(perf, a_write_into_a_buffer_textures_buffer_after_a_draw_does_not_wait)
+{
+    static const char *FS_TBO =
+        "#version 460 core\n"
+        "uniform samplerBuffer colours;\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = texelFetch(colours, 0); }\n";
+    static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, buf, tex;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_TBO, log, sizeof log);
+    CHECK_MSG(p, "buffer texture shader did not build: %s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_TEXTURE_BUFFER, buf);
+    glBufferStorage(GL_TEXTURE_BUFFER, 1 << 20, NULL, GL_DYNAMIC_STORAGE_BIT);
+    glBufferSubData(GL_TEXTURE_BUFFER, 0, sizeof red, red);
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glTexBufferRange(GL_TEXTURE_BUFFER, GL_RGBA32F, buf, 0, 4096);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glUniform1i(glGetUniformLocation(p, "colours"), 0);
+
+    GLuint waits = stat(MGL_STAT_GPU_WAITS);
+
+    glViewport(0, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBufferSubData(GL_TEXTURE_BUFFER, 0, sizeof green, green);
+    glViewport(W / 2, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    CHECK_EQ_UINT(stat(MGL_STAT_GPU_WAITS) - waits, 0);
+
+    // each draw read what the buffer held when it was made
+    pixel(&t, W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 1, 0, 0), "first draw gave %d,%d,%d, want red", c[0], c[1], c[2]);
+    pixel(&t, 3 * W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "second draw gave %d,%d,%d, want green", c[0], c[1], c[2]);
+
+    // and the CPU reads the new bytes back
+    float now[4] = { 0 };
+    glGetBufferSubData(GL_TEXTURE_BUFFER, 0, sizeof now, now);
+    CHECK(now[1] == 1.0f && now[0] == 0.0f);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(1, &buf);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// The first write after a draw starts the buffer's busy ranges with the
+// whole buffer busy until that draw is done; after glFinish they are exact.
+static void primeTracking(GLenum target)
+{
+    static const unsigned char junk[16] = { 0 };
+    GLuint staged = stat(MGL_STAT_STAGED_BUFFER_WRITES);
+
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBufferSubData(target, (1 << 20) - 16, 16, junk);
+    CHECK_EQ_UINT(stat(MGL_STAT_STAGED_BUFFER_WRITES), staged + 1);
+    glFinish();
+}
+
+static const char *FS_TBO_RANGE =
+    "#version 460 core\n"
+    "uniform samplerBuffer colours;\n"
+    "layout(location = 0) out vec4 frag;\n"
+    "void main() { frag = texelFetch(colours, 0); }\n";
+
+// The mod streams a record per draw into one big buffer, each draw reading
+// its own range through glTexBufferRange. Bytes no pending draw reads are
+// written in place: no copy on the GPU, so the render pass goes on.
+GPU_TEST(perf, streamed_writes_between_draws_keep_one_render_pass)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, buf, tex;
+    GLint align = 16;
+    const int n = 30, tile = 4;
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_TBO_RANGE, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+    glGetIntegerv(GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT, &align);
+    if (align < 16) align = 16;
+
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_TEXTURE_BUFFER, buf);
+    glBufferStorage(GL_TEXTURE_BUFFER, 1 << 20, NULL, GL_DYNAMIC_STORAGE_BIT);
+    glGenTextures(1, &tex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glTexBufferRange(GL_TEXTURE_BUFFER, GL_RGBA32F, buf, 0, 16);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glUniform1i(glGetUniformLocation(p, "colours"), 0);
+    primeTracking(GL_TEXTURE_BUFFER);
+
+    GLuint passes = stat(MGL_STAT_RENDER_PASSES), staged = stat(MGL_STAT_STAGED_BUFFER_WRITES);
+    GLuint direct = stat(MGL_STAT_DIRECT_BUFFER_WRITES), waits = stat(MGL_STAT_GPU_WAITS);
+
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    // a draw of another range into the last tile, so the GPU has work
+    // pending from the first write on
+    glTexBufferRange(GL_TEXTURE_BUFFER, GL_RGBA32F, buf, 65536, 16);
+    glViewport(W - tile, H - tile, tile, tile);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    for (int k = 0; k < n; k++)
+    {
+        float rec[4] = { (k & 1) ? 1.0f : 0.0f, (k & 2) ? 1.0f : 0.0f, (k & 4) ? 1.0f : 0.0f, 1.0f };
+        GLintptr head = (GLintptr)k * align;
+
+        glBufferSubData(GL_TEXTURE_BUFFER, head, sizeof rec, rec);
+        glTexBufferRange(GL_TEXTURE_BUFFER, GL_RGBA32F, buf, head, 16);
+        glViewport((k % (W / tile)) * tile, (k / (W / tile)) * tile, tile, tile);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    CHECK_EQ_UINT(stat(MGL_STAT_RENDER_PASSES) - passes, 1);
+    CHECK_EQ_UINT(stat(MGL_STAT_STAGED_BUFFER_WRITES) - staged, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_DIRECT_BUFFER_WRITES) - direct, n);
+    CHECK_EQ_UINT(stat(MGL_STAT_GPU_WAITS) - waits, 0);
+
+    unsigned char c[4];
+    static const int tiles[2] = { 0, 29 };
+
+    for (int i = 0; i < 2; i++)
+    {
+        int k = tiles[i];
+
+        pixel(&t, (k % (W / tile)) * tile + tile / 2, (k / (W / tile)) * tile + tile / 2, c);
+        CHECK_MSG(IS(c, (k & 1) ? 1 : 0, (k & 2) ? 1 : 0, (k & 4) ? 1 : 0),
+                  "tile %d is %d,%d,%d", k, c[0], c[1], c[2]);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(1, &buf);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// An unaligned write into bytes a pending draw reads is widened to whole
+// words and done by the GPU after the draw, not with a wait.
+GPU_TEST(perf, an_unaligned_write_into_a_busy_range_does_not_wait)
+{
+    static const char *FS_R8 =
+        "#version 460 core\n"
+        "uniform samplerBuffer bytes;\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = vec4(texelFetch(bytes, 5).r, 0.0, 0.0, 1.0); }\n";
+    static const unsigned char old[8] = { 0, 0, 0, 0, 0, 0x20, 0, 0 }, mine[3] = { 0xE0, 0xE1, 0xE2 };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, buf, tex;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_R8, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_TEXTURE_BUFFER, buf);
+    glBufferStorage(GL_TEXTURE_BUFFER, 1 << 20, NULL, GL_DYNAMIC_STORAGE_BIT);
+    glBufferSubData(GL_TEXTURE_BUFFER, 4096, sizeof old, old);
+    glGenTextures(1, &tex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glTexBufferRange(GL_TEXTURE_BUFFER, GL_R8, buf, 4096, 64);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glUniform1i(glGetUniformLocation(p, "bytes"), 0);
+    primeTracking(GL_TEXTURE_BUFFER);
+
+    GLuint staged = stat(MGL_STAT_STAGED_BUFFER_WRITES), waits = stat(MGL_STAT_GPU_WAITS);
+
+    glViewport(0, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBufferSubData(GL_TEXTURE_BUFFER, 4101, sizeof mine, mine);
+    glViewport(W / 2, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    CHECK_EQ_UINT(stat(MGL_STAT_STAGED_BUFFER_WRITES) - staged, 1);
+    CHECK_EQ_UINT(stat(MGL_STAT_GPU_WAITS) - waits, 0);
+
+    pixel(&t, W / 4, H / 2, c);
+    CHECK_MSG(abs(c[0] - 0x20) <= 1, "first draw read %d, want %d", c[0], 0x20);
+    pixel(&t, 3 * W / 4, H / 2, c);
+    CHECK_MSG(abs(c[0] - 0xE0) <= 1, "second draw read %d, want %d", c[0], 0xE0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(1, &buf);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// glCopyBufferSubData out of bytes written in place reads the CPU copy,
+// which already holds them: no wait for the draw still reading elsewhere.
+GPU_TEST(perf, a_copy_out_of_bytes_written_directly_does_not_wait)
+{
+    static const float red[4] = { 1, 0, 0, 1 }, blue[4] = { 0, 0, 1, 1 };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, ubo, dst;
+    float back[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_UBO, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    glGenBuffers(1, &ubo);
+    glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+    glBufferStorage(GL_UNIFORM_BUFFER, 1 << 20, NULL, GL_DYNAMIC_STORAGE_BIT);
+    glBufferSubData(GL_UNIFORM_BUFFER, 256, sizeof red, red);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 0, ubo, 256, 16);
+    glGenBuffers(1, &dst);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, dst);
+    glBufferData(GL_COPY_WRITE_BUFFER, 64, NULL, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_COPY_READ_BUFFER, ubo);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    primeTracking(GL_UNIFORM_BUFFER);
+
+    GLuint direct = stat(MGL_STAT_DIRECT_BUFFER_WRITES), waits = stat(MGL_STAT_GPU_WAITS);
+
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBufferSubData(GL_UNIFORM_BUFFER, 1024, sizeof blue, blue);
+    CHECK_EQ_UINT(stat(MGL_STAT_DIRECT_BUFFER_WRITES) - direct, 1);
+    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 1024, 0, 16);
+    CHECK_EQ_UINT(stat(MGL_STAT_GPU_WAITS) - waits, 0);
+
+    glGetBufferSubData(GL_COPY_WRITE_BUFFER, 0, sizeof back, back);
+    CHECK(memcmp(back, blue, sizeof back) == 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteBuffers(1, &ubo);
+    glDeleteBuffers(1, &dst);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// The mod's submit: records through glTexBufferRange, indirect commands,
+// instance keys on binding 6 and a palette storage range, all put at the
+// head of one ring, then a glMultiDrawElementsIndirect. Storage ranges count
+// as GPU writes; once more of them are pending than the busy set holds they
+// merge over the gaps, which hold the next submit's commands. Those must
+// still be read from the CPU, or the instance binding turns busy to its end
+// and every later put is staged.
+GPU_TEST(perf, storage_ranges_do_not_spread_over_the_next_commands)
+{
+    static const char *VS_KEY =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "layout(location = 3) in uint key;\n"
+        "flat out uint v_key;\n"
+        "void main() { v_key = key; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char *FS_KEY =
+        "#version 460 core\n"
+        "uniform samplerBuffer recs;\n"
+        "layout(std430, binding = 0) readonly buffer Pal { vec4 pal[]; };\n"
+        "flat in uint v_key;\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = vec4(texelFetch(recs, int(v_key)).rg, pal[v_key].b, 1.0); }\n";
+    enum { COLS = 10, ROWS = 8, TILE = 4, SUBMITS = 20 };
+    typedef struct { GLuint count, instanceCount, firstIndex; GLint baseVertex; GLuint baseInstance; } Cmd;
+    float verts[COLS * ROWS * 4][2];
+    GLushort idx[COLS * ROWS * 6];
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, ibo, ring, tex;
+    GLint tbo_align = 16, ssbo_align = 16;
+    GLintptr head = 4096;
+
+    if (!mgl_target_create(&t, COLS * TILE, ROWS * TILE, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS_KEY, FS_KEY, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+    glGetIntegerv(GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT, &tbo_align);
+    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &ssbo_align);
+    if (tbo_align < 4) tbo_align = 4;
+    if (ssbo_align < 4) ssbo_align = 4;
+
+    for (int k = 0; k < COLS * ROWS; k++)
+    {
+        float x0 = -1.0f + 2.0f * (float)(k % COLS) / COLS, x1 = x0 + 2.0f / COLS;
+        float y0 = -1.0f + 2.0f * (float)(k / COLS) / ROWS, y1 = y0 + 2.0f / ROWS;
+        static const GLushort q[6] = { 0, 1, 2, 0, 2, 3 };
+
+        verts[k * 4 + 0][0] = x0; verts[k * 4 + 0][1] = y0;
+        verts[k * 4 + 1][0] = x1; verts[k * 4 + 1][1] = y0;
+        verts[k * 4 + 2][0] = x1; verts[k * 4 + 2][1] = y1;
+        verts[k * 4 + 3][0] = x0; verts[k * 4 + 3][1] = y1;
+        for (int i = 0; i < 6; i++)
+            idx[k * 6 + i] = (GLushort)(k * 4 + q[i]);
+    }
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof verts, verts, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    glEnableVertexAttribArray(0);
+    glGenBuffers(1, &ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx, idx, GL_STATIC_DRAW);
+
+    glGenBuffers(1, &ring);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, ring);
+    glBufferStorage(GL_COPY_WRITE_BUFFER, 1 << 20, NULL, GL_DYNAMIC_STORAGE_BIT);
+    glVertexAttribIFormat(3, 1, GL_UNSIGNED_INT, 0);
+    glVertexAttribBinding(3, 6);
+    glVertexBindingDivisor(6, 1);
+    glEnableVertexAttribArray(3);
+    glBindVertexBuffer(6, ring, 0, 4);
+    glGenTextures(1, &tex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glTexBufferRange(GL_TEXTURE_BUFFER, GL_RGBA32F, ring, 0, 64);
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, ring, 0, 64);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, ring);
+
+    mgl_target_bind(&t);
+    glUseProgram(p);
+    glUniform1i(glGetUniformLocation(p, "recs"), 0);
+    primeTracking(GL_COPY_WRITE_BUFFER);
+
+    GLuint passes = stat(MGL_STAT_RENDER_PASSES), staged = stat(MGL_STAT_STAGED_BUFFER_WRITES);
+    GLuint direct = stat(MGL_STAT_DIRECT_BUFFER_WRITES), waits = stat(MGL_STAT_GPU_WAITS);
+
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    // a draw of the bytes below the puts, so the GPU has work pending from
+    // the first put on
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    for (int s = 0; s < SUBMITS; s++)
+    {
+        float rec[4][4], pal[4][4];
+        Cmd cmd[4];
+        GLuint inst[4];
+        GLintptr off, cmd_off;
+
+        for (int j = 0; j < 4; j++)
+        {
+            int k = s * 4 + j;
+
+            rec[j][0] = (float)(k * 3) / 255.0f; rec[j][1] = (float)(250 - k * 3) / 255.0f;
+            rec[j][2] = 0.0f; rec[j][3] = 1.0f;
+            pal[j][0] = 0.0f; pal[j][1] = 0.0f; pal[j][2] = (float)(k * 2 + 40) / 255.0f; pal[j][3] = 0.0f;
+            cmd[j] = (Cmd){ 6, 1, (GLuint)k * 6, 0, (GLuint)j };
+            inst[j] = (GLuint)j;
+        }
+
+#define PUT(data, align) \
+        (off = (head + (align) - 1) / (align) * (align), \
+         glBufferSubData(GL_COPY_WRITE_BUFFER, off, sizeof(data), data), head = off + (GLintptr)sizeof(data), off)
+        off = PUT(rec, tbo_align);
+        glTexBufferRange(GL_TEXTURE_BUFFER, GL_RGBA32F, ring, off, sizeof rec);
+        cmd_off = PUT(cmd, 4);
+        off = PUT(inst, 4);
+        glBindVertexBuffer(6, ring, off, 4);
+        off = PUT(pal, ssbo_align);
+        glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, ring, off, sizeof pal);
+#undef PUT
+        glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_SHORT, (const void *)cmd_off, 4, sizeof(Cmd));
+    }
+
+    CHECK_EQ_UINT(stat(MGL_STAT_STAGED_BUFFER_WRITES) - staged, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_DIRECT_BUFFER_WRITES) - direct, 4 * SUBMITS);
+    CHECK_EQ_UINT(stat(MGL_STAT_GPU_WAITS) - waits, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_RENDER_PASSES) - passes, 1);
+
+    static const int tiles[2] = { 0, 4 * SUBMITS - 1 };
+    unsigned char c[4];
+
+    for (int i = 0; i < 2; i++)
+    {
+        int k = tiles[i];
+        int want[3] = { k * 3, 250 - k * 3, k * 2 + 40 };
+
+        pixel(&t, (k % COLS) * TILE + TILE / 2, (k / COLS) * TILE + TILE / 2, c);
+        CHECK_MSG(abs(c[0] - want[0]) <= 2 && abs(c[1] - want[1]) <= 2 && abs(c[2] - want[2]) <= 2,
+                  "tile %d is %d,%d,%d, want %d,%d,%d", k, c[0], c[1], c[2], want[0], want[1], want[2]);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(1, &ring);
+    glDeleteBuffers(1, &ibo);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    mgl_target_destroy(&t);
+}
+
+// Project Zomboid sets a texture's filters every time it binds one. Each call
+// threw the texture's Metal sampler away, and the next draw made another.
+GPU_TEST(perf, setting_a_texture_parameter_to_what_it_is_makes_no_sampler)
+{
+    static const unsigned char red[4] = { 255, 0, 0, 255 };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, tex;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_TEX, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    tex = solidTexture(red);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    GLuint built = stat(MGL_STAT_SAMPLERS_BUILT);
+
+    for (int i = 0; i < 8; i++)
+    {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    CHECK_EQ_UINT(stat(MGL_STAT_SAMPLERS_BUILT) - built, 0);
+
+    // a filter that does change is one new sampler at most (none if an
+    // earlier texture had the same settings), and going back is none
+    for (int i = 0; i < 8; i++)
+    {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, i & 1 ? GL_NEAREST : GL_LINEAR);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    CHECK_MSG(stat(MGL_STAT_SAMPLERS_BUILT) - built <= 1, "going back and forth between two filters made %u samplers",
+              stat(MGL_STAT_SAMPLERS_BUILT) - built);
+
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 1, 0, 0), "drew %d,%d,%d, want red", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteTextures(1, &tex);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// Every texture change sent every texture and sampler slot of both stages
+// again, whether or not the encoder already held them.
+GPU_TEST(perf, rebinding_the_same_texture_sends_no_texture)
+{
+    static const unsigned char red[4] = { 255, 0, 0, 255 };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, tex;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_TEX, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    tex = solidTexture(red);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glUseProgram(p);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    GLuint sets = stat(MGL_STAT_TEXTURE_SETS);
+
+    for (int i = 0; i < 10; i++)
+    {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    CHECK_EQ_UINT(stat(MGL_STAT_TEXTURE_SETS) - sets, 0);
+
+    // bound away and back: the binder runs, and finds the slots as they were
+    for (int i = 0; i < 10; i++)
+    {
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    CHECK_EQ_UINT(stat(MGL_STAT_TEXTURE_SETS) - sets, 0);
+
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 1, 0, 0), "drew %d,%d,%d, want red", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteTextures(1, &tex);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A parameter change after the texture's first draw left its sampler bits set
+// for good, so every later bind threw the sampler away and asked again.
+GPU_TEST(perf, a_texture_parameter_change_after_first_use_builds_one_sampler)
+{
+    static const unsigned char red[4] = { 255, 0, 0, 255 };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, tex;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_TEX, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    tex = solidTexture(red);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    // a wrap no other test uses, so the cache cannot already hold this sampler
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_MIRROR_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+
+    GLuint built = stat(MGL_STAT_SAMPLERS_BUILT);
+
+    for (int i = 0; i < 10; i++)
+    {
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    CHECK_MSG(stat(MGL_STAT_SAMPLERS_BUILT) - built <= 1, "10 draws after one parameter change made %u samplers",
+              stat(MGL_STAT_SAMPLERS_BUILT) - built);
+
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 1, 0, 0), "drew %d,%d,%d, want red", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteTextures(1, &tex);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// Every draw that changed a texture made every bound texture real, read by
+// the program or not. A texture left unread until later must still show all
+// that was uploaded to it by the time it is read.
+GPU_TEST(perf, unread_texture_units_are_not_realised)
+{
+    static const unsigned char red[4] = { 255, 0, 0, 255 }, blue[4] = { 0, 0, 255, 255 };
+    static const unsigned char green[16] = { 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255 };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, tex0, unread[8];
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_TEX, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    tex0 = solidTexture(red);
+
+    for (int i = 0; i < 8; i++)
+    {
+        glActiveTexture(GL_TEXTURE1 + i);
+        unread[i] = solidTexture(blue);
+    }
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex0);
+    glUseProgram(p);
+    glUniform1i(glGetUniformLocation(p, "tex"), 0);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 1, 0, 0), "unit 0 gave %d,%d,%d, want red", c[0], c[1], c[2]);
+
+    // unit 3 holds unread[2]
+    glActiveTexture(GL_TEXTURE3);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, green);
+    glUniform1i(glGetUniformLocation(p, "tex"), 3);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "unit 3 gave %d,%d,%d, want the green sub-image", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glActiveTexture(GL_TEXTURE0);
+    glDeleteProgram(p);
+    glDeleteTextures(1, &tex0);
+    glDeleteTextures(8, unread);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// glReadPixels into a pixel pack buffer is how an application reads pixels
+// without stopping for them; it collects the bytes a frame or two later.
+// Every such read waited for the GPU, several times a frame in Project
+// Zomboid's Viewpoint mod.
+GPU_TEST(perf, reading_pixels_into_a_pack_buffer_does_not_wait)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, pbo;
+    unsigned char got[8] = { 0 };
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 64, NULL, GL_STREAM_READ);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glViewport(0, 0, W, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    GLuint waits = stat(MGL_STAT_GPU_WAITS);
+
+    glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+
+    // what is drawn afterwards is not what was read
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)4);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+
+    CHECK_EQ_UINT(stat(MGL_STAT_GPU_WAITS) - waits, 0);
+
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, sizeof got, got);
+    CHECK_MSG(got[0] == 0 && got[1] == 255 && got[2] == 0 && got[3] == 255,
+              "first read gave %d,%d,%d,%d, want green", got[0], got[1], got[2], got[3]);
+    CHECK_MSG(got[4] == 0 && got[5] == 0 && got[6] == 255 && got[7] == 255,
+              "second read gave %d,%d,%d,%d, want blue", got[4], got[5], got[6], got[7]);
+
+    // a write made after a read is what the buffer holds
+    static const unsigned char mark[4] = { 1, 2, 3, 4 };
+    glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+    glBufferSubData(GL_PIXEL_PACK_BUFFER, 0, sizeof mark, mark);
+    glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, 4, got);
+    CHECK_MSG(memcmp(got, mark, 4) == 0, "a write after a read left %d,%d,%d,%d", got[0], got[1], got[2], got[3]);
+
+    // and mapping it shows a read too
+    glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)8);
+    const unsigned char *m = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 8, 4, GL_MAP_READ_BIT);
+    CHECK(m != NULL);
+    if (m)
+        CHECK_MSG(m[0] == 0 && m[1] == 0 && m[2] == 255 && m[3] == 255,
+                  "the mapped read gave %d,%d,%d,%d, want blue", m[0], m[1], m[2], m[3]);
+    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+
+    // new storage forgets reads that were never collected
+    glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 64, NULL, GL_STREAM_READ);
+    glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteBuffers(1, &pbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A pack buffer that is also bound for the GPU to use has to hold the pixels
+// before the next draw, so a read into one is still made at once.
+GPU_TEST(perf, a_pack_buffer_bound_elsewhere_gets_its_pixels_at_once)
+{
+    static const char *FS_UBO_BYTES =
+        "#version 460 core\n"
+        "layout(std140, binding = 0) uniform Colour { uint packed; };\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = unpackUnorm4x8(packed); }\n";
+    MGLTestTarget t, out;
+    char log[1024];
+    GLuint green, show, vao, vbo, pbo;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    if (!mgl_target_create(&out, W, H, GL_RGBA8, 0)) SKIP("no target");
+    green = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(green);
+    show = mgl_build_program(VS, FS_UBO_BYTES, log, sizeof log);
+    CHECK_MSG(show, "uniform block shader did not build: %s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 16, NULL, GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, pbo);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(green);
+    glViewport(0, 0, W, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+
+    // the next draw reads the pixel through the uniform block
+    mgl_target_bind(&out);
+    glUseProgram(show);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+
+    pixel(&out, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "the draw read %d,%d,%d from the buffer, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(green);
+    glDeleteProgram(show);
+    glDeleteBuffers(1, &pbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+    mgl_target_destroy(&out);
+}
+
 /* ---------- 3. deleting objects ---------- */
 
 // Deleting a GL object committed the command buffer, ending the render pass.
@@ -291,7 +1057,9 @@ GPU_TEST(perf, deleting_objects_keeps_the_render_pass)
 
 /* ---------- 4. passes per frame ---------- */
 
-// glClear ran its own render pass before the draw's pass.
+// glClear ran its own render pass before the draw's pass. A clear on a
+// framebuffer whose pass is open is drawn into that pass; otherwise it becomes
+// the load action of the next draw's pass.
 GPU_TEST(perf, clears_join_the_next_draws_pass)
 {
     MGLTestTarget t;
@@ -312,6 +1080,7 @@ GPU_TEST(perf, clears_join_the_next_draws_pass)
     for (int frame = 0; frame < 2; frame++)
     {
         GLuint passes = stat(MGL_STAT_RENDER_PASSES);
+        GLuint clears = stat(MGL_STAT_CLEAR_PASSES);
 
         glViewport(0, 0, W, H);
         glClearColor(0, 0, 1, 1);
@@ -320,7 +1089,9 @@ GPU_TEST(perf, clears_join_the_next_draws_pass)
         glViewport(0, 0, W / 2, H);
         glDrawArrays(GL_TRIANGLES, 0, 6);
 
-        CHECK_EQ_UINT(stat(MGL_STAT_RENDER_PASSES) - passes, 1);
+        // frame 1 finds frame 0's pass still open
+        CHECK_EQ_UINT(stat(MGL_STAT_RENDER_PASSES) - passes, frame == 0 ? 1 : 0);
+        CHECK_EQ_UINT(stat(MGL_STAT_CLEAR_PASSES) - clears, 0);
     }
 
     pixel(&t, W / 4, H / 2, c);
@@ -416,6 +1187,305 @@ GPU_TEST(perf, state_outside_the_pipeline_skips_the_pipeline_lookup)
     mgl_target_destroy(&t);
 }
 
+// Draws with no state changed between them send no render state at all.
+GPU_TEST(perf, same_state_draws_send_no_encoder_state)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, sets;
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 1)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glEnable(GL_DEPTH_TEST);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    sets = stat(MGL_STAT_ENCODER_STATE_SETS);
+    for (int i = 0; i < 20; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(stat(MGL_STAT_ENCODER_STATE_SETS) - sets, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDisable(GL_DEPTH_TEST);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A viewport change sends the one viewport in use and nothing else.
+GPU_TEST(perf, a_viewport_change_sends_one_state)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, sets;
+    unsigned char l[4], r[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    mgl_target_bind(&t);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glViewport(0, 0, 1, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    sets = stat(MGL_STAT_ENCODER_STATE_SETS);
+    glViewport(0, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(stat(MGL_STAT_ENCODER_STATE_SETS) - sets, 1);
+
+    pixel(&t, W / 4, H / 2, l);
+    pixel(&t, 3 * W / 4, H / 2, r);
+    CHECK_MSG(IS(l, 0, 1, 0), "left %d,%d,%d, want green", l[0], l[1], l[2]);
+    CHECK_MSG(IS(r, 0, 0, 0), "right %d,%d,%d, want the clear", r[0], r[1], r[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glViewport(0, 0, W, H);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// Switching between two programs sets the pipeline on each switch, and
+// nothing else.
+GPU_TEST(perf, two_programs_alternating_set_the_pipeline_each_switch)
+{
+    static const char *fs_red =
+        "#version 460 core\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+    MGLTestTarget t;
+    char log[1024];
+    GLuint a, b, vao, vbo, sets;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    a = mgl_build_program(VS, fs_red, log, sizeof log);
+    b = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(a && b);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(a);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glUseProgram(b);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    sets = stat(MGL_STAT_ENCODER_STATE_SETS);
+    for (int i = 0; i < 4; i++)
+    {
+        glUseProgram(i & 1 ? b : a);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    CHECK_EQ_UINT(stat(MGL_STAT_ENCODER_STATE_SETS) - sets, 4);
+
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "centre %d,%d,%d, want B's green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(a);
+    glDeleteProgram(b);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// The first draw of a new pass sends each render state once. 11 at most:
+// updateCurrentRenderEncoder's 10 setters (depth-stencil, stencil reference,
+// viewports, scissors, cull, winding, depth clip, fill, depth bias, blend
+// colour) and the pipeline.
+GPU_TEST(perf, a_new_pass_sends_each_render_state_once)
+{
+    MGLTestTarget a, b;
+    char log[1024];
+    GLuint p, vao, vbo, sets;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&a, W, H, GL_RGBA8, 1)) SKIP("no target");
+    if (!mgl_target_create(&b, W, H, GL_RGBA8, 1)) { mgl_target_destroy(&a); SKIP("no target"); }
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glEnable(GL_DEPTH_TEST);
+    glClearDepth(1.0);
+    mgl_target_bind(&a);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    mgl_target_bind(&b);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    mgl_target_bind(&a);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    mgl_target_bind(&b);
+    sets = stat(MGL_STAT_ENCODER_STATE_SETS);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    sets = stat(MGL_STAT_ENCODER_STATE_SETS) - sets;
+    CHECK_MSG(sets >= 1 && sets <= 11, "the new pass's first draw sent %u render states, want 1..11", sets);
+
+    pixel(&b, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "centre %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDisable(GL_DEPTH_TEST);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&a);
+    mgl_target_destroy(&b);
+}
+
+// A glFlush ends the pass; the next draw on the same target reuses the
+// A glFlush ends the pass; the next draw sends the new encoder every slot
+// from the maps it already has, without mapping the stages again, and draws
+// the same.
+GPU_TEST(perf, a_new_pass_does_not_remap_uniforms)
+{
+    static const char *FS_UBO_COLOUR =
+        "#version 460 core\n"
+        "layout(std140, binding = 0) uniform B { vec4 colour; };\n"
+        "uniform vec4 tint;\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = colour + tint; }\n";
+    static const float green[4] = { 0, 1, 0, 1 };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, ubo, remaps;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 1)) SKIP("no target");
+    p = mgl_build_program(VS, FS_UBO_COLOUR, log, sizeof log);
+    CHECK_MSG(p, "link: %s", log);
+    if (!p) { mgl_target_destroy(&t); return; }
+    vao = mgl_fullscreen_quad(&vbo);
+    glGenBuffers(1, &ubo);
+    glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+    glBufferData(GL_UNIFORM_BUFFER, sizeof green, green, GL_STATIC_DRAW);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo);
+
+    mgl_target_bind(&t);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glUniform4f(glGetUniformLocation(p, "tint"), 0, 0, 0, 0);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFlush();
+
+    // a new uniform value, drawn in the next pass
+    remaps = stat(MGL_STAT_UNIFORM_REMAPS);
+    glUniform4f(glGetUniformLocation(p, "tint"), 0, 0, 1, 0);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(stat(MGL_STAT_UNIFORM_REMAPS) - remaps, 0);
+
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 1), "centre %d,%d,%d, want the block's green plus the blue tint", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteBuffers(1, &ubo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// pipeline without looking it up.
+GPU_TEST(perf, a_new_pass_on_the_same_target_reuses_the_pipeline)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, lookups, reuses, passes;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 1)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFlush();
+
+    lookups = stat(MGL_STAT_PIPELINE_LOOKUPS);
+    reuses = stat(MGL_STAT_PIPELINE_REUSES);
+    passes = stat(MGL_STAT_RENDER_PASSES);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(stat(MGL_STAT_PIPELINE_LOOKUPS) - lookups, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_PIPELINE_REUSES) - reuses, 1);
+    CHECK_EQ_UINT(stat(MGL_STAT_RENDER_PASSES) - passes, 1);
+
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "centre %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// Two targets of one format share a pipeline: switching between them looks
+// nothing up.
+GPU_TEST(perf, switching_between_two_targets_of_one_format_reuses_the_pipeline)
+{
+    MGLTestTarget a, b;
+    char log[1024];
+    GLuint p, vao, vbo, lookups;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&a, W, H, GL_RGBA8, 1)) SKIP("no target");
+    if (!mgl_target_create(&b, W, H, GL_RGBA8, 1)) { mgl_target_destroy(&a); SKIP("no target"); }
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    mgl_target_bind(&a);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    mgl_target_bind(&b);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    lookups = stat(MGL_STAT_PIPELINE_LOOKUPS);
+    for (int i = 0; i < 4; i++)
+    {
+        mgl_target_bind(i & 1 ? &b : &a);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    CHECK_EQ_UINT(stat(MGL_STAT_PIPELINE_LOOKUPS) - lookups, 0);
+
+    pixel(&a, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "a: centre %d,%d,%d, want green", c[0], c[1], c[2]);
+    pixel(&b, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "b: centre %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&a);
+    mgl_target_destroy(&b);
+}
+
 // glVertexAttrib on an attribute with no array marked all state dirty, so the
 // next draw rebuilt the pipeline descriptor to look its pipeline up.
 GPU_TEST(perf, a_constant_attribute_value_skips_the_pipeline_lookup)
@@ -470,6 +1540,226 @@ GPU_TEST(perf, a_constant_attribute_value_skips_the_pipeline_lookup)
     mgl_target_destroy(&t);
 }
 
+// Blend, colour mask, polygon offset and hint calls that store what is
+// already there still marked the pipeline dirty, so the next draw looked it up.
+GPU_TEST(perf, redundant_blend_and_mask_calls_skip_the_pipeline_lookup)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo;
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendColor(0.25f, 0.5f, 0.75f, 1.0f);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glPolygonOffset(1.0f, 2.0f);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, W, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    GLuint lookups = stat(MGL_STAT_PIPELINE_LOOKUPS);
+
+    for (int i = 0; i < 2; i++)
+    {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glBlendEquation(GL_FUNC_ADD);
+        glBlendColor(0.25f, 0.5f, 0.75f, 1.0f);
+        glPolygonOffset(1.0f, 2.0f);
+        glHint(GL_LINE_SMOOTH_HINT, GL_DONT_CARE);
+        glEnable(GL_SCISSOR_TEST);
+    }
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    CHECK_EQ_UINT(stat(MGL_STAT_PIPELINE_LOOKUPS) - lookups, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ZERO);
+    glBlendColor(0, 0, 0, 0);
+    glPolygonOffset(0, 0);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// glBindFramebuffer of the framebuffer already bound for drawing, or a bind
+// for reading only, marked the framebuffer dirty, so the next draw looked its
+// pipeline up again. The render pass has to stay the one already open.
+GPU_TEST(perf, rebinding_the_bound_framebuffer_keeps_the_render_pass)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glViewport(0, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    GLuint passes = stat(MGL_STAT_RENDER_PASSES);
+    GLuint lookups = stat(MGL_STAT_PIPELINE_LOOKUPS);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glViewport(W / 2, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFlush();
+
+    // the pass the first draw opened carries the second; the counter counts
+    // passes as they begin
+    CHECK_EQ_UINT(stat(MGL_STAT_RENDER_PASSES) - passes, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_PIPELINE_LOOKUPS) - lookups, 0);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, t.fbo);
+    pixel(&t, W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "first draw gave %d,%d,%d, want green", c[0], c[1], c[2]);
+    pixel(&t, 3 * W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "second draw gave %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// glVertexAttribPointer with the arguments the attribute already has, and
+// glEnableVertexAttribArray of an enabled array, rebound the vertex buffers and
+// looked the pipeline up again.
+GPU_TEST(perf, an_identical_attrib_pointer_skips_the_buffer_rebind)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo;
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    GLuint rebinds = stat(MGL_STAT_BUFFER_REBINDS);
+    GLuint lookups = stat(MGL_STAT_PIPELINE_LOOKUPS);
+
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    CHECK_EQ_UINT(stat(MGL_STAT_BUFFER_REBINDS) - rebinds, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_PIPELINE_LOOKUPS) - lookups, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+#ifdef MGL_COMPAT_PROFILE
+// The alpha test reaches the shader as a uniform every draw, but toggling it
+// marked the pipeline dirty, so the next draw looked it up.
+GPU_TEST(perf, an_alpha_test_toggle_skips_the_pipeline_lookup)
+{
+    const GLenum alpha_test = 0x0BC0;
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo;
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    GLuint lookups = stat(MGL_STAT_PIPELINE_LOOKUPS);
+
+    glEnable(alpha_test);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(alpha_test);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    CHECK_EQ_UINT(stat(MGL_STAT_PIPELINE_LOOKUPS) - lookups, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// An alpha compare set while the alpha test is off is not used, and draws
+// with nothing else changed send no buffer slot and rebind no buffer list.
+GPU_TEST(perf, an_alpha_func_with_the_test_off_sends_no_buffers)
+{
+    const GLenum alpha_test = 0x0BC0;
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, sets, rebinds;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glDisable(alpha_test);
+    glAlphaFunc(GL_GREATER, 0.5f);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    sets = stat(MGL_STAT_BUFFER_SETS);
+    rebinds = stat(MGL_STAT_BUFFER_REBINDS);
+    for (int i = 0; i < 20; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(stat(MGL_STAT_BUFFER_SETS) - sets, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_BUFFER_REBINDS) - rebinds, 0);
+
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "centre %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glAlphaFunc(GL_ALWAYS, 0.0f);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+#endif
+
 // A coherent persistent mapping, once written with glBufferSubData, stayed
 // dirty forever, so every draw rebound the stage's whole buffer list.
 GPU_TEST(perf, a_coherent_mapped_buffer_is_not_rebound_every_draw)
@@ -516,6 +1806,196 @@ GPU_TEST(perf, a_coherent_mapped_buffer_is_not_rebound_every_draw)
     glDeleteBuffers(1, &ubo);
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A buffer whose Metal buffer was made by glMapBufferRange kept the address
+// bit glBufferData set, and every draw re-sent the whole vertex stage.
+GPU_TEST(perf, a_mapped_vertex_buffer_is_not_rebound_on_every_draw)
+{
+    static const float quad[12] = { -1,-1, 1,-1, 1,1,  -1,-1, 1,1, -1,1 };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, 64 * 1024, NULL, GL_STATIC_DRAW);
+    float *map = glMapBufferRange(GL_ARRAY_BUFFER, 0, sizeof quad, GL_MAP_WRITE_BIT);
+    CHECK(map != NULL);
+    if (map) memcpy(map, quad, sizeof quad);
+    glUnmapBuffer(GL_ARRAY_BUFFER);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), NULL);
+
+    mgl_target_bind(&t);
+    glUseProgram(p);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    GLuint rebinds = stat(MGL_STAT_BUFFER_REBINDS);
+
+    for (int i = 0; i < 20; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    CHECK_EQ_UINT(stat(MGL_STAT_BUFFER_REBINDS) - rebinds, 0);
+
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "centre %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// The first indexed draw made the Metal buffer outside the vertex stage, and
+// the element-array binder wrote a context bit into the buffer's own bits;
+// either kept every later draw re-sending the vertex stage.
+GPU_TEST(perf, a_buffer_first_used_for_indices_is_not_rebound_on_every_draw)
+{
+    static const float quad[8] = { -1,-1, 1,-1, 1,1, -1,1 };
+    static const GLuint idx[6] = { 0, 1, 2, 0, 2, 3 };
+    const GLsizeiptr ioff = 32 * 1024;
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, buf;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_ARRAY_BUFFER, buf);
+    glBufferData(GL_ARRAY_BUFFER, 64 * 1024, NULL, GL_STATIC_DRAW);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof quad, quad);
+    glBufferSubData(GL_ARRAY_BUFFER, ioff, sizeof idx, idx);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buf);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), NULL);
+
+    mgl_target_bind(&t);
+    glUseProgram(p);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, (const void *)ioff);
+
+    GLuint rebinds = stat(MGL_STAT_BUFFER_REBINDS);
+
+    for (int i = 0; i < 20; i++)
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, (const void *)ioff);
+
+    CHECK_EQ_UINT(stat(MGL_STAT_BUFFER_REBINDS) - rebinds, 0);
+
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "centre %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &buf);
+    mgl_target_destroy(&t);
+}
+
+// The base game orphans a VBO and an IBO for every sprite batch. Each orphan
+// used to free the Metal buffer and make a new one; pooled storage makes none
+// once the ring has turned over.
+GPU_TEST(perf, orphaning_a_streamed_buffer_reuses_metal_storage)
+{
+    static const char *VS_COL =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "layout(location = 1) in vec4 col;\n"
+        "out vec4 v_col;\n"
+        "void main() { v_col = col; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char *FS_COL =
+        "#version 460 core\n"
+        "in vec4 v_col;\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = v_col; }\n";
+    static const float corner[4][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } };
+    static const GLushort quad[6] = { 0, 1, 2, 0, 2, 3 };
+    // the last batch's colour in each frame: red, green, blue, ...
+    static const float colours[3][4] = { { 1, 0, 0, 1 }, { 0, 1, 0, 1 }, { 0, 0, 1, 1 } };
+    const GLbitfield access = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT;
+    const GLsizeiptr bytes = 20 * 1024;
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo[4], ibo[4];
+    GLuint made = 0;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS_COL, FS_COL, log, sizeof log);
+    CHECK_MSG(p != 0, "program: %s", log);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(4, vbo);
+    glGenBuffers(4, ibo);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+
+    mgl_target_bind(&t);
+    glUseProgram(p);
+
+    for (int frame = 0; frame < 8; frame++)
+    {
+        const float *rgba = colours[frame % 3];
+
+        if (frame == 4)
+            made = stat(MGL_STAT_BUFFERS_MADE);
+
+        for (int b = 0; b < 4; b++)
+        {
+            glBindBuffer(GL_ARRAY_BUFFER, vbo[b]);
+            glBufferData(GL_ARRAY_BUFFER, bytes, NULL, GL_STREAM_DRAW);
+            float *v = glMapBufferRange(GL_ARRAY_BUFFER, 0, 4 * 6 * sizeof(float), access);
+            CHECK(v != NULL);
+            if (v)
+                for (int i = 0; i < 4; i++)
+                {
+                    v[i * 6 + 0] = corner[i][0];
+                    v[i * 6 + 1] = corner[i][1];
+                    memcpy(&v[i * 6 + 2], b == 3 ? rgba : colours[(frame + 1) % 3], 4 * sizeof(float));
+                }
+            glUnmapBuffer(GL_ARRAY_BUFFER);
+
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo[b]);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, bytes, NULL, GL_STREAM_DRAW);
+            GLushort *ix = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof quad, access);
+            CHECK(ix != NULL);
+            if (ix)
+                memcpy(ix, quad, sizeof quad);
+            glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (const void *)0);
+            glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (const void *)(2 * sizeof(float)));
+            glDrawRangeElements(GL_TRIANGLES, 0, 3, 6, GL_UNSIGNED_SHORT, NULL);
+        }
+
+        glFinish();
+
+        pixel(&t, W / 2, H / 2, c);
+        CHECK_MSG(c[0] / 128 == (int)rgba[0] && c[1] / 128 == (int)rgba[1] && c[2] / 128 == (int)rgba[2],
+                  "frame %d: %d,%d,%d, want %g,%g,%g", frame, c[0], c[1], c[2], rgba[0], rgba[1], rgba[2]);
+    }
+
+    CHECK_EQ_UINT(stat(MGL_STAT_BUFFERS_MADE) - made, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(4, vbo);
+    glDeleteBuffers(4, ibo);
     mgl_target_destroy(&t);
 }
 
@@ -776,8 +2256,9 @@ GPU_TEST(perf, texture_uploads_do_not_wait_for_the_gpu)
     mgl_target_destroy(&t);
 }
 
-// Leaving a framebuffer after real drawing sends the work to the GPU, so it
-// gets on with it while the application builds the next one
+// Leaving a framebuffer after at least 64 draws (MGL_COMMIT_WORK_BUDGET)
+// sends the work to the GPU, so it gets on with it while the application
+// builds the next one
 GPU_TEST(perf, leaving_a_framebuffer_sends_its_work)
 {
     static const char *FS_SLOW =
@@ -785,7 +2266,7 @@ GPU_TEST(perf, leaving_a_framebuffer_sends_its_work)
         "layout(location = 0) out vec4 frag;\n"
         "void main() {\n"
         "    float v = gl_FragCoord.x;\n"
-        "    for (int i = 0; i < 3000; i++) v = sin(v) + 0.5;\n"
+        "    for (int i = 0; i < 1000; i++) v = sin(v) + 0.5;\n"
         "    frag = vec4(0.0, 1.0, 0.0, v * 1e-9);\n"
         "}\n";
     MGLTestTarget a, b;
@@ -805,16 +2286,19 @@ GPU_TEST(perf, leaving_a_framebuffer_sends_its_work)
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glFinish();
 
-    // how long the GPU takes for the work
+    // how long the GPU takes for the work: more draws than the 64 a
+    // framebuffer switch waits for before it sends them
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int i = 0; i < 20; i++)
+    for (int i = 0; i < 100; i++)
         glDrawArrays(GL_TRIANGLES, 0, 6);
     glFinish();
     clock_gettime(CLOCK_MONOTONIC, &t1);
     gpu = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    if (gpu < 5.0)
+        SKIP("the work takes too little GPU time to measure");
 
     // the same, then another framebuffer, and time enough for the GPU to do it
-    for (int i = 0; i < 20; i++)
+    for (int i = 0; i < 100; i++)
         glDrawArrays(GL_TRIANGLES, 0, 6);
     mgl_target_bind(&b);
     usleep((useconds_t)(gpu * 1500));
@@ -833,8 +2317,8 @@ GPU_TEST(perf, leaving_a_framebuffer_sends_its_work)
     mgl_target_destroy(&b);
 }
 
-// Each framebuffer left after real drawing is a command buffer of its own, so
-// a frame of many passes queues many; queueing them does not wait for the GPU
+// A frame of many passes queues several command buffers; queueing them does
+// not wait for the GPU
 GPU_TEST(perf, many_passes_queue_without_waiting)
 {
     static const char *FS_SLOW =
@@ -938,6 +2422,1174 @@ GPU_TEST(perf, copies_into_a_busy_buffer_stay_fast)
 
     glUnmapBuffer(GL_COPY_READ_BUFFER);
     glDeleteBuffers(2, buf);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+/* ---------- command buffers: commits, fences, clears ---------- */
+
+// glFlush sends what was recorded once; a second flush with nothing new
+// recorded sends nothing
+GPU_TEST(perf, a_flush_after_drawing_commits_once)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, c0;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glFinish();
+
+    c0 = stat(MGL_STAT_COMMITS);
+    for (int i = 0; i < 5; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFlush();
+    CHECK_EQ_UINT(stat(MGL_STAT_COMMITS) - c0, 1);
+
+    glFlush();
+    CHECK_EQ_UINT(stat(MGL_STAT_COMMITS) - c0, 1);
+
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "drew %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// Leaving a framebuffer after a few draws keeps the work in the command buffer
+// being recorded; the next glFlush sends it all at once
+GPU_TEST(perf, leaving_a_framebuffer_after_a_few_draws_does_not_commit)
+{
+    MGLTestTarget a, b;
+    char log[1024];
+    GLuint p, vao, vbo, c0;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&a, W, H, GL_RGBA8, 0) || !mgl_target_create(&b, W, H, GL_RGBA8, 0))
+        SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    mgl_target_bind(&a);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    mgl_target_bind(&b);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glFinish();
+
+    // 60 draws, fewer than the 64 a switch waits for
+    c0 = stat(MGL_STAT_COMMITS);
+    for (int i = 0; i < 12; i++)
+    {
+        mgl_target_bind(i & 1 ? &b : &a);
+        for (int d = 0; d < 5; d++)
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    CHECK_EQ_UINT(stat(MGL_STAT_COMMITS) - c0, 0);
+
+    glFlush();
+    CHECK_EQ_UINT(stat(MGL_STAT_COMMITS) - c0, 1);
+
+    pixel(&a, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "a drew %d,%d,%d, want green", c[0], c[1], c[2]);
+    pixel(&b, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "b drew %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&a);
+    mgl_target_destroy(&b);
+}
+
+// A frame of 600 draws over 30 passes goes to the GPU in a few command
+// buffers, sent at framebuffer switches once 64 draws have built up
+GPU_TEST(perf, a_frame_of_many_draws_commits_a_few_times)
+{
+    MGLTestTarget a, b;
+    char log[1024];
+    GLuint p, vao, vbo, c0, commits;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&a, W, H, GL_RGBA8, 0) || !mgl_target_create(&b, W, H, GL_RGBA8, 0))
+        SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    mgl_target_bind(&a);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    mgl_target_bind(&b);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glFinish();
+
+    c0 = stat(MGL_STAT_COMMITS);
+    for (int i = 0; i < 30; i++)
+    {
+        mgl_target_bind(i & 1 ? &b : &a);
+        for (int d = 0; d < 20; d++)
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    // with a budget of 64 it is 7: the binds before passes 4, 8, ..., 28
+    commits = stat(MGL_STAT_COMMITS) - c0;
+    CHECK_MSG(commits >= 5 && commits <= 9, "%u commits for 30 passes of 20 draws, want 5 to 9", commits);
+
+    glFinish();
+    pixel(&a, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "a drew %d,%d,%d, want green", c[0], c[1], c[2]);
+    pixel(&b, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "b drew %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&a);
+    mgl_target_destroy(&b);
+}
+
+// Binding another framebuffer and straight back, with nothing drawn on the
+// other, keeps the open pass and sends nothing
+GPU_TEST(perf, binding_away_and_back_without_drawing_keeps_the_pass)
+{
+    MGLTestTarget a, b;
+    char log[1024];
+    GLuint p, vao, vbo, passes, c0;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&a, W, H, GL_RGBA8, 0) || !mgl_target_create(&b, W, H, GL_RGBA8, 0))
+        SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    mgl_target_bind(&a);
+    glFinish();
+
+    passes = stat(MGL_STAT_RENDER_PASSES);
+    c0 = stat(MGL_STAT_COMMITS);
+    for (int i = 0; i < 5; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    mgl_target_bind(&b);
+    mgl_target_bind(&a);
+    for (int i = 0; i < 5; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(stat(MGL_STAT_RENDER_PASSES) - passes, 1);
+    CHECK_EQ_UINT(stat(MGL_STAT_COMMITS) - c0, 0);
+
+    pixel(&a, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "a drew %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&a);
+    mgl_target_destroy(&b);
+}
+
+// A fence rides on the command buffer: it neither ends the pass nor sends it
+GPU_TEST(perf, a_fence_keeps_the_render_pass)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, passes, c0;
+    GLsync s;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glFinish();
+
+    passes = stat(MGL_STAT_RENDER_PASSES);
+    c0 = stat(MGL_STAT_COMMITS);
+    for (int i = 0; i < 5; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    CHECK(s != NULL);
+    for (int i = 0; i < 5; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(stat(MGL_STAT_RENDER_PASSES) - passes, 1);
+    CHECK_EQ_UINT(stat(MGL_STAT_COMMITS) - c0, 0);
+
+    glFlush();
+    CHECK_EQ_UINT(stat(MGL_STAT_COMMITS) - c0, 1);
+
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "drew %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteSync(s);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A fence made with no pass open (a readback into a PBO has just ended it)
+// sends the command buffer at once, so the readback starts on the GPU now
+GPU_TEST(perf, a_fence_after_a_readback_sends_the_command_buffer)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, pbo, c0;
+    GLsync s;
+    GLenum w;
+    unsigned char *px;
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 4, NULL, GL_STREAM_READ);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glFinish();
+
+    c0 = stat(MGL_STAT_COMMITS);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_COMMITS) - c0, 0);
+    s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    CHECK(s != NULL);
+    CHECK_EQ_UINT(stat(MGL_STAT_COMMITS) - c0, 1);
+
+    // already sent: waiting sends nothing more
+    w = glClientWaitSync(s, 0, 1000000000ull);
+    CHECK_MSG(w == GL_ALREADY_SIGNALED || w == GL_CONDITION_SATISFIED, "the fence did not go off: 0x%x", w);
+    CHECK_EQ_UINT(stat(MGL_STAT_COMMITS) - c0, 1);
+
+    px = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, 4, GL_MAP_READ_BIT);
+    CHECK(px != NULL);
+    if (px)
+        CHECK_MSG(IS(px, 0, 1, 0), "read %d,%d,%d, want green", px[0], px[1], px[2]);
+    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteSync(s);
+    glDeleteBuffers(1, &pbo);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// Polling an unsent fence sends it once; later polls send nothing
+GPU_TEST(perf, polling_a_fence_flushes_at_most_once)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, c0;
+    GLsync s;
+    GLenum w = GL_TIMEOUT_EXPIRED;
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glFinish();
+
+    c0 = stat(MGL_STAT_COMMITS);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    CHECK(s != NULL);
+    for (int i = 0; i < 20000 && w == GL_TIMEOUT_EXPIRED; i++)
+    {
+        w = glClientWaitSync(s, 0, 0);
+        if (w == GL_TIMEOUT_EXPIRED)
+            usleep(200);
+    }
+    CHECK_MSG(w == GL_ALREADY_SIGNALED || w == GL_CONDITION_SATISFIED, "the fence did not go off: 0x%x", w);
+    CHECK_EQ_UINT(stat(MGL_STAT_COMMITS) - c0, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteSync(s);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// Polling a fence already sent neither ends the open pass nor sends anything
+GPU_TEST(perf, polling_a_sent_fence_leaves_the_pass_alone)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, passes, c0;
+    GLsync s;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    CHECK(s != NULL);
+    glFlush();
+    for (int i = 0; i < 3; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    passes = stat(MGL_STAT_RENDER_PASSES);
+    c0 = stat(MGL_STAT_COMMITS);
+    for (int i = 0; i < 10; i++)
+    {
+        glClientWaitSync(s, 0, 0);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    CHECK_EQ_UINT(stat(MGL_STAT_RENDER_PASSES) - passes, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_COMMITS) - c0, 0);
+
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "drew %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteSync(s);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// Clears of every kind between draws are drawn into the open pass
+GPU_TEST(perf, a_scissored_clear_between_draws_keeps_the_pass)
+{
+    static const GLfloat blue[4] = { 0, 0, 1, 1 };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, passes, clears;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 1)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glFinish();
+
+    passes = stat(MGL_STAT_RENDER_PASSES);
+    clears = stat(MGL_STAT_CLEAR_PASSES);
+    mgl_target_bind(&t);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    for (int i = 0; i < 5; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, W / 2, H);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearBufferfv(GL_COLOR, 0, blue);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glViewport(0, 0, W / 2, H);
+    for (int i = 0; i < 5; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    glViewport(0, 0, W, H);
+    CHECK_EQ_UINT(stat(MGL_STAT_RENDER_PASSES) - passes, 1);
+    CHECK_EQ_UINT(stat(MGL_STAT_CLEAR_PASSES) - clears, 0);
+
+    pixel(&t, W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "drawn half %d,%d,%d, want green", c[0], c[1], c[2]);
+    pixel(&t, 3 * W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 0, 1), "cleared half %d,%d,%d, want blue", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearColor(0, 0, 0, 0);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A clear that has to open a pass leaves it open for the draws after it
+GPU_TEST(perf, a_clear_on_a_framebuffer_with_no_pass_starts_the_draws_pass)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, passes, clears;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    // drawn on once before, then no pass open on it
+    mgl_target_bind(&t);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFinish();
+
+    passes = stat(MGL_STAT_RENDER_PASSES);
+    clears = stat(MGL_STAT_CLEAR_PASSES);
+    mgl_target_bind(&t);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, W / 2, H);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    glViewport(W / 2, 0, W / 2, H);
+    for (int i = 0; i < 5; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    glViewport(0, 0, W, H);
+    CHECK_EQ_UINT(stat(MGL_STAT_RENDER_PASSES) - passes, 1);
+    CHECK_EQ_UINT(stat(MGL_STAT_CLEAR_PASSES) - clears, 1);
+
+    pixel(&t, W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 0, 1), "cleared half %d,%d,%d, want blue", c[0], c[1], c[2]);
+    pixel(&t, 3 * W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "drawn half %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearColor(0, 0, 0, 0);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A staged buffer write (a GPU copy) between a glClear and the draw after it
+// leaves the clear to the draw's pass
+GPU_TEST(perf, a_clear_before_a_buffer_upload_joins_the_next_pass)
+{
+    static const char *FS_TB =
+        "#version 460 core\n"
+        "uniform samplerBuffer tb;\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = texelFetch(tb, 1024); }\n";
+    enum { SIZE = 64 * 1024 };
+    MGLTestTarget a, b;
+    char log[1024];
+    GLuint p, vao, vbo, buf, tbo, passes, clears, staged;
+    unsigned char *init = calloc(1, SIZE), green[4096], c[4];
+
+    if (!mgl_target_create(&a, W, H, GL_RGBA8, 0) || !mgl_target_create(&b, W, H, GL_RGBA8, 0))
+        SKIP("no target");
+    p = mgl_build_program(VS, FS_TB, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+    for (int i = 0; i < 4096; i += 4)
+    {
+        green[i] = 0; green[i + 1] = 255; green[i + 2] = 0; green[i + 3] = 255;
+    }
+
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_TEXTURE_BUFFER, buf);
+    glBufferData(GL_TEXTURE_BUFFER, SIZE, init, GL_DYNAMIC_DRAW);
+    glGenTextures(1, &tbo);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_BUFFER, tbo);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA8, buf);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glUniform1i(glGetUniformLocation(p, "tb"), 0);
+
+    // the buffer on the GPU, and a draw reading it still pending
+    mgl_target_bind(&a);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFinish();
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    mgl_target_bind(&b);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    mgl_target_bind(&a);
+
+    passes = stat(MGL_STAT_RENDER_PASSES);
+    clears = stat(MGL_STAT_CLEAR_PASSES);
+    staged = stat(MGL_STAT_STAGED_BUFFER_WRITES);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBufferSubData(GL_TEXTURE_BUFFER, 4096, 4096, green);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(stat(MGL_STAT_STAGED_BUFFER_WRITES) - staged, 1);
+    CHECK_EQ_UINT(stat(MGL_STAT_RENDER_PASSES) - passes, 1);
+    CHECK_EQ_UINT(stat(MGL_STAT_CLEAR_PASSES) - clears, 0);
+
+    pixel(&a, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "drew %d,%d,%d, want the written green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    free(init);
+    glClearColor(0, 0, 0, 0);
+    glDeleteTextures(1, &tbo);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&a);
+    mgl_target_destroy(&b);
+}
+
+// An upload into a texture no waiting clear is for leaves the clear to the
+// next draw's pass
+GPU_TEST(perf, a_clear_before_an_unrelated_texture_upload_joins_the_next_pass)
+{
+    static const unsigned char red[4] = { 255, 0, 0, 255 };
+    MGLTestTarget a, b;
+    char log[1024];
+    GLuint p, tp, vao, vbo, tex, passes, clears;
+    unsigned char px[16], c[4];
+
+    if (!mgl_target_create(&a, W, H, GL_RGBA8, 0) || !mgl_target_create(&b, W, H, GL_RGBA8, 0))
+        SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    tp = mgl_build_program(VS, FS_TEX, log, sizeof log);
+    CHECK(p && tp);
+    vao = mgl_fullscreen_quad(&vbo);
+    tex = solidTexture(red);
+    glBindVertexArray(vao);
+
+    // a draw sampling the texture, still pending
+    mgl_target_bind(&b);
+    glUseProgram(tp);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    mgl_target_bind(&a);
+    glUseProgram(p);
+    passes = stat(MGL_STAT_RENDER_PASSES);
+    clears = stat(MGL_STAT_CLEAR_PASSES);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    for (int i = 0; i < 4; i++)
+    {
+        px[i * 4] = 0; px[i * 4 + 1] = 0; px[i * 4 + 2] = 255; px[i * 4 + 3] = 255;
+    }
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glViewport(0, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glViewport(0, 0, W, H);
+    CHECK_EQ_UINT(stat(MGL_STAT_RENDER_PASSES) - passes, 1);
+    CHECK_EQ_UINT(stat(MGL_STAT_CLEAR_PASSES) - clears, 0);
+
+    pixel(&a, W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "drawn half %d,%d,%d, want green", c[0], c[1], c[2]);
+    pixel(&a, 3 * W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 0, 1), "cleared half %d,%d,%d, want blue", c[0], c[1], c[2]);
+    pixel(&b, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 1, 0, 0), "b drew %d,%d,%d before the upload, want red", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearColor(0, 0, 0, 0);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(p);
+    glDeleteProgram(tp);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&a);
+    mgl_target_destroy(&b);
+}
+
+/* ---------- incremental buffer binding ---------- */
+
+static const char *FS_COLOUR =
+    "#version 460 core\n"
+    "uniform vec4 colour;\n"
+    "layout(location = 0) out vec4 frag;\n"
+    "void main() { frag = colour; }\n";
+
+// Draws with nothing changed between them send no buffer slot at all.
+GPU_TEST(perf, same_state_draws_send_no_buffers)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, sets;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_COLOUR, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glUniform4f(glGetUniformLocation(p, "colour"), 0, 1, 0, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    sets = stat(MGL_STAT_BUFFER_SETS);
+    for (int i = 0; i < 20; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(stat(MGL_STAT_BUFFER_SETS) - sets, 0);
+
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "centre %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A uniform written between draws re-sends its own slot and nothing else.
+GPU_TEST(perf, a_uniform_change_sends_only_its_slot)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, sets;
+    GLint loc;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_COLOUR, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    loc = glGetUniformLocation(p, "colour");
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glUniform4f(loc, 1, 1, 1, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    sets = stat(MGL_STAT_BUFFER_SETS);
+    for (int i = 0; i < 10; i++)
+    {
+        glUniform4f(loc, (float)(i & 1), 0, (i == 9) ? 1.0f : 0.0f, 1);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    CHECK_EQ_UINT(stat(MGL_STAT_BUFFER_SETS) - sets, 10);
+
+    // the last colour, (1, 0, 1)
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 1, 0, 1), "centre %d,%d,%d, want magenta", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A new range on the bound uniform buffer moves only the slot's offset.
+GPU_TEST(perf, a_ubo_range_moved_on_one_buffer_sends_only_the_offset)
+{
+    static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, ubo, sets, offsets;
+    GLint align = 0;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_UBO, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &align);
+    if (align < 16) align = 16;
+
+    glGenBuffers(1, &ubo);
+    glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+    glBufferData(GL_UNIFORM_BUFFER, 64 * 1024, NULL, GL_DYNAMIC_DRAW);
+    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof red, red);
+    glBufferSubData(GL_UNIFORM_BUFFER, align, sizeof green, green);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 0, ubo, 0, align);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    sets = stat(MGL_STAT_BUFFER_SETS);
+    offsets = stat(MGL_STAT_BUFFER_OFFSET_SETS);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 0, ubo, align, align);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(stat(MGL_STAT_BUFFER_OFFSET_SETS) - offsets, 1);
+    CHECK_EQ_UINT(stat(MGL_STAT_BUFFER_SETS) - sets, 1);
+
+    pixel(&t, W / 2, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "centre %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteBuffers(1, &ubo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+static GLuint quadVAO(GLuint *vbo, float x0, float x1)
+{
+    const float q[12] = { x0, -1, x1, -1, x1, 1,  x0, -1, x1, 1, x0, 1 };
+    GLuint vao;
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, *vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof q, q, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+    return vao;
+}
+
+// Another vertex array with the same program re-sends its vertex buffer only.
+GPU_TEST(perf, a_vao_switch_with_one_program_sends_only_its_vertex_buffers)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, a, b, va, vb, sets;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    a = quadVAO(&va, -1, 0);
+    b = quadVAO(&vb, 0, 1);
+
+    mgl_target_bind(&t);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(p);
+    glBindVertexArray(a);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindVertexArray(b);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindVertexArray(a);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    sets = stat(MGL_STAT_BUFFER_SETS);
+    glBindVertexArray(b);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(stat(MGL_STAT_BUFFER_SETS) - sets, 1);
+
+    pixel(&t, W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "left %d,%d,%d, want green", c[0], c[1], c[2]);
+    pixel(&t, 3 * W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "right %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &a);
+    glDeleteVertexArrays(1, &b);
+    glDeleteBuffers(1, &va);
+    glDeleteBuffers(1, &vb);
+    mgl_target_destroy(&t);
+}
+
+// A stage with more plain uniforms than it gives slots to reads them through
+// a table. Changing one copies that one into the command buffer's uniform
+// arena and re-sends the table; no new scratch buffer per draw.
+GPU_TEST(perf, a_plain_uniform_table_change_takes_one_arena_chunk)
+{
+    enum { N = 17 };
+    char fs[4096], log[2048] = "";
+    size_t at = 0;
+    MGLTestTarget t;
+    GLuint p, vao, vbo, chunks, sets;
+    GLint loc[N];
+    float val[N];
+    unsigned char c[4];
+
+    at += (size_t)snprintf(fs + at, sizeof fs - at, "#version 460 core\nlayout(location = 0) out vec4 frag;\n");
+    for (int i = 0; i < N; i++)
+        at += (size_t)snprintf(fs + at, sizeof fs - at, "uniform float u%d;\n", i);
+    at += (size_t)snprintf(fs + at, sizeof fs - at, "void main() {\n    float s = 0.0;\n");
+    for (int i = 0; i < N; i++)
+        at += (size_t)snprintf(fs + at, sizeof fs - at, "    s += u%d;\n", i);
+    at += (size_t)snprintf(fs + at, sizeof fs - at, "    frag = vec4(s / %d.0, 0.0, 0.0, 1.0);\n}\n", N);
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, fs, log, sizeof log);
+    CHECK_MSG(p != 0, "did not build: %s", log);
+    if (!p) { mgl_target_destroy(&t); return; }
+    vao = mgl_fullscreen_quad(&vbo);
+
+    glUseProgram(p);
+    for (int i = 0; i < N; i++)
+    {
+        char name[8];
+
+        snprintf(name, sizeof name, "u%d", i);
+        loc[i] = glGetUniformLocation(p, name);
+        // a value the loop below never writes, so every write there is a change
+        val[i] = 0.9f;
+        glUniform1f(loc[i], val[i]);
+    }
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFinish();
+    // a new command buffer and encoder: every slot is sent once here
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    chunks = stat(MGL_STAT_UNIFORM_CHUNKS);
+    sets = stat(MGL_STAT_BUFFER_SETS);
+    for (int k = 0; k < 50; k++)
+    {
+        val[k % N] = (float)(k % 5) * 0.25f;
+        glUniform1f(loc[k % N], val[k % N]);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    CHECK_EQ_UINT(stat(MGL_STAT_UNIFORM_CHUNKS) - chunks, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_BUFFER_SETS) - sets, 50);
+
+    {
+        float sum = 0;
+        int want;
+
+        for (int i = 0; i < N; i++)
+            sum += val[i];
+        want = (int)(sum / N * 255.0f + 0.5f);
+        pixel(&t, W / 2, H / 2, c);
+        CHECK_MSG(abs((int)c[0] - want) <= 2, "red %d, want %d", c[0], want);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// Switching vertex arrays under one program re-maps only the attributes;
+// another program re-maps everything.
+GPU_TEST(perf, a_vao_switch_does_not_remap_uniforms)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, q, a, b, va, vb, remaps;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_COLOUR, log, sizeof log);
+    q = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p && q);
+    a = quadVAO(&va, -1, 0);
+    b = quadVAO(&vb, 0, 1);
+
+    mgl_target_bind(&t);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(p);
+    glUniform4f(glGetUniformLocation(p, "colour"), 1, 0, 0, 1);
+    glBindVertexArray(a);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindVertexArray(b);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    remaps = stat(MGL_STAT_UNIFORM_REMAPS);
+    glBindVertexArray(a);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindVertexArray(b);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindVertexArray(a);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(stat(MGL_STAT_UNIFORM_REMAPS) - remaps, 0);
+
+    pixel(&t, W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 1, 0, 0), "left %d,%d,%d, want red", c[0], c[1], c[2]);
+    pixel(&t, 3 * W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 1, 0, 0), "right %d,%d,%d, want red", c[0], c[1], c[2]);
+
+    remaps = stat(MGL_STAT_UNIFORM_REMAPS);
+    glUseProgram(q);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(stat(MGL_STAT_UNIFORM_REMAPS) - remaps, 1);
+    pixel(&t, W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "left %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteProgram(q);
+    glDeleteVertexArrays(1, &a);
+    glDeleteVertexArrays(1, &b);
+    glDeleteBuffers(1, &va);
+    glDeleteBuffers(1, &vb);
+    mgl_target_destroy(&t);
+}
+
+// Rewriting all of a buffer the GPU still reads swaps its Metal storage; the
+// stage maps hold the GL buffer, so nothing is re-mapped and only the one slot
+// is sent again.
+GPU_TEST(perf, a_busy_buffer_rewrite_rebinds_one_slot_and_remaps_nothing)
+{
+    enum { SIZE = 64 * 1024 };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, ubo, remaps, sets;
+    float *data = calloc(SIZE / sizeof(float), sizeof(float));
+    unsigned char c[4];
+
+    if (!data) SKIP("no memory");
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) { free(data); SKIP("no target"); }
+    p = mgl_build_program(VS, FS_UBO, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    data[0] = 1; data[3] = 1;
+    glGenBuffers(1, &ubo);
+    glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+    glBufferData(GL_UNIFORM_BUFFER, SIZE, data, GL_DYNAMIC_DRAW);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 0, ubo, 0, 16);
+
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glViewport(0, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    remaps = stat(MGL_STAT_UNIFORM_REMAPS);
+    sets = stat(MGL_STAT_BUFFER_SETS);
+    data[0] = 0; data[1] = 1;
+    glBufferSubData(GL_UNIFORM_BUFFER, 0, SIZE, data);
+    glViewport(W / 2, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glViewport(0, 0, W, H);
+    CHECK_EQ_UINT(stat(MGL_STAT_UNIFORM_REMAPS) - remaps, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_BUFFER_SETS) - sets, 1);
+
+    pixel(&t, W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 1, 0, 0), "first draw %d,%d,%d, want red", c[0], c[1], c[2]);
+    pixel(&t, 3 * W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "second draw %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    free(data);
+    glDeleteProgram(p);
+    glDeleteBuffers(1, &ubo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+/* ---------- glCopyBufferSubData out of a pending staged write ---------- */
+
+// A copy whose CPU path would wait (its source has a staged write pending)
+// is done by a GPU blit in command order instead.
+
+// src: a 1 MiB uniform buffer, red at 256, bound at [256, 272) for FS_UBO,
+// with exact busy ranges. Needs the program, vertex array and target bound.
+static GLuint copySource(void)
+{
+    static const float red[4] = { 1, 0, 0, 1 };
+    GLuint src;
+
+    glGenBuffers(1, &src);
+    glBindBuffer(GL_UNIFORM_BUFFER, src);
+    glBufferStorage(GL_UNIFORM_BUFFER, 1 << 20, NULL, GL_DYNAMIC_STORAGE_BIT);
+    glBufferSubData(GL_UNIFORM_BUFFER, 256, sizeof red, red);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 0, src, 256, 16);
+    primeTracking(GL_UNIFORM_BUFFER);
+    return src;
+}
+
+// a draw reads [at, at + 16) of src, then size bytes of data are written there
+static void stageInto(GLuint src, GLintptr at, const void *data, GLsizeiptr size)
+{
+    GLuint staged = stat(MGL_STAT_STAGED_BUFFER_WRITES);
+
+    glBindBufferRange(GL_UNIFORM_BUFFER, 0, src, at, 16);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindBuffer(GL_UNIFORM_BUFFER, src);
+    glBufferSubData(GL_UNIFORM_BUFFER, at, size, data);
+    CHECK_MSG(stat(MGL_STAT_STAGED_BUFFER_WRITES) - staged == 1, "the write at %d was not staged", (int)at);
+}
+
+GPU_TEST(perf, copies_out_of_staged_writes_do_not_wait)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, src, dst, waits;
+    unsigned char pattern[256], got[2048];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_UBO, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+
+    src = copySource();
+    glGenBuffers(1, &dst);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, dst);
+    glBufferData(GL_COPY_WRITE_BUFFER, 64 * 1024, NULL, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_COPY_READ_BUFFER, src);
+
+    waits = stat(MGL_STAT_GPU_WAITS);
+    for (int i = 0; i < 8; i++)
+    {
+        memset(pattern, 0x11 * (i + 1), sizeof pattern);
+        stageInto(src, 256 + i * 4096, pattern, sizeof pattern);
+
+        if (i & 1)
+            glCopyNamedBufferSubData(src, dst, 256 + i * 4096, i * 256, 256);
+        else
+            glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 256 + i * 4096, i * 256, 256);
+    }
+    CHECK_EQ_UINT(stat(MGL_STAT_GPU_WAITS) - waits, 0);
+
+    waits = stat(MGL_STAT_GPU_WAITS);
+    glGetBufferSubData(GL_COPY_WRITE_BUFFER, 0, sizeof got, got);
+    CHECK_EQ_UINT(stat(MGL_STAT_GPU_WAITS) - waits, 1);
+    for (int i = 0; i < 8; i++)
+    {
+        int bad = 0;
+
+        for (int k = 0; k < 256; k++)
+            bad += got[i * 256 + k] != (unsigned char)(0x11 * (i + 1));
+        CHECK_MSG(bad == 0, "block %d has %d wrong bytes (first 0x%02x)", i, bad, got[i * 256]);
+    }
+
+    waits = stat(MGL_STAT_GPU_WAITS);
+    glGetBufferSubData(GL_COPY_WRITE_BUFFER, 0, sizeof got, got);
+    CHECK_EQ_UINT(stat(MGL_STAT_GPU_WAITS) - waits, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteBuffers(1, &dst);
+    glDeleteBuffers(1, &src);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+GPU_TEST(perf, a_draw_before_a_gpu_copy_still_reads_the_old_destination)
+{
+    static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, src, dst, waits, passes, commits;
+    unsigned char *zeros = calloc(1, 64 * 1024), c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_UBO, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+
+    // the source's green is still a pending staged write
+    src = copySource();
+    stageInto(src, 256, green, sizeof green);
+
+    glGenBuffers(1, &dst);
+    glBindBuffer(GL_UNIFORM_BUFFER, dst);
+    glBufferData(GL_UNIFORM_BUFFER, 64 * 1024, zeros, GL_DYNAMIC_DRAW);
+    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof red, red);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 0, dst, 0, 16);
+    glBindBuffer(GL_COPY_READ_BUFFER, src);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, dst);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    waits = stat(MGL_STAT_GPU_WAITS);
+    passes = stat(MGL_STAT_RENDER_PASSES);
+    commits = stat(MGL_STAT_COMMITS);
+
+    glViewport(0, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 256, 0, 16);
+    glViewport(W / 2, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    CHECK_EQ_UINT(stat(MGL_STAT_GPU_WAITS) - waits, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_RENDER_PASSES) - passes, 2);
+    CHECK_EQ_UINT(stat(MGL_STAT_COMMITS) - commits, 0);
+
+    pixel(&t, W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 1, 0, 0), "the draw before the copy gave %d,%d,%d, want red", c[0], c[1], c[2]);
+    pixel(&t, 3 * W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "the draw after the copy gave %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    free(zeros);
+    glViewport(0, 0, W, H);
+    glDeleteBuffers(1, &dst);
+    glDeleteBuffers(1, &src);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+GPU_TEST(perf, a_clear_before_a_gpu_copy_joins_the_next_pass)
+{
+    static const float green[4] = { 0, 1, 0, 1 };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, src, dst, waits, clears;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_UBO, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+
+    src = copySource();
+    stageInto(src, 256, green, sizeof green);
+
+    glGenBuffers(1, &dst);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, dst);
+    glBufferData(GL_COPY_WRITE_BUFFER, 64 * 1024, NULL, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_COPY_READ_BUFFER, src);
+
+    waits = stat(MGL_STAT_GPU_WAITS);
+    clears = stat(MGL_STAT_CLEAR_PASSES);
+
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 256, 0, 16);
+    glViewport(0, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    CHECK_EQ_UINT(stat(MGL_STAT_GPU_WAITS) - waits, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_CLEAR_PASSES) - clears, 0);
+
+    pixel(&t, W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 1, 0), "the draw gave %d,%d,%d, want green", c[0], c[1], c[2]);
+    pixel(&t, 3 * W / 4, H / 2, c);
+    CHECK_MSG(IS(c, 0, 0, 1), "outside the draw %d,%d,%d, want the cleared blue", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glClearColor(0, 0, 0, 0);
+    glViewport(0, 0, W, H);
+    glDeleteBuffers(1, &dst);
+    glDeleteBuffers(1, &src);
     glDeleteProgram(p);
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);

@@ -17,9 +17,15 @@
  * MGL
  *
  * gl_CullDistance throws away a whole primitive when every one of its vertices
- * agrees. Metal clips, it does not cull, so MGL runs the vertex stage once to
- * record the distances, picks the surviving primitives in a compute pass, and
- * draws those by index.
+ * agrees. Metal clips, it does not cull. A geometry stage is where MGL already
+ * applies the distances: its compute pass drops a culled primitive before the
+ * draw. So a program whose vertex stage writes them draws through a copy of
+ * itself with a pass-through geometry stage added, made at its first culled
+ * draw of each primitive class.
+ *
+ * Through that path the vertex stage runs once per vertex the draw names, per
+ * instance, and its outputs are what is drawn; restarts, instances, base
+ * instances and divisors are the geometry path's to handle.
  */
 
 #include <ctype.h>
@@ -28,43 +34,8 @@
 #include <string.h>
 
 #include "glm_context.h"
+#include "compat.h"
 #include "mgl_log.h"
-
-typedef struct {
-    char *s;
-    size_t len;
-    size_t cap;
-} Buf;
-
-static bool bufAddN(Buf *b, const char *s, size_t n)
-{
-    if (b->len + n + 1 > b->cap)
-    {
-        size_t cap = b->cap ? b->cap : 2048;
-
-        while (cap < b->len + n + 1)
-            cap *= 2;
-
-        char *p = (char *)realloc(b->s, cap);
-
-        if (p == NULL)
-            return false;
-
-        b->s = p;
-        b->cap = cap;
-    }
-
-    memcpy(b->s + b->len, s, n);
-    b->len += n;
-    b->s[b->len] = 0;
-
-    return true;
-}
-
-static bool bufAdd(Buf *b, const char *s)
-{
-    return bufAddN(b, s, strlen(s));
-}
 
 static bool identChar(char c)
 {
@@ -105,7 +76,6 @@ static bool isDeclaration(const char *src, size_t at)
 
 // How many cull distances the shader uses: the size it redeclared the array
 // with, or one past the highest constant index it writes.
-static bool cull_was_declared;
 
 GLint mglCullDistanceSize(const char *src)
 {
@@ -150,8 +120,6 @@ GLint mglCullDistanceSize(const char *src)
         }
     }
 
-    cull_was_declared = declared > 0;
-
     GLint best = declared ? declared : by_index;
 
     // a dynamic index says nothing about the size, so the array has to be
@@ -165,197 +133,78 @@ GLint mglCullDistanceSize(const char *src)
     return best;
 }
 
-// std430 blocks need GLSL 4.30 and gl_CullDistance needs 4.50, so the capture
-// shader is raised to 4.50 whatever the application wrote.
-static bool addRaisedVersion(Buf *out, const char *src, const char **body_start)
+// The geometry stage's input for a draw mode, as mglCullGeometry numbers it;
+// -1 for one no vertex stage alone may draw
+static int inputFor(GLenum mode)
 {
-    const char *at = strstr(src, "#version");
-    const char *nl;
-    int version = 110;
-
-    *body_start = src;
-
-    if (at == NULL)
-        return bufAdd(out, "#version 450 core\n");
-
-    sscanf(at, "#version %d", &version);
-    nl = strchr(at, '\n');
-
-    if (nl == NULL)
-        return false;
-
-    if (!bufAddN(out, src, (size_t)(at - src)))
-        return false;
-
-    *body_start = nl + 1;
-
-    if (version >= 450)
-        return bufAddN(out, at, (size_t)(nl - at) + 1);
-
-    return bufAdd(out, "#version 450 core\n");
+    switch (mode)
+    {
+        case GL_POINTS:                                         return 0;
+        case GL_LINES: case GL_LINE_STRIP: case GL_LINE_LOOP:   return 1;
+        case GL_TRIANGLES: case GL_TRIANGLE_STRIP: case GL_TRIANGLE_FAN: return 2;
+        case GL_LINES_ADJACENCY: case GL_LINE_STRIP_ADJACENCY:  return 3;
+        case GL_TRIANGLES_ADJACENCY: case GL_TRIANGLE_STRIP_ADJACENCY: return 4;
+        default:                                                return -1;
+    }
 }
 
-// The vertex shader keeps its job and gains one more: writing the cull
-// distances where the compute pass can read them.
-static char *buildCapture(const char *vs_src, GLint n, bool declared)
+void mglCullTwinEnter(GLMContext ctx, GLenum mode, MglCullDraw *cd)
 {
-    Buf out = {0};
-    const char *p = vs_src;
-    const char *main_at = NULL;
-    char decl[512];
+    Program *p = STATE(program);
+    int input = inputFor(mode);
 
-    for (size_t i = 0; vs_src[i]; i++)
-    {
-        if (wordAt(vs_src, i, "main"))
-        {
-            size_t k = skipSpace(vs_src, i + 4);
+    cd->was = NULL;
 
-            if (vs_src[k] == '(')
-            {
-                main_at = vs_src + i;
-                break;
-            }
-        }
-    }
-
-    if (main_at == NULL)
-        return NULL;
-
-    if (!addRaisedVersion(&out, vs_src, &p))
-        goto fail;
-
-    if (!bufAddN(&out, p, (size_t)(main_at - p)) ||
-        !bufAdd(&out, "mglVsBody") ||
-        !bufAdd(&out, main_at + 4))
-        goto fail;
-
-    // a variable index needs a sized array, and an application that left the
-    // size implicit has not given us one
-    if (!declared)
-    {
-        char redecl[128];
-
-        snprintf(redecl, sizeof(redecl), "\nout float gl_CullDistance[%d];\n", n);
-
-        if (!bufAdd(&out, redecl))
-            goto fail;
-    }
-
-    snprintf(decl, sizeof(decl),
-             "\nlayout(std430, binding = %d) buffer MglCullB { float mglCullOut[]; };\n"
-             "void main()\n"
-             "{\n"
-             "  for (int i = 0; i < %d; i++) gl_CullDistance[i] = 1.0;\n"
-             "  mglVsBody();\n"
-             "  for (int i = 0; i < %d; i++) mglCullOut[gl_VertexID * %d + i] = gl_CullDistance[i];\n"
-             "}\n",
-             MGL_CULL_FIRST_BINDING, n, n, n);
-
-    if (!bufAdd(&out, decl))
-        goto fail;
-
-    return out.s;
-
-fail:
-    free(out.s);
-
-    return NULL;
-}
-
-// One thread per primitive. A primitive survives unless some cull distance is
-// negative at every one of its vertices.
-static char *buildKernel(GLint n)
-{
-    Buf out = {0};
-    char src[4096];
-
-    snprintf(src, sizeof(src),
-        "#version 430 core\n"
-        "layout(local_size_x = 64) in;\n"
-        "layout(std430, binding = %d) readonly buffer MglCullB { float mglCull[]; };\n"
-        "layout(std430, binding = %d) readonly buffer MglCullSrcB { uint mglSrcIdx[]; };\n"
-        "layout(std430, binding = %d) writeonly buffer MglCullIdxB { uint mglOutIdx[]; };\n"
-        "layout(std430, binding = %d) buffer MglCullArgB { uint mglArgs[]; };\n"
-        "layout(std430, binding = %d) readonly buffer MglCullCfgB { int mglCfg[8]; };\n"
-        "\n"
-        "// 0 primitives, 1 vertices each, 2 indexed, 3 first, 4 topology, 5 count\n"
-        "void main()\n"
-        "{\n"
-        "  int prims = mglCfg[0];\n"
-        "  int p = int(gl_GlobalInvocationID.x);\n"
-        "  if (p >= prims) return;\n"
-        "  int vpp = mglCfg[1];\n"
-        "  int indexed = mglCfg[2];\n"
-        "  int first = mglCfg[3];\n"
-        "  int topo = mglCfg[4];\n"
-        "  int total = mglCfg[5];\n"
-        "  int slot[3];\n"
-        "  if (topo == 0) { for (int v = 0; v < vpp; v++) slot[v] = p * vpp + v; }\n"
-        "  else if (topo == 1) {\n"
-        "    for (int v = 0; v < vpp; v++) slot[v] = p + v;\n"
-        "    // a strip alternates winding, and the index list has to keep it\n"
-        "    if (vpp == 3 && (p & 1) != 0) { int t = slot[0]; slot[0] = slot[1]; slot[1] = t; }\n"
-        "  }\n"
-        "  else if (topo == 2) { slot[0] = 0; slot[1] = p + 1; slot[2] = p + 2; }\n"
-        "  else { slot[0] = p; slot[1] = (p + 1) %% total; }\n"
-        "  uint idx[3];\n"
-        "  for (int v = 0; v < vpp; v++)\n"
-        "    idx[v] = (indexed != 0) ? mglSrcIdx[slot[v]] : uint(first + slot[v]);\n"
-        "  for (int c = 0; c < %d; c++)\n"
-        "  {\n"
-        "    bool all_negative = true;\n"
-        "    for (int v = 0; v < vpp; v++)\n"
-        "      if (mglCull[int(idx[v]) * %d + c] >= 0.0) { all_negative = false; break; }\n"
-        "    if (all_negative) return;\n"
-        "  }\n"
-        "  uint at = atomicAdd(mglArgs[0], uint(vpp));\n"
-        "  for (int v = 0; v < vpp; v++) mglOutIdx[int(at) + v] = idx[v];\n"
-        "}\n",
-        MGL_CULL_FIRST_BINDING, MGL_CULL_FIRST_BINDING + 1, MGL_CULL_FIRST_BINDING + 2,
-        MGL_CULL_FIRST_BINDING + 3, MGL_CULL_FIRST_BINDING + 4, n, n);
-
-    if (!bufAdd(&out, src))
-    {
-        free(out.s);
-        return NULL;
-    }
-
-    return out.s;
-}
-
-bool mglBuildCullShaders(const char *vs_src, CullInfo *ci)
-{
-    GLint n = mglCullDistanceSize(vs_src);
-
-    mglFreeCullInfo(ci);
-
-    if (n <= 0)
-        return false;
-
-    ci->count = n;
-    ci->capture_src = buildCapture(vs_src, n, cull_was_declared);
-    ci->kernel_src = buildKernel(n);
-
-    if (ci->capture_src == NULL || ci->kernel_src == NULL)
-    {
-        mglFreeCullInfo(ci);
-        return false;
-    }
-
-    ci->cap_out_slot = -1;
-    ci->k_cull_slot = ci->k_src_slot = ci->k_out_slot = -1;
-    ci->k_arg_slot = ci->k_cfg_slot = -1;
-
-    return true;
-}
-
-void mglFreeCullInfo(CullInfo *ci)
-{
-    if (ci == NULL)
+    if (!mglProgramCulls(p) || !p->executable || p->stage_src[_VERTEX_SHADER] == NULL || input < 0)
         return;
 
-    free(ci->capture_src);
-    free(ci->kernel_src);
+    GLenum err = STATE(error);
 
-    memset(ci, 0, sizeof(*ci));
+    ctx->error_suppress++;
+
+    if (p->cull_twin_serial[input] != p->link_serial)
+    {
+        const char *fs = p->stage_src[_FRAGMENT_SHADER];
+        char *gs = mglCullGeometry(p->stage_src[_VERTEX_SHADER], input, fs && strstr(fs, "gl_PrimitiveID"));
+
+        mglDropGeometryTwin(ctx, &p->cull_twin[input], &p->cull_twin_serial[input]);
+        p->cull_twin[input] = gs ? mglMakeGeometryTwin(ctx, p, gs) : NULL;
+        p->cull_twin_serial[input] = p->link_serial;
+
+        if (p->cull_twin[input] == NULL)
+            MGL_ERR("MGL Error: program %u's cull distances could not be applied; it draws unculled\n", p->name);
+    }
+
+    Program *twin = p->cull_twin[input];
+
+    if (twin)
+    {
+        mglCopyProgramState(ctx, p, twin);
+#ifdef MGL_COMPAT_CONTEXTS
+        if (ctx->compat)
+            mglCompatWriteBuiltins(ctx, twin);
+#endif
+        cd->was = p;
+        STATE(program) = twin;
+        STATE(dirty_bits) |= DIRTY_PROGRAM;
+    }
+
+    ctx->error_suppress--;
+    STATE(error) = err;
+}
+
+void mglCullTwinLeave(GLMContext ctx, MglCullDraw *cd)
+{
+    if (cd->was == NULL)
+        return;
+
+    STATE(program) = cd->was;
+    STATE(dirty_bits) |= DIRTY_PROGRAM;
+    cd->was = NULL;
+}
+
+void mglDropCullTwins(GLMContext ctx, Program *p)
+{
+    for (int i = 0; i < 5; i++)
+        mglDropGeometryTwin(ctx, &p->cull_twin[i], &p->cull_twin_serial[i]);
 }

@@ -31,7 +31,25 @@
 
 #include "pixel_utils.h"
 #include "glm_context.h"
+#include "buffers.h"
 #include "mgl_log.h"
+
+static void clearMask(GLMContext ctx, GLbitfield mask)
+{
+    // clears still waiting on this framebuffer add up
+    if (ctx->state.clear_framebuffer == ctx->state.framebuffer)
+        ctx->state.clear_bitmask |= mask;
+    else
+        ctx->state.clear_bitmask = mask;
+    ctx->state.clear_framebuffer = ctx->state.framebuffer;
+
+    // The renderer clears now, or keeps the values for the next pass to load
+    // with (type 1). DIRTY_STATE makes it open a pass when nothing else draws.
+    ctx->state.dirty_bits |= DIRTY_STATE;
+
+    if (ctx->mtl_funcs.mtlClearBuffer)
+        ctx->mtl_funcs.mtlClearBuffer(ctx, 1, mask);
+}
 
 void mglClear(GLMContext ctx, GLbitfield mask)
 {
@@ -63,22 +81,16 @@ void mglClear(GLMContext ctx, GLbitfield mask)
 
     mask &= GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
 
+    // the window's draw buffer GL_NONE: no colour buffer is cleared (17.4.3)
+    if (ctx->state.framebuffer == NULL && STATE(default_draw_buffer) == GL_NONE)
+        mask &= ~GL_COLOR_BUFFER_BIT;
+
     if (!mglDrawFramebufferComplete(ctx) || mglConditionalRenderSkips(ctx) || ctx->state.caps.rasterizer_discard)
         return;
 
-    // clears still waiting on this framebuffer add up
-    if (ctx->state.clear_framebuffer == ctx->state.framebuffer)
-        ctx->state.clear_bitmask |= mask;
-    else
-        ctx->state.clear_bitmask = mask;
-    ctx->state.clear_framebuffer = ctx->state.framebuffer;
-
-    // The renderer clears now, or keeps the values for the next pass to load
-    // with (type 1). DIRTY_STATE makes it open a pass when nothing else draws.
-    ctx->state.dirty_bits |= DIRTY_STATE;
-
-    if (ctx->mtl_funcs.mtlClearBuffer)
-        ctx->mtl_funcs.mtlClearBuffer(ctx, 1, mask);
+    // under GL_LEFT or GL_FRONT_AND_BACK the window's pass has both of its
+    // colour buffers, and clears them together
+    clearMask(ctx, mask);
 }
 
 void mglClearColor(GLMContext ctx, GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha)
@@ -105,41 +117,74 @@ void mglClearDepth(GLMContext ctx, GLdouble depth)
     ctx->state.dirty_bits |= DIRTY_STATE;
 }
 
+static GLfloat clamp01(GLfloat d)
+{
+    return d < 0.0f ? 0.0f : d > 1.0f ? 1.0f : d;
+}
+
+// glClearBuffer* depth is clamped like ClearDepth for a fixed-point depth
+// buffer and taken as given for a floating-point one (GL 4.6 17.4.3.1)
+static GLfloat clearBufferDepth(Framebuffer *fbo, GLfloat d)
+{
+    const FBOAttachment *a = &fbo->depth;
+    GLenum f = 0;
+
+    if (a->textarget == GL_RENDERBUFFER)
+        f = a->buf.rbo && a->buf.rbo->tex ? a->buf.rbo->tex->internalformat : 0;
+    else if (a->buf.tex)
+        f = a->buf.tex->internalformat;
+
+    return f == GL_DEPTH_COMPONENT32F || f == GL_DEPTH32F_STENCIL8 ? d : clamp01(d);
+}
+
 // The window's framebuffer has no Framebuffer object behind it, so a
-// glClearBuffer* aimed at it goes the same way glClear does.
+// glClearBuffer* aimed at it goes the same way glClear does. The renderer
+// takes its values from the glClear* state and uses them before returning
+// (a glClearBuffer is never deferred), so they are lent to it and put back:
+// glClearBuffer* leaves that state alone (GL 4.6 17.4.3.1).
 static bool clearDefaultFramebuffer(GLMContext ctx, GLenum buffer, GLint drawbuffer, const GLfloat *value)
 {
+    GLfloat colour[4];
+    GLdouble depth = ctx->state.var.depth_clear_value;
+    GLint stencil = ctx->state.var.stencil_clear_value;
     GLbitfield mask;
 
     switch (buffer) {
         case GL_COLOR:
             ERROR_CHECK_RETURN_VALUE(drawbuffer == 0, GL_INVALID_VALUE, false);
-            ctx->state.color_clear_value[0] = value[0];
-            ctx->state.color_clear_value[1] = value[1];
-            ctx->state.color_clear_value[2] = value[2];
-            ctx->state.color_clear_value[3] = value[3];
+            // draw buffer 0 is GL_NONE: nothing to clear
+            if (STATE(default_draw_buffer) == GL_NONE)
+                return true;
             mask = GL_COLOR_BUFFER_BIT;
             break;
-
         case GL_DEPTH:
-            ctx->state.var.depth_clear_value = value[0];
             mask = GL_DEPTH_BUFFER_BIT;
             break;
-
         case GL_STENCIL:
-            ctx->state.var.stencil_clear_value = (GLint)value[0];
             mask = GL_STENCIL_BUFFER_BIT;
             break;
-
         case GL_DEPTH_STENCIL:
-            ctx->state.var.depth_clear_value = value[0];
-            ctx->state.var.stencil_clear_value = (GLint)value[1];
             mask = GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
             break;
-
         default:
             ERROR_RETURN_VALUE(GL_INVALID_ENUM, false);
     }
+
+    // a glClear still waiting on another framebuffer (a DSA call swapped this
+    // one in) is that framebuffer's, and goes there first
+    if (ctx->state.clear_bitmask && ctx->state.clear_framebuffer != ctx->state.framebuffer)
+        mglApplyClearsFor(ctx, ctx->state.clear_framebuffer);
+
+    memcpy(colour, ctx->state.color_clear_value, sizeof colour);
+
+    if (buffer == GL_COLOR)
+        memcpy(ctx->state.color_clear_value, value, sizeof colour);
+    if (mask & GL_DEPTH_BUFFER_BIT)
+        ctx->state.var.depth_clear_value = clamp01(value[0]);
+    if (buffer == GL_STENCIL)
+        ctx->state.var.stencil_clear_value = (GLint)value[0];
+    else if (buffer == GL_DEPTH_STENCIL)
+        ctx->state.var.stencil_clear_value = (GLint)value[1];
 
     ctx->state.clear_bitmask = mask;
     ctx->state.clear_framebuffer = ctx->state.framebuffer;
@@ -147,6 +192,10 @@ static bool clearDefaultFramebuffer(GLMContext ctx, GLenum buffer, GLint drawbuf
 
     if (ctx->mtl_funcs.mtlClearBuffer)
         ctx->mtl_funcs.mtlClearBuffer(ctx, 0, mask);
+
+    memcpy(ctx->state.color_clear_value, colour, sizeof colour);
+    ctx->state.var.depth_clear_value = depth;
+    ctx->state.var.stencil_clear_value = stencil;
 
     return true;
 }
@@ -206,7 +255,7 @@ void mglClearBufferfv(GLMContext ctx, GLenum buffer, GLint drawbuffer, const GLf
             ERROR_CHECK_RETURN(drawbuffer == 0, GL_INVALID_VALUE);
             fboa = &fbo->depth;
             fboa->clear_bitmask |= GL_DEPTH_BUFFER_BIT;
-            fboa->clear_color[0] = value[0];
+            fboa->clear_color[0] = clearBufferDepth(fbo, value[0]);
             break;
         // stencil is cleared through the integer and depth-stencil forms only
         default:
@@ -244,7 +293,7 @@ void mglClearBufferfi(GLMContext ctx, GLenum buffer, GLint drawbuffer, GLfloat d
 
     fboa = &fbo->depth;
     fboa->clear_bitmask |= GL_DEPTH_BUFFER_BIT;
-    fboa->clear_color[0] = depth;
+    fboa->clear_color[0] = clearBufferDepth(fbo, depth);
 
     fboa = &fbo->stencil;
     fboa->clear_bitmask |= GL_STENCIL_BUFFER_BIT;
@@ -287,6 +336,22 @@ static bool drawBufferKnown(GLenum b)
 
     // GL names 32 colour attachments whatever this implementation offers
     return b >= GL_COLOR_ATTACHMENT0 && b <= GL_COLOR_ATTACHMENT0 + 31;
+}
+
+// Whether the window has the colour buffer b names (GL 4.6 17.4.1, table
+// 17.4): it is mono, so no right buffers, and a single-buffered one has no
+// back buffers. GL_NONE and the names covering a front buffer always exist.
+static bool defaultHasBuffer(GLMContext ctx, GLenum b)
+{
+    switch (b)
+    {
+        case GL_FRONT_RIGHT: case GL_BACK_RIGHT: case GL_RIGHT:
+            return false;
+        case GL_BACK: case GL_BACK_LEFT:
+            return !ctx->present_on_flush;
+    }
+
+    return !(b >= GL_COLOR_ATTACHMENT0 && b <= GL_COLOR_ATTACHMENT0 + 31);
 }
 
 static bool drawBufferIsAttachment(GLMContext ctx, GLenum b)
@@ -333,11 +398,10 @@ void mglDrawBuffers(GLMContext ctx, GLsizei n, const GLenum *bufs)
         }
         else
         {
-            ERROR_CHECK_RETURN(!(b >= GL_COLOR_ATTACHMENT0 && b <= GL_COLOR_ATTACHMENT0 + 31),
-                               GL_INVALID_OPERATION);
-
-            // BACK stands for both back buffers, so it only works on its own
+            // BACK stands for both back buffers, so it only works on its own;
+            // a single-buffered context takes it as the left buffer (17.4.1)
             ERROR_CHECK_RETURN(b != GL_BACK || n == 1, GL_INVALID_OPERATION);
+            ERROR_CHECK_RETURN(b == GL_BACK || defaultHasBuffer(ctx, b), GL_INVALID_OPERATION);
         }
     }
 
@@ -355,6 +419,9 @@ void mglDrawBuffers(GLMContext ctx, GLsizei n, const GLenum *bufs)
     }
     else
     {
+        // the window's pass is made for one of its buffers
+        if (STATE(default_draw_buffer) != first)
+            STATE(dirty_bits) |= DIRTY_FBO;
         STATE(default_draw_buffer) = first;
     }
 
@@ -384,9 +451,10 @@ void mglDrawBuffer(GLMContext ctx, GLenum buf)
     }
     else
     {
-        ERROR_CHECK_RETURN(!(buf >= GL_COLOR_ATTACHMENT0 && buf <= GL_COLOR_ATTACHMENT0 + 31),
-                           GL_INVALID_OPERATION);
+        ERROR_CHECK_RETURN(defaultHasBuffer(ctx, buf), GL_INVALID_OPERATION);
 
+        if (STATE(default_draw_buffer) != buf)
+            STATE(dirty_bits) |= DIRTY_FBO;
         STATE(default_draw_buffer) = buf;
     }
 
@@ -430,10 +498,9 @@ void mglReadBuffer(GLMContext ctx, GLenum buf)
     }
     else
     {
-        // the window has no attachments and no right eye
-        ERROR_CHECK_RETURN(!attachment, GL_INVALID_OPERATION);
-        ERROR_CHECK_RETURN(buf != GL_FRONT_RIGHT && buf != GL_BACK_RIGHT && buf != GL_RIGHT,
-                           GL_INVALID_OPERATION);
+        // the window has no attachments, no right eye, and no back buffer
+        // when single-buffered
+        ERROR_CHECK_RETURN(defaultHasBuffer(ctx, buf), GL_INVALID_OPERATION);
     }
 
     if (fbo)
@@ -852,12 +919,61 @@ void mglReadPixels(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei heig
     // the renderer converts straight into the caller's buffer
     pixels = (GLubyte *)pixels + mglPixelStoreSkipBytes2D(&ctx->state.pack, pixel_size, pitch);
 
-    ctx->mtl_funcs.mtlReadPixels(ctx, pixels, pitch, format, type, x, y, width, height);
+    GLuint fixups = 0;
 
     // an RGB buffer is kept in RGBA, and its alpha reads as 1 whatever is stored there
     if ((format == GL_RGBA || format == GL_RGBA_INTEGER) && src_format &&
         (src_format == GL_RGB || (mglFormatDesc(src_format)->base_format == GL_RGB &&
                                   mglFormatDesc(src_format)->bits[3] == 0)))
+        fixups |= MGL_READ_ALPHA_ONE;
+
+    if (type == GL_FLOAT && format != GL_DEPTH_COMPONENT && format != GL_DEPTH_STENCIL &&
+        format != GL_STENCIL_INDEX && readClamps(ctx, src_format))
+        fixups |= MGL_READ_CLAMP;
+
+    if (ctx->state.pack.swap_bytes)
+        fixups |= MGL_READ_SWAP;
+
+    Buffer *pack = STATE(buffers[_PIXEL_PACK_BUFFER]);
+
+    // into a pack buffer nothing else can see, the read is recorded now and
+    // its bytes brought in when the buffer is next read
+    if (pack && mglBufferDefersReads(ctx, pack))
+    {
+        void *read = ctx->mtl_funcs.mtlReadPixelsBegin(ctx, format, x, y, width, height);
+        size_t at = (size_t)((GLubyte *)pixels - (GLubyte *)(uintptr_t)pack->data.buffer_data);
+        size_t bytes = height > 0 ? (size_t)(height - 1) * pitch + (size_t)width * pixel_size : 0;
+
+        // nothing to read, or an error raised already
+        if (read == NULL)
+            return;
+
+        if (mglBufferDeferRead(ctx, pack, read, at, bytes, (GLuint)pitch, format, type, width, height, pixel_size, fixups))
+            return;
+
+        ctx->mtl_funcs.mtlReadPixelsEnd(ctx, read, pixels, (GLuint)pitch, format, type);
+        mglReadPixelsFixups(pixels, (GLuint)pitch, format, type, width, height, pixel_size, fixups);
+        mglBufferCPUWrote(ctx, pack);
+        return;
+    }
+
+    // earlier reads into the same buffer land before this one
+    if (pack)
+        mglBufferFinishReads(ctx, pack);
+
+    ctx->mtl_funcs.mtlReadPixels(ctx, pixels, pitch, format, type, x, y, width, height);
+    mglReadPixelsFixups(pixels, (GLuint)pitch, format, type, width, height, pixel_size, fixups);
+
+    // the read waited for all earlier work; caches keyed on the contents
+    // still have to see the new bytes
+    if (pack)
+        mglBufferCPUWrote(ctx, pack);
+}
+
+void mglReadPixelsFixups(void *pixels, GLuint pitch, GLenum format, GLenum type, GLsizei width, GLsizei height,
+                         GLuint pixel_size, GLuint fixups)
+{
+    if (fixups & MGL_READ_ALPHA_ONE)
     {
         for (GLsizei r = 0; r < height; r++)
         {
@@ -875,8 +991,7 @@ void mglReadPixels(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei heig
         }
     }
 
-    if (type == GL_FLOAT && format != GL_DEPTH_COMPONENT && format != GL_DEPTH_STENCIL &&
-        format != GL_STENCIL_INDEX && readClamps(ctx, src_format))
+    if (fixups & MGL_READ_CLAMP)
     {
         for (GLsizei r = 0; r < height; r++)
         {
@@ -887,7 +1002,7 @@ void mglReadPixels(GLMContext ctx, GLint x, GLint y, GLsizei width, GLsizei heig
         }
     }
 
-    if (ctx->state.pack.swap_bytes)
+    if (fixups & MGL_READ_SWAP)
         mglSwapPixelBytes(pixels, pitch, format, type, width, height);
 }
 

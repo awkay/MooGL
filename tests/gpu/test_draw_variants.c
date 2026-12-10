@@ -6,8 +6,10 @@
  */
 
 #include <stdlib.h>
+#include <string.h>
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 
 static const char *VS_TRI =
     "#version 460 core\n"
@@ -691,5 +693,270 @@ GPU_TEST(draw_variants, indirect_fans_are_drawn)
     glDeleteBuffers(1, &vbo);
     glDeleteBuffers(1, &ibo);
     glDeleteBuffers(1, &cmds);
+    mgl_target_destroy(&t);
+}
+
+/* ---------- streamed writes beside indices a pending draw reads ---------- */
+
+#define SW 32
+#define SH 32
+
+static GLuint busyStat(GLenum which)
+{
+    GLuint v = 0;
+
+    MGLget(NULL, which, &v);
+    return v;
+}
+
+static void busyPixel(const MGLTestTarget *t, int x, int y, unsigned char out[4])
+{
+    unsigned char *px = mgl_read_rgba8(t);
+
+    memset(out, 0, 4);
+    if (px)
+        mgl_pixel_at(px, t, x, y, out);
+    free(px);
+}
+
+// The first write after a draw starts the buffer's busy ranges with the
+// whole buffer busy until that draw is done; after glFinish they are exact.
+static void primeTracking(GLenum target)
+{
+    static const unsigned char junk[16] = { 0 };
+    GLuint staged = busyStat(MGL_STAT_STAGED_BUFFER_WRITES);
+
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBufferSubData(target, (1 << 20) - 16, 16, junk);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_STAGED_BUFFER_WRITES), staged + 1);
+    glFinish();
+}
+
+static const char *BUSY_VS =
+    "#version 460 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+
+// writes [lo, lo + size) and checks it was staged or written directly
+#define BUSY_WRITE(target, lo, size, data, want_staged, want_direct)                        \
+    do {                                                                                    \
+        GLuint s0 = busyStat(MGL_STAT_STAGED_BUFFER_WRITES);                               \
+        GLuint d0 = busyStat(MGL_STAT_DIRECT_BUFFER_WRITES);                               \
+        glBufferSubData(target, lo, size, data);                                            \
+        CHECK_MSG(busyStat(MGL_STAT_STAGED_BUFFER_WRITES) - s0 == (want_staged) &&          \
+                  busyStat(MGL_STAT_DIRECT_BUFFER_WRITES) - d0 == (want_direct),            \
+                  "write [%d, %d): staged +%u direct +%u, want +%d +%d", (int)(lo),        \
+                  (int)((lo) + (size)), busyStat(MGL_STAT_STAGED_BUFFER_WRITES) - s0,       \
+                  busyStat(MGL_STAT_DIRECT_BUFFER_WRITES) - d0, (want_staged), (want_direct)); \
+    } while (0)
+
+// The indices a pending draw reads are written after it; the bytes after
+// them go straight into memory.
+GPU_TEST(draw_variants, indices_a_draw_still_reads_are_written_after_it)
+{
+    static const float v[16] = {
+        -1, -1,  0, -1,  0, 1,  -1, 1,
+         0, -1,  1, -1,  1, 1,   0, 1,
+    };
+    static const GLushort left[6] = { 0, 1, 2, 0, 2, 3 }, right[6] = { 4, 5, 6, 4, 6, 7 };
+    static const GLushort junk[2] = { 9, 9 };
+    static const char *FS_GREEN =
+        "#version 460 core\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+    const GLintptr X = 2048;
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, ibo;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, SW, SH, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(BUSY_VS, FS_GREEN, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    glEnableVertexAttribArray(0);
+    glGenBuffers(1, &ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    glBufferStorage(GL_ELEMENT_ARRAY_BUFFER, 1 << 20, NULL, GL_DYNAMIC_STORAGE_BIT);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, X, sizeof left, left);
+
+    mgl_target_bind(&t);
+    glUseProgram(p);
+    // an indexed draw gives the element buffer its Metal storage
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)X);
+    glFinish();
+    primeTracking(GL_ELEMENT_ARRAY_BUFFER);
+
+    GLuint waits = busyStat(MGL_STAT_GPU_WAITS);
+
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)X);
+    BUSY_WRITE(GL_ELEMENT_ARRAY_BUFFER, X, sizeof right, right, 1, 0);
+    BUSY_WRITE(GL_ELEMENT_ARRAY_BUFFER, X + 12, sizeof junk, junk, 0, 1);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)X);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - waits, 0);
+
+    busyPixel(&t, SW / 4, SH / 2, c);
+    CHECK_MSG(c[1] > 128 && c[0] < 128, "first draw %d,%d,%d, want green", c[0], c[1], c[2]);
+    busyPixel(&t, 3 * SW / 4, SH / 2, c);
+    CHECK_MSG(c[1] > 128 && c[0] < 128, "second draw %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteBuffers(1, &ibo);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    mgl_target_destroy(&t);
+}
+
+// A draw the busy ranges cannot follow element by element (here, one with a
+// geometry stage) keeps its whole element buffer busy until it has run.
+GPU_TEST(draw_variants, indices_a_geometry_draw_reads_are_written_after_it)
+{
+    static const float v[16] = {
+        -1, -1,  0, -1,  0, 1,  -1, 1,
+         0, -1,  1, -1,  1, 1,   0, 1,
+    };
+    static const GLushort left[6] = { 0, 1, 2, 0, 2, 3 }, right[6] = { 4, 5, 6, 4, 6, 7 };
+    static const char *GS =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "void main() { for (int i = 0; i < 3; i++) { gl_Position = gl_in[i].gl_Position; EmitVertex(); } }\n";
+    static const char *FS_GREEN =
+        "#version 460 core\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+    const char *src[3] = { BUSY_VS, GS, FS_GREEN };
+    const GLenum stage[3] = { GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER };
+    const GLintptr X = 2048;
+    MGLTestTarget t;
+    char log[1024] = "";
+    GLuint p, sh[3], vao, vbo, ibo;
+    GLint ok = 0;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, SW, SH, GL_RGBA8, 0)) SKIP("no target");
+    p = glCreateProgram();
+    for (int i = 0; i < 3; i++)
+    {
+        sh[i] = glCreateShader(stage[i]);
+        glShaderSource(sh[i], 1, &src[i], NULL);
+        glCompileShader(sh[i]);
+        glAttachShader(p, sh[i]);
+    }
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    glGetProgramInfoLog(p, sizeof log, NULL, log);
+    CHECK_MSG(ok, "%s", log);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    glEnableVertexAttribArray(0);
+    glGenBuffers(1, &ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    glBufferStorage(GL_ELEMENT_ARRAY_BUFFER, 1 << 20, NULL, GL_DYNAMIC_STORAGE_BIT);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, X, sizeof left, left);
+
+    mgl_target_bind(&t);
+    glUseProgram(p);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)X);
+    glFinish();
+    primeTracking(GL_ELEMENT_ARRAY_BUFFER);
+
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (const void *)X);
+    // the draw drew the left half; with the new indices it would draw the right
+    BUSY_WRITE(GL_ELEMENT_ARRAY_BUFFER, X, sizeof right, right, 1, 0);
+
+    busyPixel(&t, SW / 4, SH / 2, c);
+    CHECK_MSG(c[1] > 128 && c[0] < 128, "left half %d,%d,%d, want green", c[0], c[1], c[2]);
+    busyPixel(&t, 3 * SW / 4, SH / 2, c);
+    CHECK_MSG(c[1] < 128, "right half %d,%d,%d, want black", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    for (int i = 0; i < 3; i++)
+        glDeleteShader(sh[i]);
+    glDeleteProgram(p);
+    glDeleteBuffers(1, &ibo);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    mgl_target_destroy(&t);
+}
+
+// A fan is cut into triangles on the CPU from its indices. A glBufferSubData
+// into indices a pending draw reads is a GPU copy, so the expansion must
+// wait for it or it reads the old indices.
+GPU_TEST(draw_variants, staged_index_write_reaches_an_expanded_fan)
+{
+    static const float v[16] = {
+        -1, -1,  0, -1,  0, 1,  -1, 1,
+         0, -1,  1, -1,  1, 1,   0, 1,
+    };
+    static const GLushort left[6] = { 0, 1, 2, 0, 2, 3 }, fan[4] = { 4, 5, 6, 7 };
+    static const char *FS_GREEN =
+        "#version 460 core\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, ibo;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, SW, SH, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(BUSY_VS, FS_GREEN, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+
+    GLushort *init = calloc(1, 1 << 20);
+    memcpy(init, left, sizeof left);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    glEnableVertexAttribArray(0);
+    glGenBuffers(1, &ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, 1 << 20, init, GL_DYNAMIC_DRAW);
+    free(init);
+
+    mgl_target_bind(&t);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(p);
+
+    // a pending list draw reads [0, 12): rewriting [0, 8) is a GPU copy
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, NULL);
+    GLuint s0 = busyStat(MGL_STAT_STAGED_BUFFER_WRITES), w0 = busyStat(MGL_STAT_GPU_WAITS);
+    GLuint e0 = busyStat(MGL_STAT_CPU_EXPANSIONS);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof fan, fan);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_STAGED_BUFFER_WRITES) - s0, 1);
+
+    glDrawElements(GL_TRIANGLE_FAN, 4, GL_UNSIGNED_SHORT, NULL);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_CPU_EXPANSIONS) - e0, 1);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - w0, 1);
+
+    busyPixel(&t, 3 * SW / 4, SH / 2, c);
+    CHECK_MSG(c[1] > 128 && c[0] < 128, "right half %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteBuffers(1, &ibo);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
     mgl_target_destroy(&t);
 }

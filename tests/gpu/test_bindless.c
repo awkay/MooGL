@@ -25,6 +25,7 @@
 
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 
 static GLuint solidTexture(const unsigned char rgba[4])
 {
@@ -355,4 +356,407 @@ GPU_TEST(bindless, image_loads_without_a_format)
     glDeleteProgram(prog);
     glDeleteBuffers(1, &buf);
     glDeleteTextures(1, &tex);
+}
+
+// ARB_bindless_texture: once a texture has a handle its state is immutable,
+// so glTexBuffer / glTexBufferRange on it is INVALID_OPERATION and the handle
+// keeps reading the buffer it was made with.
+GPU_TEST(bindless, a_buffer_texture_with_a_handle_cannot_change_its_buffer)
+{
+    GLuint tex = 0, bufs[2] = { 0, 0 };
+    GLint store = 0;
+    GLuint64 h;
+
+    glGenBuffers(2, bufs);
+    for (int i = 0; i < 2; i++)
+    {
+        glBindBuffer(GL_TEXTURE_BUFFER, bufs[i]);
+        glBufferData(GL_TEXTURE_BUFFER, 4096, NULL, GL_STATIC_DRAW);
+    }
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA8, bufs[0]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    h = glGetTextureHandleARB(tex);
+    CHECK(h != 0);
+    glMakeTextureHandleResidentARB(h);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA8, bufs[1]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glTexBufferRange(GL_TEXTURE_BUFFER, GL_RGBA8, bufs[1], 0, 256);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA8, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+
+    glGetTexLevelParameteriv(GL_TEXTURE_BUFFER, 0, GL_TEXTURE_BUFFER_DATA_STORE_BINDING, &store);
+    CHECK_EQ_UINT((GLuint)store, bufs[0]);
+
+    glMakeTextureHandleNonResidentARB(h);
+    glBindTexture(GL_TEXTURE_BUFFER, 0);
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(2, bufs);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+// A program whose fragment stage samples through a handle puts its ID table
+// in a fragment buffer slot; the next program's uniform block in that slot
+// has to be sent again, not taken as still there (§7.6, §5.3.3 rule 1). One
+// pass: B, A, B; the last B draw reads its own block. 16 bytes go inline,
+// 64 KB as a buffer.
+GPU_TEST(bindless, a_handle_program_between_two_block_draws_leaves_the_block_alone)
+{
+    static const unsigned char blue[4] = { 0, 0, 255, 255 };
+    static const float green[4] = { 0, 1, 0, 1 };
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "void main() { gl_Position = vec4(pos, 0, 1); }\n";
+    static const char *fs_handle =
+        "#version 460 core\n"
+        "#extension GL_ARB_bindless_texture : require\n"
+        "layout(bindless_sampler) uniform sampler2D albedo;\n"
+        "out vec4 color;\n"
+        "void main() { color = texture(albedo, vec2(0.5)); }\n";
+    static const char *fs_block =
+        "#version 460 core\n"
+        "layout(std140, binding = 0) uniform C { vec4 colour; };\n"
+        "out vec4 color;\n"
+        "void main() { color = colour; }\n";
+    static const GLsizeiptr sizes[2] = { 16, 65536 };
+    char log[2048] = "";
+    GLuint a = mgl_build_program(vs, fs_handle, log, sizeof log);
+    GLuint b = mgl_build_program(vs, fs_block, log, sizeof log);
+    MGLTestTarget t;
+    GLuint tex, ubo, vao, vbo;
+    GLuint64 h;
+
+    CHECK_MSG(a && b, "did not build: %s", log);
+    if (!a || !b || !mgl_target_create(&t, 24, 8, GL_RGBA8, 0))
+        return;
+
+    tex = solidTexture(blue);
+    h = glGetTextureHandleARB(tex);
+    glMakeTextureHandleResidentARB(h);
+    glUseProgram(a);
+    glUniformHandleui64ARB(glGetUniformLocation(a, "albedo"), h);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+
+    for (int k = 0; k < 2; k++)
+    {
+        unsigned char *px, c[4];
+
+        glGenBuffers(1, &ubo);
+        glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+        glBufferData(GL_UNIFORM_BUFFER, sizes[k], NULL, GL_STATIC_DRAW);
+        glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof green, green);
+        glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        for (int col = 0; col < 3; col++)
+        {
+            glUseProgram(col == 1 ? a : b);
+            glViewport(col * 8, 0, 8, 8);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        }
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+        px = mgl_read_rgba8(&t);
+        CHECK(px != NULL);
+        for (int col = 0; px && col < 3; col++)
+        {
+            int want_blue = col == 1;
+
+            mgl_pixel_at(px, &t, col * 8 + 4, 4, c);
+            CHECK_MSG(want_blue ? (c[2] > 250 && c[1] < 5) : (c[1] > 250 && c[2] < 5),
+                      "%ld bytes: draw %d is %d,%d,%d, want %s", (long)sizes[k], col, c[0], c[1], c[2],
+                      want_blue ? "blue" : "green");
+        }
+        free(px);
+
+        glBindBufferBase(GL_UNIFORM_BUFFER, 0, 0);
+        glDeleteBuffers(1, &ubo);
+    }
+
+    glUseProgram(0);
+    glMakeTextureHandleNonResidentARB(h);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(a);
+    glDeleteProgram(b);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A buffer texture read only through a resident handle has no binding a draw
+// records, so a glBufferSubData into the bytes a pending draw reads has to be
+// done as a GPU copy ordered after that draw, never in place: the draw sees
+// the old bytes and the next draw the new ones (§7.6, §5.3.3 rule 1).
+static GLuint bindlessStat(GLenum which)
+{
+    GLuint v = 0;
+
+    MGLget(NULL, which, &v);
+    return v;
+}
+
+GPU_TEST(bindless, a_write_into_a_buffer_a_pending_draw_reads_by_handle_is_staged)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "void main() { gl_Position = vec4(pos, 0, 1); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "#extension GL_ARB_bindless_texture : require\n"
+        "layout(bindless_sampler) uniform samplerBuffer colours;\n"
+        "out vec4 color;\n"
+        "void main() { color = texelFetch(colours, 0); }\n";
+    static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 };
+    static const unsigned char junk[16] = { 0 };
+    char log[2048] = "";
+    GLuint prog = mgl_build_program(vs, fs, log, sizeof log);
+    MGLTestTarget t;
+    GLuint buf, tex, vao, vbo, s0, d0;
+    GLuint64 h;
+    unsigned char *px, l[4] = { 0 }, r[4] = { 0 };
+
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog || !mgl_target_create(&t, 16, 8, GL_RGBA8, 0))
+        return;
+
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_TEXTURE_BUFFER, buf);
+    glBufferData(GL_TEXTURE_BUFFER, 1 << 20, NULL, GL_DYNAMIC_DRAW);
+    glBufferSubData(GL_TEXTURE_BUFFER, 0, sizeof red, red);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, buf);
+    glBindTexture(GL_TEXTURE_BUFFER, 0);
+    h = glGetTextureHandleARB(tex);
+    glMakeTextureHandleResidentARB(h);
+
+    glUseProgram(prog);
+    glUniformHandleui64ARB(glGetUniformLocation(prog, "colours"), h);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // the first write after a draw takes the whole buffer as busy; after the
+    // finish the busy ranges are exact
+    glViewport(0, 0, 8, 8);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBufferSubData(GL_TEXTURE_BUFFER, (1 << 20) - 16, 16, junk);
+    glFinish();
+
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    s0 = bindlessStat(MGL_STAT_STAGED_BUFFER_WRITES);
+    d0 = bindlessStat(MGL_STAT_DIRECT_BUFFER_WRITES);
+    glBufferSubData(GL_TEXTURE_BUFFER, 0, sizeof green, green);
+    CHECK_MSG(bindlessStat(MGL_STAT_STAGED_BUFFER_WRITES) - s0 == 1 && bindlessStat(MGL_STAT_DIRECT_BUFFER_WRITES) - d0 == 0,
+              "the write was staged +%u direct +%u, want +1 +0",
+              bindlessStat(MGL_STAT_STAGED_BUFFER_WRITES) - s0, bindlessStat(MGL_STAT_DIRECT_BUFFER_WRITES) - d0);
+    glViewport(8, 0, 8, 8);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 4, 4, l);
+        mgl_pixel_at(px, &t, 12, 4, r);
+        free(px);
+    }
+    CHECK_MSG(l[0] > 250 && l[1] < 5, "the first draw read %d,%d,%d, want red", l[0], l[1], l[2]);
+    CHECK_MSG(r[1] > 250 && r[0] < 5, "the second draw read %d,%d,%d, want green", r[0], r[1], r[2]);
+
+    glUseProgram(0);
+    glMakeTextureHandleNonResidentARB(h);
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// ARB_bindless_texture: once a texture or image handle names a texture, its
+// parameters and the size and format of its images are fixed. TexImage*,
+// CopyTexImage*, CompressedTexImage*, TexStorage*, TexBuffer* and
+// TexParameter* on it raise INVALID_OPERATION and change nothing, and so does
+// SamplerParameter* on a sampler a handle names. Texel data may still change.
+GPU_TEST(bindless, a_texture_or_sampler_with_a_handle_cannot_be_redefined)
+{
+    static const unsigned char red[4] = { 255, 0, 0, 255 };
+    unsigned char px[16] = { 0 }, block[8] = { 0 };
+    GLuint tex = 0, img = 0, ms = 0, smp = 0;
+    GLint iv[4] = { GL_NEAREST, 0, 0, 0 }, got = 0;
+    GLfloat fv[4] = { 1, 1, 1, 1 };
+    GLuint64 h, hi, hs, hm;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    h = glGetTextureHandleARB(tex);
+    CHECK(h != 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+#define REFUSED(call) do { call; CHECK_MSG(mgl_drain_errors() == GL_INVALID_OPERATION, "%s was not refused", #call); } while (0)
+    REFUSED(glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL));
+    REFUSED(glTexImage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL));
+    REFUSED(glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 4, 4));
+    REFUSED(glTextureStorage2D(tex, 1, GL_RGBA8, 4, 4));
+    REFUSED(glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 0, 0, 4, 4, 0));
+    REFUSED(glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, 4, 4, 0, 8, block));
+    REFUSED(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
+    REFUSED(glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_LOD, 1.0f));
+    REFUSED(glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, iv));
+    REFUSED(glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, fv));
+    REFUSED(glTexParameterIiv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, iv));
+    REFUSED(glTexParameterIuiv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, (const GLuint *)iv));
+    REFUSED(glTextureParameteri(tex, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
+    REFUSED(glTextureParameterf(tex, GL_TEXTURE_MIN_LOD, 1.0f));
+    REFUSED(glTextureParameteriv(tex, GL_TEXTURE_MIN_FILTER, iv));
+    REFUSED(glTextureParameterfv(tex, GL_TEXTURE_BORDER_COLOR, fv));
+    REFUSED(glTextureParameterIiv(tex, GL_TEXTURE_MIN_FILTER, iv));
+    REFUSED(glTextureParameterIuiv(tex, GL_TEXTURE_MIN_FILTER, (const GLuint *)iv));
+
+    // nothing changed, and the texels still may
+    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &got);
+    CHECK_EQ_INT(got, GL_LINEAR);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &got);
+    CHECK_EQ_INT(got, 2);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_INTERNAL_FORMAT, &got);
+    CHECK_EQ_INT(got, GL_RGBA8);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, red);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    // an image handle fixes its texture too
+    glGenTextures(1, &img);
+    glBindTexture(GL_TEXTURE_2D, img);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    hi = glGetImageHandleARB(img, 0, GL_FALSE, 0, GL_RGBA8);
+    CHECK(hi != 0);
+    REFUSED(glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL));
+    REFUSED(glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
+
+    // a multisample texture made by TexImage2DMultisample
+    glGenTextures(1, &ms);
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, ms);
+    glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, 4, 4, GL_TRUE);
+    hm = glGetTextureHandleARB(ms);
+    CHECK(hm != 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    REFUSED(glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, 8, 8, GL_TRUE));
+    REFUSED(glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, 8, 8, GL_TRUE));
+    glGetTexLevelParameteriv(GL_TEXTURE_2D_MULTISAMPLE, 0, GL_TEXTURE_WIDTH, &got);
+    CHECK_EQ_INT(got, 4);
+
+    // a sampler a handle names
+    glGenSamplers(1, &smp);
+    glSamplerParameteri(smp, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    hs = glGetTextureSamplerHandleARB(tex, smp);
+    CHECK(hs != 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    REFUSED(glSamplerParameteri(smp, GL_TEXTURE_MIN_FILTER, GL_LINEAR));
+    REFUSED(glSamplerParameterf(smp, GL_TEXTURE_MIN_LOD, 1.0f));
+    REFUSED(glSamplerParameteriv(smp, GL_TEXTURE_MIN_FILTER, iv));
+    REFUSED(glSamplerParameterfv(smp, GL_TEXTURE_BORDER_COLOR, fv));
+    REFUSED(glSamplerParameterIiv(smp, GL_TEXTURE_MIN_FILTER, iv));
+    REFUSED(glSamplerParameterIuiv(smp, GL_TEXTURE_MIN_FILTER, (const GLuint *)iv));
+    glGetSamplerParameteriv(smp, GL_TEXTURE_MIN_FILTER, &got);
+    CHECK_EQ_INT(got, GL_NEAREST);
+#undef REFUSED
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, 0);
+    glDeleteSamplers(1, &smp);
+    glDeleteTextures(1, &tex);
+    glDeleteTextures(1, &img);
+    glDeleteTextures(1, &ms);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+// A draw keeps the texture its handle named when it was issued. Deleting the
+// texture frees the handle's table slot and the next handle takes it; a draw
+// recorded before, not yet run, still samples the first texture.
+GPU_TEST(bindless, a_reused_table_slot_leaves_an_earlier_draw_its_texture)
+{
+    static const unsigned char red[4] = { 255, 0, 0, 255 }, green[4] = { 0, 255, 0, 255 };
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "void main() { gl_Position = vec4(pos, 0, 1); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "#extension GL_ARB_bindless_texture : require\n"
+        "layout(bindless_sampler) uniform sampler2D albedo;\n"
+        "out vec4 color;\n"
+        "void main() { color = texture(albedo, vec2(0.5)); }\n";
+    char log[2048] = "";
+    GLuint prog = mgl_build_program(vs, fs, log, sizeof log);
+    MGLTestTarget t;
+    GLuint a, b, vao, vbo;
+    GLuint64 ha, hb;
+    GLint loc;
+    unsigned char *px;
+    unsigned char left[4] = { 0 }, right[4] = { 0 };
+
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (prog == 0 || !mgl_target_create(&t, 8, 8, GL_RGBA8, 0))
+        return;
+
+    vao = mgl_fullscreen_quad(&vbo);
+    loc = glGetUniformLocation(prog, "albedo");
+    a = solidTexture(red);
+    ha = glGetTextureHandleARB(a);
+    glMakeTextureHandleResidentARB(ha);
+    glFinish();
+
+    mgl_target_bind(&t);
+    glUseProgram(prog);
+    glBindVertexArray(vao);
+    glUniformHandleui64ARB(loc, ha);
+    glViewport(0, 0, 4, 8);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    glMakeTextureHandleNonResidentARB(ha);
+    glDeleteTextures(1, &a);
+    b = solidTexture(green);
+    hb = glGetTextureHandleARB(b);
+    CHECK_MSG((GLuint)hb == (GLuint)ha, "the new handle did not take the freed slot: %llx %llx",
+              (unsigned long long)hb, (unsigned long long)ha);
+    glMakeTextureHandleResidentARB(hb);
+    glUniformHandleui64ARB(loc, hb);
+    glViewport(4, 0, 4, 8);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 1, 4, left);
+        mgl_pixel_at(px, &t, 6, 4, right);
+        free(px);
+    }
+    CHECK_MSG(left[0] == 255 && left[1] == 0, "the first draw sampled %u,%u,%u, want the deleted texture's red",
+              left[0], left[1], left[2]);
+    CHECK_MSG(right[0] == 0 && right[1] == 255, "the second draw sampled %u,%u,%u", right[0], right[1], right[2]);
+
+    glMakeTextureHandleNonResidentARB(hb);
+    mgl_target_destroy(&t);
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteTextures(1, &b);
 }

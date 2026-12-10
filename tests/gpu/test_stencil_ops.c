@@ -97,3 +97,174 @@ GPU_TEST(stencil_ops, each_operation_does_its_own_thing)
     glDeleteVertexArrays(1, &vao);
     mgl_target_destroy(&t);
 }
+
+static const char *COLOUR =
+    "#version 460 core\n"
+    "uniform vec4 c;\n"
+    "out vec4 o;void main(){o=c;}\n";
+
+// Stencil operations, then only the reference, changed between draws of one
+// pass: each draw is tested with its own.
+GPU_TEST(stencil_ops, stencil_op_and_reference_changed_between_draws_in_one_pass)
+{
+    char err[1024] = { 0 };
+    MGLTestTarget t;
+    GLuint prog, vao;
+    GLint loc;
+    unsigned char *px, left[4] = { 0 }, right[4] = { 0 };
+
+    prog = mgl_build_program(VS, COLOUR, err, sizeof err);
+    CHECK_MSG(prog != 0, "link: %s", err);
+    if (!prog) return;
+
+    mgl_target_create(&t, 8, 8, GL_RGBA8, 1);
+    mgl_target_bind(&t);
+    glViewport(0, 0, 8, 8);
+    glClearColor(0, 0, 0, 1);
+    glClearStencil(0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glUseProgram(prog);
+    loc = glGetUniformLocation(prog, "c");
+    glEnable(GL_STENCIL_TEST);
+
+    // 1: the left half's stencil becomes 1, no colour
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 4, 8);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glStencilFunc(GL_ALWAYS, 1, 0xFF);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    // 2: green where the stencil is 1
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    glStencilFunc(GL_EQUAL, 1, 0xFF);
+    glUniform4f(loc, 0, 1, 0, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    // 3: only the reference changes; nothing is 2, so no red
+    glStencilFunc(GL_EQUAL, 2, 0xFF);
+    glUniform4f(loc, 1, 0, 0, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    glDisable(GL_STENCIL_TEST);
+    CHECK_EQ_UINT(GL_NO_ERROR, mgl_drain_errors());
+
+    px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 1, 4, left);
+        mgl_pixel_at(px, &t, 6, 4, right);
+        free(px);
+    }
+    CHECK_MSG(left[0] == 0 && left[1] == 255 && left[2] == 0, "left (stencil 1) %d,%d,%d, want green",
+              left[0], left[1], left[2]);
+    CHECK_MSG(right[0] == 0 && right[1] == 0 && right[2] == 0, "right (stencil 0) %d,%d,%d, want the clear",
+              right[0], right[1], right[2]);
+
+    glStencilFunc(GL_ALWAYS, 0, 0xFFFFFFFF);
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    mgl_target_destroy(&t);
+}
+
+// The stencil test switched on after a glFlush ended the pass applies to the
+// next draw.
+GPU_TEST(stencil_ops, stencil_test_enabled_after_a_new_pass_applies)
+{
+    char err[1024] = { 0 };
+    MGLTestTarget t;
+    GLuint prog, vao;
+    GLint loc;
+    unsigned char *px, left[4] = { 0 }, right[4] = { 0 };
+
+    prog = mgl_build_program(VS, COLOUR, err, sizeof err);
+    CHECK_MSG(prog != 0, "link: %s", err);
+    if (!prog) return;
+
+    mgl_target_create(&t, 8, 8, GL_RGBA8, 1);
+    mgl_target_bind(&t);
+    glClearColor(0, 0, 0, 1);
+    glClearStencil(0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glUseProgram(prog);
+    loc = glGetUniformLocation(prog, "c");
+    glStencilFunc(GL_EQUAL, 1, 0xFF);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+
+    // test off: red everywhere
+    glViewport(0, 0, 8, 8);
+    glUniform4f(loc, 1, 0, 0, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glFlush();
+
+    // test on: nothing is 1, so the green over the right half fails
+    glEnable(GL_STENCIL_TEST);
+    glViewport(4, 0, 4, 8);
+    glUniform4f(loc, 0, 1, 0, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_STENCIL_TEST);
+    CHECK_EQ_UINT(GL_NO_ERROR, mgl_drain_errors());
+
+    px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 1, 4, left);
+        mgl_pixel_at(px, &t, 6, 4, right);
+        free(px);
+    }
+    CHECK_MSG(left[0] == 255 && left[1] == 0, "left %d,%d,%d, want red", left[0], left[1], left[2]);
+    CHECK_MSG(right[0] == 255 && right[1] == 0, "right %d,%d,%d, want red (stencil failed)",
+              right[0], right[1], right[2]);
+
+    glViewport(0, 0, 8, 8);
+    glStencilFunc(GL_ALWAYS, 0, 0xFFFFFFFF);
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    mgl_target_destroy(&t);
+}
+
+// A setter called with the value it already holds returns before storing,
+// but a bad argument still has to raise its error first and leave the state.
+GPU_TEST(stencil_ops, a_no_op_setter_still_raises_its_error)
+{
+    GLint v = 0;
+
+    glStencilFunc(GL_LEQUAL, 3, 0x0F);
+    glStencilFunc(GL_LEQUAL, 3, 0x0F);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glStencilFunc(0x1234, 3, 0x0F);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_ENUM);
+    glGetIntegerv(GL_STENCIL_FUNC, &v);
+    CHECK_EQ_INT(v, GL_LEQUAL);
+    glGetIntegerv(GL_STENCIL_REF, &v);
+    CHECK_EQ_INT(v, 3);
+
+    glStencilOp(GL_KEEP, GL_INCR, GL_REPLACE);
+    glStencilOp(GL_KEEP, GL_INCR, GL_REPLACE);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glStencilOp(GL_KEEP, 0x1234, GL_REPLACE);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_ENUM);
+    glGetIntegerv(GL_STENCIL_PASS_DEPTH_FAIL, &v);
+    CHECK_EQ_INT(v, GL_INCR);
+    glGetIntegerv(GL_STENCIL_BACK_PASS_DEPTH_PASS, &v);
+    CHECK_EQ_INT(v, GL_REPLACE);
+
+    // a real change after the no-op still lands
+    glStencilOp(GL_ZERO, GL_INCR, GL_REPLACE);
+    glGetIntegerv(GL_STENCIL_FAIL, &v);
+    CHECK_EQ_INT(v, GL_ZERO);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glStencilFunc(GL_ALWAYS, 0, 0xFF);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+}

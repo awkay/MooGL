@@ -210,3 +210,89 @@ GPU_TEST(texture_view, storage_outlives_the_original)
 
     glDeleteTextures(1, &c);
 }
+
+// A clear left waiting on a framebuffer is applied before a sub-image written
+// in place through a view of the attached texture, or through the original of
+// an attached view: the region keeps the sub-image, the rest the clear.
+GPU_TEST(texture_view, a_pending_clear_lands_before_a_sub_image_through_a_view_or_its_original)
+{
+    static const GLuint fresh_ds[4] = { 0xFFFFFF07u, 0xFFFFFF07u, 0xFFFFFF07u, 0xFFFFFF07u };
+    GLubyte green[16];
+
+    for (int i = 0; i < 4; i++)
+    {
+        green[i * 4] = 0; green[i * 4 + 1] = 255; green[i * 4 + 2] = 0; green[i * 4 + 3] = 255;
+    }
+
+    // 0: the original attached, written through the view; 1: the reverse
+    for (int depth = 0; depth < 2; depth++)
+        for (int attach_view = 0; attach_view < 2; attach_view++)
+        {
+            GLenum fmt = depth ? GL_DEPTH24_STENCIL8 : GL_RGBA8;
+            GLuint orig, view, fbo;
+
+            glCreateTextures(GL_TEXTURE_2D, 1, &orig);
+            glTextureStorage2D(orig, 1, fmt, 8, 8);
+            glGenTextures(1, &view);
+            glTextureView(view, GL_TEXTURE_2D, orig, depth ? fmt : GL_SRGB8_ALPHA8, 0, 1, 0, 1);
+
+            // made, so the sub-image below goes straight into the Metal texture
+            glBindTexture(GL_TEXTURE_2D, orig);
+            glBindTexture(GL_TEXTURE_2D, view);
+            glFinish();
+
+            glGenFramebuffers(1, &fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, depth ? GL_DEPTH_STENCIL_ATTACHMENT : GL_COLOR_ATTACHMENT0,
+                                   GL_TEXTURE_2D, attach_view ? view : orig, 0);
+            if (depth)
+            {
+                glDrawBuffer(GL_NONE);
+                glReadBuffer(GL_NONE);
+            }
+            CHECK_EQ_UINT(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+            glViewport(0, 0, 8, 8);
+            glClearColor(1, 0, 0, 1);
+            glClearDepth(0.25);
+            glClearStencil(5);
+            glClear(depth ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : GL_COLOR_BUFFER_BIT);
+
+            if (depth)
+                glTextureSubImage2D(attach_view ? orig : view, 0, 4, 4, 2, 2, GL_DEPTH_STENCIL,
+                                    GL_UNSIGNED_INT_24_8, fresh_ds);
+            else
+                glTextureSubImage2D(attach_view ? orig : view, 0, 4, 4, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, green);
+            CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+            if (depth)
+            {
+                GLuint fresh = 0, kept = 0;
+
+                glGetTextureSubImage(orig, 0, 5, 5, 0, 1, 1, 1, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, 4, &fresh);
+                glGetTextureSubImage(orig, 0, 1, 1, 0, 1, 1, 1, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, 4, &kept);
+                CHECK_MSG((fresh >> 8) > 0xFFFF00u && (fresh & 0xFF) == 7,
+                          "depth-stencil, %s attached: the sub-image reads %08x, want ffffff07",
+                          attach_view ? "view" : "original", fresh);
+                CHECK_MSG((kept >> 8) > 0x3FFF00u && (kept >> 8) < 0x400100u && (kept & 0xFF) == 5,
+                          "depth-stencil, %s attached: the clear reads %08x, want 40000005",
+                          attach_view ? "view" : "original", kept);
+            }
+            else
+            {
+                GLubyte fresh[4] = { 0 }, kept[4] = { 0 };
+
+                glGetTextureSubImage(orig, 0, 5, 5, 0, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 4, fresh);
+                glGetTextureSubImage(orig, 0, 1, 1, 0, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 4, kept);
+                CHECK_MSG(fresh[0] == 0 && fresh[1] == 255, "colour, %s attached: the sub-image reads %d,%d,%d",
+                          attach_view ? "view" : "original", fresh[0], fresh[1], fresh[2]);
+                CHECK_MSG(kept[0] == 255 && kept[1] == 0, "colour, %s attached: the clear reads %d,%d,%d",
+                          attach_view ? "view" : "original", kept[0], kept[1], kept[2]);
+            }
+            CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+            glDeleteFramebuffers(1, &fbo);
+            glDeleteTextures(1, &view);
+            glDeleteTextures(1, &orig);
+        }
+}

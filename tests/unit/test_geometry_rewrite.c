@@ -46,7 +46,7 @@ TEST(geometry_rewrite, an_out_parameter_is_not_a_stage_output)
         "}\n";
     GeometryInfo gi;
 
-    CHECK(mglRewriteGeometryShader(GS, &gi));
+    CHECK(mglRewriteGeometryShader(GS, &gi, false));
 
     if (gi.compute_src)
     {
@@ -81,7 +81,7 @@ TEST(geometry_rewrite, a_constant_location_is_kept)
         "}\n";
     GeometryInfo gi;
 
-    CHECK(mglRewriteGeometryShader(GS, &gi));
+    CHECK(mglRewriteGeometryShader(GS, &gi, false));
 
     if (gi.passthrough_src)
     {

@@ -387,3 +387,76 @@ GPU_TEST(fsr2, generates_a_reactive_mask)
     glDeleteTextures(2, t);
     sceneFree(&s);
 }
+
+// The dispatch encodes on MGL's command buffer with encoders of its own, so
+// every GL texture it uses is resolved before the first of them opens: a
+// reactive mask just written, with a composition mask folded into it, after
+// a dispatch, a draw, a masked clear or a fence left open and a whole clear
+// left waiting on a framebuffer.
+// A guard, not a regression test for 46b3fd6: it passes with that change
+// reverted, also under Metal validation and Guard Malloc. The second resolve
+// it removed could only do work if the mask changed between the two
+// resolves, and no GL call runs between them, so no GL program can make it
+// fail.
+GPU_TEST(fsr2, a_dispatch_with_masks_just_written_after_open_work)
+{
+    int how = mgl_open_work_child("fsr2.a_dispatch_with_masks_just_written_after_open_work");
+    Scene s;
+
+    if (how < 0)
+        return;
+    if (!sceneInit(&s)) {
+        sceneFree(&s);
+        return;
+    }
+
+    GLuint reactive = tex2D(GL_R16F, RW, RW), composition = tex2D(GL_R16F, RW, RW), other = tex2D(GL_RGBA8, RW, RW);
+    GLuint fbo = 0;
+    const float grey[4] = { 0.5f, 0.5f, 0.5f, 1 }, zero[4] = { 0, 0, 0, 0 }, half = 0.5f;
+    static float mask[RW * RW];
+    float *out = malloc(DW * DW * 4 * sizeof(float));
+
+    glClearTexImage(s.color, 0, GL_RGBA, GL_FLOAT, grey);
+    glClearTexImage(s.velocity, 0, GL_RG, GL_FLOAT, zero);
+    glClearTexImage(s.depth, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &half);
+    glClearTexImage(composition, 0, GL_RED, GL_FLOAT, zero);
+    glCreateFramebuffers(1, &fbo);
+    glNamedFramebufferTexture(fbo, GL_COLOR_ATTACHMENT0, other, 0);
+    mgl_drain_errors();
+
+    mgl_leave_open((MGLOpenWork)how);
+    for (int i = 0; i < RW * RW; i++)
+        mask[i] = 0.25f;
+    glTextureSubImage2D(reactive, 0, 0, 0, RW, RW, GL_RED, GL_FLOAT, mask);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    FfxFsr2DispatchDescription d;
+    memset(&d, 0, sizeof d);
+    d.color = ffxGetTextureResourceGL(s.color, RW, RW, GL_RGBA16F, NULL);
+    d.depth = ffxGetTextureResourceGL(s.depth, RW, RW, GL_DEPTH_COMPONENT32F, NULL);
+    d.motionVectors = ffxGetTextureResourceGL(s.velocity, RW, RW, GL_RG16F, NULL);
+    d.output = ffxGetTextureResourceGL(s.output, DW, DW, GL_RGBA16F, NULL);
+    d.reactive = ffxGetTextureResourceGL(reactive, RW, RW, GL_R16F, NULL);
+    d.transparencyAndComposition = ffxGetTextureResourceGL(composition, RW, RW, GL_R16F, NULL);
+    d.motionVectorScale.x = d.motionVectorScale.y = -RW;
+    d.renderSize.width = d.renderSize.height = RW;
+    d.preExposure = 1.0f;
+    d.reset = true;
+    CHECK_EQ_UINT(ffxFsr2ContextDispatch(&s.fsr, &d), FFX_OK);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, s.output);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, out);
+    const float *c = out + (DW / 2 * DW + DW / 2) * 4;
+    CHECK_MSG(fabsf(c[0] - 0.5f) < 0.1f && fabsf(c[1] - 0.5f) < 0.1f, "upscaled grey came back as %f %f %f",
+              c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    free(out);
+    glDeleteFramebuffers(1, &fbo);
+    GLuint t[3] = { reactive, composition, other };
+    glDeleteTextures(3, t);
+    sceneFree(&s);
+}

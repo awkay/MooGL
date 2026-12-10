@@ -381,6 +381,21 @@ void setVertexAttrib(GLMContext ctx, GLuint index, GLint size, GLenum type, GLbo
 
     ERROR_CHECK_RETURN(index < MAX_BINDABLE_BUFFERS, GL_INVALID_VALUE);
 
+    // the same pointer again: nothing below would change, so the arrays need
+    // no rebinding
+    {
+        BufferBinding *b = &VAO_STATE(bindings[index]);
+        GLintptr offset = (GLubyte *)pointer - (GLubyte *)NULL;
+
+        if (VAO_ATTRIB_STATE(index).size == size && VAO_ATTRIB_STATE(index).type == type &&
+            VAO_ATTRIB_STATE(index).normalized == normalized && VAO_ATTRIB_STATE(index).stride == stride &&
+            VAO_ATTRIB_STATE(index).pointer == offset && VAO_ATTRIB_STATE(index).relativeoffset == 0 &&
+            VAO_ATTRIB_STATE(index).buffer_bindingindex == index &&
+            VAO_ATTRIB_STATE(index).is_long == GL_FALSE && VAO_ATTRIB_STATE(index).is_integer == GL_FALSE &&
+            b->buffer == STATE(buffers[_ARRAY_BUFFER]) && b->offset == offset && b->stride == walk_stride)
+            return;
+    }
+
     VAO_ATTRIB_STATE(index).size = size;
     VAO_ATTRIB_STATE(index).type = type;
     VAO_ATTRIB_STATE(index).normalized = normalized;
@@ -629,6 +644,9 @@ void mglEnableVertexAttribArray(GLMContext ctx, GLuint index)
     if (!VAO())
         return;
 
+    if (STATE(vao)->enabled_attribs & (0x1 << index))
+        return;
+
     STATE(vao)->enabled_attribs |= (0x1 << index);
 
     VAO_STATE(dirty_bits) |= DIRTY_VAO;
@@ -641,6 +659,9 @@ void mglDisableVertexAttribArray(GLMContext ctx, GLuint index)
     // with no array object bound there is nothing to change; the conformance
     // suite expects this to pass quietly, as other drivers do
     if (!VAO())
+        return;
+
+    if (!(STATE(vao)->enabled_attribs & (0x1 << index)))
         return;
 
     STATE(vao)->enabled_attribs &= ~(0x1 << index);
@@ -693,7 +714,6 @@ void mglVertexArrayElementBuffer(GLMContext ctx, GLuint vaobj, GLuint buffer)
 
     ptr->element_array.buffer = buf_ptr;
 
-    buf_ptr->data.dirty_bits |= DIRTY_BUFFER;
     ptr->dirty_bits |= DIRTY_FBO_BINDING;
 }
 
@@ -774,6 +794,11 @@ void setAttribFormat(GLMContext ctx, VertexArray *vao, GLuint attribindex, GLint
             ERROR_RETURN(GL_INVALID_ENUM);
     }
 
+    if (vao->attrib[attribindex].size == size && vao->attrib[attribindex].type == type &&
+        vao->attrib[attribindex].is_long == GL_FALSE && vao->attrib[attribindex].is_integer == GL_FALSE &&
+        vao->attrib[attribindex].normalized == normalized && vao->attrib[attribindex].relativeoffset == relativeoffset)
+        return;
+
     vao->attrib[attribindex].size = size;
     vao->attrib[attribindex].type = type;
     vao->attrib[attribindex].is_long = GL_FALSE;
@@ -825,6 +850,11 @@ void setAttribIFormat(GLMContext ctx, VertexArray *vao, GLuint attribindex, GLin
         default:
             ERROR_RETURN(GL_INVALID_ENUM);
     }
+
+    if (vao->attrib[attribindex].size == size && vao->attrib[attribindex].type == type &&
+        vao->attrib[attribindex].is_long == GL_FALSE && vao->attrib[attribindex].is_integer == GL_TRUE &&
+        vao->attrib[attribindex].normalized == 0 && vao->attrib[attribindex].relativeoffset == relativeoffset)
+        return;
 
     vao->attrib[attribindex].size = size;
     vao->attrib[attribindex].type = type;

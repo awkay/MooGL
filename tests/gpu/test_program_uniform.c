@@ -5,6 +5,10 @@
  * glProgramUniform* DSA uniform entry points: all 47 forms.
  */
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
 #include "mgl_test.h"
 #include "harness.h"
 
@@ -1465,6 +1469,172 @@ GPU_TEST(program_uniform, more_plain_uniforms_than_buffer_slots)
     mgl_target_destroy(&t);
 }
 
+// Plain-table uniforms both stages read: the vertex stage copying a changed
+// one must not hide the change from the fragment stage's table.
+GPU_TEST(program_uniform, a_table_uniform_both_stages_read_updates_both)
+{
+    enum { N = 17 };
+    char vs[4096], fs[4096], log[2048] = "";
+    size_t a = 0, b = 0;
+    MGLTestTarget t;
+    GLuint p, vao;
+    GLint loc[N];
+
+    a += (size_t)snprintf(vs + a, sizeof vs - a, "#version 460 core\nout float v;\n");
+    b += (size_t)snprintf(fs + b, sizeof fs - b, "#version 460 core\nin float v;\nout vec4 o;\n");
+    for (int i = 0; i < N; i++)
+    {
+        a += (size_t)snprintf(vs + a, sizeof vs - a, "uniform float u%d;\n", i);
+        b += (size_t)snprintf(fs + b, sizeof fs - b, "uniform float u%d;\n", i);
+    }
+    a += (size_t)snprintf(vs + a, sizeof vs - a,
+                          "void main() {\n    float s = 0.0;\n");
+    b += (size_t)snprintf(fs + b, sizeof fs - b, "void main() {\n    float s = 0.0;\n");
+    for (int i = 0; i < N; i++)
+    {
+        a += (size_t)snprintf(vs + a, sizeof vs - a, "    s += u%d;\n", i);
+        b += (size_t)snprintf(fs + b, sizeof fs - b, "    s += u%d;\n", i);
+    }
+    a += (size_t)snprintf(vs + a, sizeof vs - a,
+                          "    v = s;\n"
+                          "    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0;\n"
+                          "    gl_Position = vec4(p, 0.0, 1.0);\n}\n");
+    b += (size_t)snprintf(fs + b, sizeof fs - b, "    o = vec4(v / 8.0, s / 8.0, 0.0, 1.0);\n}\n");
+
+    p = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(p != 0, "did not build: %s", log);
+    if (!p || !mgl_target_create(&t, 16, 8, GL_RGBA8, 0))
+        return;
+
+    glUseProgram(p);
+    for (int i = 0; i < N; i++)
+    {
+        char name[16];
+
+        snprintf(name, sizeof name, "u%d", i);
+        loc[i] = glGetUniformLocation(p, name);
+        glUniform1f(loc[i], 0.0f);
+    }
+    glUniform1f(loc[3], 2.0f);
+
+    mgl_target_bind(&t);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glEnable(GL_SCISSOR_TEST);
+
+    glScissor(0, 0, 8, 8);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glUniform1f(loc[3], 6.0f);
+    glScissor(8, 0, 8, 8);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_SCISSOR_TEST);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    unsigned char *px = mgl_read_rgba8(&t);
+
+    if (px)
+    {
+        unsigned char c[4];
+
+        mgl_pixel_at(px, &t, 4, 4, c);
+        CHECK_MSG(abs((int)c[0] - 64) <= 2 && abs((int)c[1] - 64) <= 2, "left: %d %d, want 64 64", c[0], c[1]);
+        mgl_pixel_at(px, &t, 12, 4, c);
+        CHECK_MSG(abs((int)c[0] - 191) <= 2 && abs((int)c[1] - 191) <= 2, "right: %d %d, want 191 191", c[0], c[1]);
+        free(px);
+    }
+
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(p);
+    mgl_target_destroy(&t);
+}
+
+// Plain-table uniforms changed one at a time between draws in one pass, then
+// after a flush, then after a vertex array switch: each draw sees the values
+// as they were when it was made.
+GPU_TEST(program_uniform, a_table_uniform_changed_between_draws_is_seen_by_each_draw)
+{
+    enum { N = 40, AREAS = 6, AW = 8, AH = 8 };
+    static const char *vs =
+        "#version 460 core\n"
+        "void main() {\n"
+        "    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0;\n"
+        "    gl_Position = vec4(p, 0.0, 1.0);\n"
+        "}\n";
+    char fs[8192], log[2048] = "";
+    size_t at = 0;
+    MGLTestTarget t;
+    GLuint p, vao[2];
+    GLint loc[N];
+
+    at += (size_t)snprintf(fs + at, sizeof fs - at, "#version 460 core\nout vec4 o;\n");
+    for (int i = 0; i < N; i++)
+        at += (size_t)snprintf(fs + at, sizeof fs - at, "uniform float u%d;\n", i);
+    at += (size_t)snprintf(fs + at, sizeof fs - at, "void main() {\n    float s = 0.0;\n");
+    for (int i = 0; i < N; i++)
+        at += (size_t)snprintf(fs + at, sizeof fs - at, "    s += u%d;\n", i);
+    at += (size_t)snprintf(fs + at, sizeof fs - at, "    o = vec4(s / 8.0, 0.0, 0.0, 1.0);\n}\n");
+
+    p = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(p != 0, "did not build: %s", log);
+    if (!p || !mgl_target_create(&t, AW * AREAS, AH, GL_RGBA8, 0))
+        return;
+
+    glUseProgram(p);
+    for (int i = 0; i < N; i++)
+    {
+        char name[16];
+
+        snprintf(name, sizeof name, "u%d", i);
+        loc[i] = glGetUniformLocation(p, name);
+        glUniform1f(loc[i], 0.0f);
+    }
+
+    mgl_target_bind(&t);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glGenVertexArrays(2, vao);
+    glBindVertexArray(vao[0]);
+    glEnable(GL_SCISSOR_TEST);
+
+    // area k: one more uniform, spread over the table, set to 1
+    for (int k = 0; k < AREAS; k++)
+    {
+        if (k == 4)
+            glFlush();
+        if (k == 5)
+            glBindVertexArray(vao[1]);
+
+        glUniform1f(loc[(k * 7 + 3) % N], 1.0f);
+        glScissor(k * AW, 0, AW, AH);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+    glDisable(GL_SCISSOR_TEST);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    unsigned char *px = mgl_read_rgba8(&t);
+
+    if (px)
+    {
+        for (int k = 0; k < AREAS; k++)
+        {
+            unsigned char c[4];
+            int want = (int)((k + 1) / 8.0f * 255.0f + 0.5f);
+
+            mgl_pixel_at(px, &t, k * AW + AW / 2, AH / 2, c);
+            CHECK_MSG(abs((int)c[0] - want) <= 2, "area %d: red %d, want %d", k, c[0], want);
+        }
+        free(px);
+    }
+
+    glUseProgram(0);
+    glDeleteVertexArrays(2, vao);
+    glDeleteProgram(p);
+    mgl_target_destroy(&t);
+}
+
 // A count above 1 is only for an array (GL 4.6 7.6.1); past an array's end
 // the extra values are ignored
 GPU_TEST(program_uniform, count_above_one_needs_an_array)
@@ -1537,4 +1707,875 @@ GPU_TEST(program_uniform, readback_converts_by_declared_type)
 
     glUseProgram(0);
     glDeleteProgram(p);
+}
+
+/* ---------- the location table: relinks, elements, members, other programs ---------- */
+
+static const char *VS_QUAD =
+    "#version 430 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+
+static GLuint shaderOf(GLenum type, const char *src)
+{
+    GLuint sh = glCreateShader(type);
+    GLint ok = GL_FALSE;
+    char log[1024] = "";
+
+    glShaderSource(sh, 1, &src, NULL);
+    glCompileShader(sh);
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    glGetShaderInfoLog(sh, sizeof log, NULL, log);
+    CHECK_MSG(ok == GL_TRUE, "compile: %s", log);
+    return sh;
+}
+
+// Draws the full-screen quad with the current program and reads the centre.
+static void drawCentre(MGLTestTarget *t, GLuint vao, unsigned char out[4])
+{
+    unsigned char *px;
+
+    mgl_target_bind(t);
+    glViewport(0, 0, t->width, t->height);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindVertexArray(vao);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    memset(out, 0, 4);
+    px = mgl_read_rgba8(t);
+    if (px)
+        mgl_pixel_at(px, t, t->width / 2, t->height / 2, out);
+    free(px);
+}
+
+#define PX_NEAR(a, b) (abs((int)(a) - (int)(b)) <= 3)
+#define PX_IS(p, r, g, b, a) (PX_NEAR((p)[0], r) && PX_NEAR((p)[1], g) && PX_NEAR((p)[2], b) && PX_NEAR((p)[3], a))
+
+// A relink moves a program's uniforms. A write after it must land on the
+// uniform now at that location, not on whatever was there before the link.
+GPU_TEST(program_uniform, a_write_after_relink_lands_on_the_new_uniform)
+{
+    static const char *FS_A =
+        "#version 430 core\n"
+        "layout(location = 0) uniform vec4 colour;\n"
+        "out vec4 o;\n"
+        "void main() { o = colour; }\n";
+    static const char *FS_B =
+        "#version 430 core\n"
+        "layout(location = 0) uniform vec4 other;\n"
+        "layout(location = 1) uniform float scale[2];\n"
+        "layout(location = 3) uniform vec4 colour;\n"
+        "out vec4 o;\n"
+        "void main() { o = colour * scale[1] + other; }\n";
+    MGLTestTarget t;
+    GLuint vbo, vao, prog = glCreateProgram();
+    GLuint vs = shaderOf(GL_VERTEX_SHADER, VS_QUAD);
+    GLuint fa = shaderOf(GL_FRAGMENT_SHADER, FS_A), fb = shaderOf(GL_FRAGMENT_SHADER, FS_B);
+    GLint ok = GL_FALSE;
+    GLfloat got[4] = { 0 };
+    unsigned char p[4];
+
+    if (!mgl_target_create(&t, 8, 8, GL_RGBA8, 0)) return;
+    vao = mgl_fullscreen_quad(&vbo);
+
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fa);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_TRUE);
+    glUseProgram(prog);
+    glUniform4f(0, 1, 0, 0, 1);
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 255, 0, 0, 255), "before the relink %d %d %d %d", p[0], p[1], p[2], p[3]);
+
+    glDetachShader(prog, fa);
+    glAttachShader(prog, fb);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_TRUE);
+    CHECK_EQ_INT(glGetUniformLocation(prog, "colour"), 3);
+    CHECK_EQ_INT(glGetUniformLocation(prog, "scale[1]"), 2);
+
+    glUseProgram(prog);
+    glUniform4f(0, 0, 0, 0, 0);
+    glUniform1f(2, 1.0f);
+    glUniform4f(3, 0, 1, 0, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glGetUniformfv(prog, 3, got);
+    CHECK_MSG(got[0] == 0 && got[1] == 1 && got[3] == 1, "colour %g %g %g %g", got[0], got[1], got[2], got[3]);
+    glGetUniformfv(prog, 2, got);
+    CHECK_MSG(got[0] == 1, "scale[1] %g", got[0]);
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 0, 255, 0, 255), "after the relink %d %d %d %d", p[0], p[1], p[2], p[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteShader(vs);
+    glDeleteShader(fa);
+    glDeleteShader(fb);
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// Elements of an array and members of a struct each have a location of their
+// own; a write to one, or a count running over several, changes only those.
+GPU_TEST(program_uniform, array_elements_and_struct_members_by_location)
+{
+    static const char *FS =
+        "#version 430 core\n"
+        "struct S { vec4 a; float b; };\n"
+        "layout(location = 0) uniform vec4 arr[3];\n"
+        "layout(location = 3) uniform S s;\n"
+        "out vec4 o;\n"
+        "void main() { o = arr[0] + arr[1] + arr[2] + s.a + vec4(s.b); }\n";
+    char log[2048] = { 0 };
+    GLuint prog = mgl_build_program(VS_QUAD, FS, log, sizeof log), vbo, vao;
+    GLint l_arr1, l_arr2, l_sa, l_sb;
+    GLfloat got[4] = { 0 };
+    MGLTestTarget t;
+    unsigned char p[4];
+
+    CHECK_MSG(prog != 0, "link: %s", log);
+    if (!prog || !mgl_target_create(&t, 8, 8, GL_RGBA8, 0)) return;
+    vao = mgl_fullscreen_quad(&vbo);
+
+    l_arr1 = glGetUniformLocation(prog, "arr[1]");
+    l_arr2 = glGetUniformLocation(prog, "arr[2]");
+    l_sa = glGetUniformLocation(prog, "s.a");
+    l_sb = glGetUniformLocation(prog, "s.b");
+    CHECK_EQ_INT(l_arr1, 1);
+    CHECK_EQ_INT(l_arr2, 2);
+    CHECK(l_sa >= 0 && l_sb >= 0 && l_sa != l_sb);
+
+    glUseProgram(prog);
+    glUniform4fv(0, 3, (const GLfloat[12]){ 0.5f, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0 });
+    // a count of two from the middle: arr[1] and arr[2], arr[0] untouched
+    glUniform4fv(l_arr1, 2, (const GLfloat[8]){ 0, 0.25f, 0, 0.25f,  0, 0.25f, 0, 0.25f });
+    glUniform4f(0, 0, 0, 0, 0);
+    glUniform4f(l_sa, 0, 0.5f, 0, 0.5f);
+    glUniform1f(l_sb, 0.0f);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glGetUniformfv(prog, 0, got);
+    CHECK_MSG(got[0] == 0 && got[1] == 0, "arr[0] %g %g", got[0], got[1]);
+    glGetUniformfv(prog, l_arr2, got);
+    CHECK_MSG(got[1] == 0.25f && got[3] == 0.25f, "arr[2] %g %g", got[1], got[3]);
+    glGetUniformfv(prog, l_sa, got);
+    CHECK_MSG(got[1] == 0.5f, "s.a %g", got[1]);
+
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 0, 255, 0, 255), "sum %d %d %d %d", p[0], p[1], p[2], p[3]);
+
+    // the member after it, then the element in the middle, on their own
+    glUniform1f(l_sb, 0.5f);
+    glUniform4f(l_arr2, 0, 0, 0, 0);
+    glGetUniformfv(prog, l_sb, got);
+    CHECK_MSG(got[0] == 0.5f, "s.b %g", got[0]);
+    glGetUniformfv(prog, l_arr1, got);
+    CHECK_MSG(got[1] == 0.25f, "arr[1] after arr[2] %g", got[1]);
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 128, 255, 128, 255), "after s.b %d %d %d %d", p[0], p[1], p[2], p[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// glProgramUniform names its program: the current one keeps its own values.
+GPU_TEST(program_uniform, program_uniform_on_a_program_not_in_use)
+{
+    static const char *FS =
+        "#version 430 core\n"
+        "uniform float pad;\n"
+        "uniform vec4 colour;\n"
+        "uniform sampler2D tex[2];\n"
+        "out vec4 o;\n"
+        "void main() { o = colour + vec4(pad) + texture(tex[1], vec2(0.5)) * 0.0; }\n";
+    char log[2048] = { 0 };
+    GLuint p = mgl_build_program(VS_QUAD, FS, log, sizeof log);
+    GLuint q = mgl_build_program(VS_QUAD, FS, log, sizeof log);
+    GLuint vbo, vao;
+    GLint lp, lq, ltex;
+    GLfloat got[4] = { 0 };
+    GLint unit = -1;
+    MGLTestTarget t;
+    unsigned char px[4];
+
+    CHECK_MSG(p != 0 && q != 0, "link: %s", log);
+    if (!p || !q || !mgl_target_create(&t, 8, 8, GL_RGBA8, 0)) return;
+    vao = mgl_fullscreen_quad(&vbo);
+
+    lp = glGetUniformLocation(p, "colour");
+    lq = glGetUniformLocation(q, "colour");
+    ltex = glGetUniformLocation(q, "tex[1]");
+    CHECK(lp >= 0 && lq >= 0 && ltex >= 0);
+
+    glUseProgram(p);
+    glUniform4f(lp, 1, 0, 0, 1);
+    glProgramUniform4f(q, lq, 0, 0, 1, 1);
+    glProgramUniform1i(q, ltex, 3);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glGetUniformfv(p, lp, got);
+    CHECK_MSG(got[0] == 1 && got[2] == 0, "current %g %g", got[0], got[2]);
+    glGetUniformfv(q, lq, got);
+    CHECK_MSG(got[0] == 0 && got[2] == 1, "other %g %g", got[0], got[2]);
+    glGetUniformiv(q, ltex, &unit);
+    CHECK_EQ_INT(unit, 3);
+    glGetUniformiv(p, glGetUniformLocation(p, "tex[1]"), &unit);
+    CHECK_EQ_INT(unit, 0);
+
+    drawCentre(&t, vao, px);
+    CHECK_MSG(PX_IS(px, 255, 0, 0, 255), "current program %d %d %d", px[0], px[1], px[2]);
+    glUseProgram(q);
+    drawCentre(&t, vao, px);
+    CHECK_MSG(PX_IS(px, 0, 0, 255, 255), "other program %d %d %d", px[0], px[1], px[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    // -1 is ignored; a location no uniform could have is an error
+    glUniform4f(-1, 1, 1, 1, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glProgramUniform4f(p, -1, 1, 1, 1, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glUniform4f(-2, 1, 1, 1, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glProgramUniform4f(p, 1 << 20, 1, 1, 1, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glGetUniformfv(q, lq, got);
+    CHECK_MSG(got[0] == 0 && got[2] == 1, "after the bad writes %g %g", got[0], got[2]);
+
+    glUseProgram(0);
+    glDeleteProgram(p);
+    glDeleteProgram(q);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// gl_DepthRange is written by the driver before each draw; a change between
+// two draws of one program reaches the second, and so does changing it back.
+GPU_TEST(program_uniform, depth_range_changes_between_draws_of_one_program)
+{
+    static const char *FS =
+        "#version 430 core\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(gl_DepthRange.near, gl_DepthRange.far, gl_DepthRange.diff, 1.0); }\n";
+    char log[2048] = { 0 };
+    GLuint prog = mgl_build_program(VS_QUAD, FS, log, sizeof log), vbo, vao;
+    MGLTestTarget t;
+    unsigned char p[4];
+
+    CHECK_MSG(prog != 0, "link: %s", log);
+    if (!prog || !mgl_target_create(&t, 8, 8, GL_RGBA8, 0)) return;
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+
+    glDepthRange(0.0, 1.0);
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 0, 255, 255, 255), "0..1 %d %d %d", p[0], p[1], p[2]);
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 0, 255, 255, 255), "0..1 again %d %d %d", p[0], p[1], p[2]);
+
+    glDepthRange(0.5, 1.0);
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 128, 255, 128, 255), "0.5..1 %d %d %d", p[0], p[1], p[2]);
+
+    glDepthRange(0.0, 1.0);
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 0, 255, 255, 255), "back to 0..1 %d %d %d", p[0], p[1], p[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+/* ---------- a relink starts the uniforms over; a failed one keeps them ---------- */
+
+// GL 4.6 §7.6: a successful link initialises every active default-block
+// uniform as GLSL says (its initialiser, else zero; a sampler to its
+// layout(binding), else 0), and block bindings start again from
+// layout(binding), else 0 (§7.6.3). A failed link leaves the executable and
+// its values alone (§7.3).
+static const char *FS_RESET =
+    "#version 430 core\n"
+    "uniform vec4 c;\n"
+    "uniform float k = 0.5;\n"
+    "uniform sampler2D s;\n"
+    "layout(binding = 2) uniform sampler2D s2;\n"
+    "layout(std140) uniform Blk { vec4 b; };\n"
+    "layout(std140, binding = 4) uniform Blk2 { vec4 b2; };\n"
+    "out vec4 o;\n"
+    "void main() {\n"
+    "    o = c + vec4(0.0, k, 0.0, 0.0) + texture(s, vec2(0.5)) * vec4(0.0, 0.0, 1.0, 0.0) +\n"
+    "        0.0 * (texture(s2, vec2(0.5)) + b + b2);\n"
+    "}\n";
+
+// a 1x1 texture of one colour on a unit
+static GLuint unitTexture(GLuint unit, GLubyte r, GLubyte g, GLubyte b)
+{
+    GLubyte px[4] = { r, g, b, 255 };
+    GLuint tex = 0;
+
+    glActiveTexture(GL_TEXTURE0 + unit);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glActiveTexture(GL_TEXTURE0);
+    return tex;
+}
+
+// the locations setResetUniforms set through: a link that fails assigns none
+// (GL 4.6 7.3.1), so what is checked after one goes through these
+static GLint setLoc[4];
+
+static void setResetUniforms(GLuint prog)
+{
+    static const char *names[4] = { "c", "k", "s", "s2" };
+
+    for (int i = 0; i < 4; i++)
+        setLoc[i] = glGetUniformLocation(prog, names[i]);
+    glProgramUniform4f(prog, setLoc[0], 1, 0, 0, 1);
+    glProgramUniform1f(prog, setLoc[1], 1.0f);
+    glProgramUniform1i(prog, setLoc[2], 3);
+    glProgramUniform1i(prog, setLoc[3], 5);
+    glUniformBlockBinding(prog, glGetUniformBlockIndex(prog, "Blk"), 6);
+    glUniformBlockBinding(prog, glGetUniformBlockIndex(prog, "Blk2"), 7);
+}
+
+// what setResetUniforms set, still there
+static void checkSetUniforms(GLuint prog, const char *when)
+{
+    GLfloat f[4] = { 0 };
+    GLint i = -1;
+
+    glGetUniformfv(prog, setLoc[0], f);
+    CHECK_MSG(f[0] == 1 && f[1] == 0 && f[3] == 1, "%s: c reads %g %g %g %g", when, f[0], f[1], f[2], f[3]);
+    glGetUniformfv(prog, setLoc[1], f);
+    CHECK_MSG(f[0] == 1, "%s: k reads %g", when, f[0]);
+    glGetUniformiv(prog, setLoc[2], &i);
+    CHECK_MSG(i == 3, "%s: s reads %d", when, i);
+    glGetUniformiv(prog, setLoc[3], &i);
+    CHECK_MSG(i == 5, "%s: s2 reads %d", when, i);
+
+    // a failed link leaves no active block to ask about (GL 4.6 7.3: "any
+    // information about a previous link ... is lost"), so the bindings the
+    // kept executable still has cannot be read back
+    GLint linked = GL_FALSE;
+
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (!linked)
+    {
+        CHECK_MSG(glGetUniformBlockIndex(prog, "Blk") == GL_INVALID_INDEX, "%s: Blk is still an active block", when);
+        CHECK_MSG(glGetUniformBlockIndex(prog, "Blk2") == GL_INVALID_INDEX, "%s: Blk2 is still an active block", when);
+        return;
+    }
+    glGetActiveUniformBlockiv(prog, glGetUniformBlockIndex(prog, "Blk"), GL_UNIFORM_BLOCK_BINDING, &i);
+    CHECK_MSG(i == 6, "%s: Blk's binding reads %d", when, i);
+    glGetActiveUniformBlockiv(prog, glGetUniformBlockIndex(prog, "Blk2"), GL_UNIFORM_BLOCK_BINDING, &i);
+    CHECK_MSG(i == 7, "%s: Blk2's binding reads %d", when, i);
+}
+
+// what a link starts them with
+static void checkLinkUniforms(GLuint prog, const char *when)
+{
+    GLfloat f[4] = { -1, -1, -1, -1 };
+    GLint i = -1;
+
+    glGetUniformfv(prog, glGetUniformLocation(prog, "c"), f);
+    CHECK_MSG(f[0] == 0 && f[1] == 0 && f[2] == 0 && f[3] == 0, "%s: c reads %g %g %g %g", when, f[0], f[1], f[2], f[3]);
+    glGetUniformfv(prog, glGetUniformLocation(prog, "k"), f);
+    CHECK_MSG(f[0] == 0.5f, "%s: k reads %g, want its initialiser 0.5", when, f[0]);
+    glGetUniformiv(prog, glGetUniformLocation(prog, "s"), &i);
+    CHECK_MSG(i == 0, "%s: s reads %d", when, i);
+    glGetUniformiv(prog, glGetUniformLocation(prog, "s2"), &i);
+    CHECK_MSG(i == 2, "%s: s2 reads %d, want its layout binding 2", when, i);
+    glGetActiveUniformBlockiv(prog, glGetUniformBlockIndex(prog, "Blk"), GL_UNIFORM_BLOCK_BINDING, &i);
+    CHECK_MSG(i == 0, "%s: Blk's binding reads %d", when, i);
+    glGetActiveUniformBlockiv(prog, glGetUniformBlockIndex(prog, "Blk2"), GL_UNIFORM_BLOCK_BINDING, &i);
+    CHECK_MSG(i == 4, "%s: Blk2's binding reads %d, want its layout binding 4", when, i);
+}
+
+GPU_TEST(program_uniform, a_relink_starts_every_uniform_over)
+{
+    MGLTestTarget t;
+    GLuint vbo, vao, prog = glCreateProgram();
+    GLuint vs = shaderOf(GL_VERTEX_SHADER, VS_QUAD), fs = shaderOf(GL_FRAGMENT_SHADER, FS_RESET);
+    GLuint blue, black;
+    GLint ok = GL_FALSE;
+    unsigned char p[4];
+
+    // the target's own texture goes on unit 0 first
+    if (!mgl_target_create(&t, 8, 8, GL_RGBA8, 0)) return;
+    vao = mgl_fullscreen_quad(&vbo);
+    blue = unitTexture(0, 0, 0, 255);
+    black = unitTexture(3, 0, 0, 0);
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_TRUE);
+    checkLinkUniforms(prog, "first link");
+
+    glUseProgram(prog);
+    setResetUniforms(prog);
+    checkSetUniforms(prog, "set");
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 255, 255, 0, 255), "before the relink %d %d %d %d", p[0], p[1], p[2], p[3]);
+
+    // relinked while in use, with nothing changed
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_TRUE);
+    checkLinkUniforms(prog, "relink");
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 0, 128, 255, 0), "after the relink %d %d %d %d, want 0 128 255 0", p[0], p[1], p[2], p[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &blue);
+    glDeleteTextures(1, &black);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+GPU_TEST(program_uniform, a_failed_relink_keeps_the_program_and_its_values)
+{
+    static const char *FS_BAD = "#version 430 core\nout vec4 o;\nvoid main() { o = nothing; }\n";
+    MGLTestTarget t;
+    GLuint vbo, vao, prog = glCreateProgram();
+    GLuint vs = shaderOf(GL_VERTEX_SHADER, VS_QUAD), fs = shaderOf(GL_FRAGMENT_SHADER, FS_RESET);
+    GLuint bad = glCreateShader(GL_FRAGMENT_SHADER);
+    GLuint blue, black;
+    GLint ok = GL_FALSE;
+    unsigned char p[4];
+
+    // the target's own texture goes on unit 0 first
+    if (!mgl_target_create(&t, 8, 8, GL_RGBA8, 0)) return;
+    vao = mgl_fullscreen_quad(&vbo);
+    blue = unitTexture(0, 0, 0, 255);
+    black = unitTexture(3, 0, 0, 0);
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glUseProgram(prog);
+    setResetUniforms(prog);
+
+    glShaderSource(bad, 1, &FS_BAD, NULL);
+    glCompileShader(bad);
+    glDetachShader(prog, fs);
+    glAttachShader(prog, bad);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_FALSE);
+    mgl_drain_errors();
+
+    checkSetUniforms(prog, "failed relink");
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 255, 255, 0, 255), "after the failed relink %d %d %d %d", p[0], p[1], p[2], p[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    // no location is handed out for it now (7.3.1)
+    CHECK_EQ_INT(glGetUniformLocation(prog, "c"), -1);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
+
+    // and a value set after it, through the location from before, still
+    // reaches the old executable
+    glUniform4f(setLoc[0], 0, 0, 0, 1);
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 0, 255, 0, 255), "set after the failed relink %d %d %d %d", p[0], p[1], p[2], p[3]);
+
+    glUseProgram(0);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    glDeleteShader(bad);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &blue);
+    glDeleteTextures(1, &black);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A relink that glslang accepts but the library refuses later on -- a
+// feedback varying no stage writes, a lone tessellation control stage, a
+// compute stage beside the others, two stages giving one uniform location,
+// two stages redeclaring gl_PerVertex differently -- still leaves the program in use drawing with
+// its old executable and its old values (§7.3).
+enum { LATE_XFB_NAME, LATE_LONE_TCS, LATE_COMPUTE, LATE_LOCATION, LATE_INTERFACE, LATE_KINDS };
+static const char *const LATE_NAME[LATE_KINDS] = {
+    "a feedback varying no stage writes", "a lone tessellation control stage",
+    "a compute stage beside the others", "one uniform location in two stages",
+    "two stages redeclaring gl_PerVertex differently",
+};
+
+static void lateRelinkFailure(int kind)
+{
+    static const char *TCS =
+        "#version 430 core\n"
+        "layout(vertices = 3) out;\n"
+        "void main() { gl_TessLevelOuter[0] = 1.0; gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position; }\n";
+    static const char *CS =
+        "#version 430 core\nlayout(local_size_x = 1) in;\nvoid main() {}\n";
+    static const char *VS_LOC =
+        "#version 430 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "layout(location = 9) uniform vec4 vloc;\n"
+        "void main() { gl_Position = vec4(pos, 0.0, 1.0) + 0.0 * vloc; }\n";
+    static const char *FS_LOC =
+        "#version 430 core\n"
+        "layout(location = 9) uniform vec4 floc;\n"
+        "out vec4 o;\n"
+        "void main() { o = floc; }\n";
+    static const char *VS_PV =
+        "#version 430 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "out gl_PerVertex { vec4 gl_Position; };\n"
+        "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char *GS_PV =
+        "#version 430 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "in gl_PerVertex { vec4 gl_Position; float gl_PointSize; } gl_in[];\n"
+        "void main() { for (int i = 0; i < 3; i++) { gl_Position = gl_in[i].gl_Position; EmitVertex(); } EndPrimitive(); }\n";
+    static const char *misspelt[] = { "misspelt" };
+    MGLTestTarget t;
+    GLuint vbo, vao, prog = glCreateProgram();
+    GLuint vs = shaderOf(GL_VERTEX_SHADER, VS_QUAD), fs = shaderOf(GL_FRAGMENT_SHADER, FS_RESET);
+    GLuint extra[2] = { 0, 0 };
+    GLuint blue, black;
+    GLint ok = GL_FALSE;
+    unsigned char p[4];
+    char when[128];
+
+    snprintf(when, sizeof when, "after a relink refused for %s", LATE_NAME[kind]);
+    if (!mgl_target_create(&t, 8, 8, GL_RGBA8, 0)) return;
+    vao = mgl_fullscreen_quad(&vbo);
+    blue = unitTexture(0, 0, 0, 255);
+    black = unitTexture(3, 0, 0, 0);
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glUseProgram(prog);
+    setResetUniforms(prog);
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 255, 255, 0, 255), "%s: before it %d %d %d %d", LATE_NAME[kind], p[0], p[1], p[2], p[3]);
+
+    switch (kind)
+    {
+        case LATE_XFB_NAME:
+            glTransformFeedbackVaryings(prog, 1, misspelt, GL_INTERLEAVED_ATTRIBS);
+            break;
+        case LATE_LONE_TCS:
+            extra[0] = shaderOf(GL_TESS_CONTROL_SHADER, TCS);
+            glAttachShader(prog, extra[0]);
+            break;
+        case LATE_COMPUTE:
+            extra[0] = shaderOf(GL_COMPUTE_SHADER, CS);
+            glAttachShader(prog, extra[0]);
+            break;
+        case LATE_LOCATION:
+            extra[0] = shaderOf(GL_VERTEX_SHADER, VS_LOC);
+            extra[1] = shaderOf(GL_FRAGMENT_SHADER, FS_LOC);
+            glDetachShader(prog, vs);
+            glDetachShader(prog, fs);
+            glAttachShader(prog, extra[0]);
+            glAttachShader(prog, extra[1]);
+            break;
+        case LATE_INTERFACE:
+            extra[0] = shaderOf(GL_VERTEX_SHADER, VS_PV);
+            extra[1] = shaderOf(GL_GEOMETRY_SHADER, GS_PV);
+            glDetachShader(prog, vs);
+            glAttachShader(prog, extra[0]);
+            glAttachShader(prog, extra[1]);
+            break;
+    }
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK_MSG(ok == GL_FALSE, "%s: the relink was accepted", LATE_NAME[kind]);
+    mgl_drain_errors();
+
+    checkSetUniforms(prog, when);
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 255, 255, 0, 255), "%s: drew %d %d %d %d", when, p[0], p[1], p[2], p[3]);
+    mgl_drain_errors();
+
+    glUseProgram(0);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    for (int i = 0; i < 2; i++)
+        if (extra[i])
+            glDeleteShader(extra[i]);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &blue);
+    glDeleteTextures(1, &black);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+GPU_TEST(program_uniform, a_relink_refused_after_glslang_accepted_it_keeps_the_program_and_its_values)
+{
+    for (int kind = 0; kind < LATE_KINDS; kind++)
+        lateRelinkFailure(kind);
+}
+
+GPU_TEST(program_uniform, a_relinked_separable_program_starts_over_in_its_pipeline)
+{
+    MGLTestTarget t;
+    GLuint vbo, vao, pipe = 0;
+    GLuint vsp = glCreateProgram(), fsp = glCreateProgram();
+    GLuint vs = shaderOf(GL_VERTEX_SHADER, VS_QUAD), fs = shaderOf(GL_FRAGMENT_SHADER, FS_RESET);
+    GLuint blue, black;
+    GLint ok = GL_FALSE;
+    unsigned char p[4];
+
+    // the target's own texture goes on unit 0 first
+    if (!mgl_target_create(&t, 8, 8, GL_RGBA8, 0)) return;
+    vao = mgl_fullscreen_quad(&vbo);
+    blue = unitTexture(0, 0, 0, 255);
+    black = unitTexture(3, 0, 0, 0);
+    glProgramParameteri(vsp, GL_PROGRAM_SEPARABLE, GL_TRUE);
+    glProgramParameteri(fsp, GL_PROGRAM_SEPARABLE, GL_TRUE);
+    glAttachShader(vsp, vs);
+    glAttachShader(fsp, fs);
+    glLinkProgram(vsp);
+    glLinkProgram(fsp);
+    glGetProgramiv(fsp, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_TRUE);
+    glGenProgramPipelines(1, &pipe);
+    glUseProgramStages(pipe, GL_VERTEX_SHADER_BIT, vsp);
+    glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, fsp);
+    glBindProgramPipeline(pipe);
+
+    setResetUniforms(fsp);
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 255, 255, 0, 255), "before the relink %d %d %d %d", p[0], p[1], p[2], p[3]);
+
+    glLinkProgram(fsp);
+    glGetProgramiv(fsp, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_TRUE);
+    checkLinkUniforms(fsp, "separable relink");
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 0, 128, 255, 0), "after the relink %d %d %d %d, want 0 128 255 0", p[0], p[1], p[2], p[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindProgramPipeline(0);
+    glDeleteProgramPipelines(1, &pipe);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    glDeleteProgram(vsp);
+    glDeleteProgram(fsp);
+    glDeleteTextures(1, &blue);
+    glDeleteTextures(1, &black);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// GL 4.6 7.3 after a failed relink: a program in use keeps its executable and
+// values -- in use as the current program, or as a stage of any program
+// pipeline object, bound or not -- but cannot be made current again
+// (UseProgram, UseProgramStages) until it links; BindProgramPipeline still
+// brings back a pipeline that holds it. Queries see no trace of the old link.
+static const char *FS_COL =
+    "#version 430 core\nuniform vec4 col;\nout vec4 o;\nvoid main() { o = col; }\n";
+static const char *CS_EMPTY = "#version 430 core\nlayout(local_size_x = 1) in;\nvoid main() {}\n";
+
+GPU_TEST(program_uniform, a_failed_relink_of_a_program_in_an_unbound_pipeline_keeps_it_there)
+{
+    MGLTestTarget t;
+    GLuint vbo, vao, pipe = 0;
+    GLuint vp = glCreateProgram(), fp = glCreateProgram();
+    GLuint vs = shaderOf(GL_VERTEX_SHADER, VS_QUAD), fs = shaderOf(GL_FRAGMENT_SHADER, FS_COL),
+           cs = shaderOf(GL_COMPUTE_SHADER, CS_EMPTY);
+    GLint ok = GL_TRUE;
+    unsigned char p[4];
+
+    if (!mgl_target_create(&t, 8, 8, GL_RGBA8, 0)) return;
+    vao = mgl_fullscreen_quad(&vbo);
+    glProgramParameteri(vp, GL_PROGRAM_SEPARABLE, GL_TRUE);
+    glProgramParameteri(fp, GL_PROGRAM_SEPARABLE, GL_TRUE);
+    glAttachShader(vp, vs);
+    glLinkProgram(vp);
+    glAttachShader(fp, fs);
+    glLinkProgram(fp);
+    glProgramUniform4f(fp, glGetUniformLocation(fp, "col"), 0, 1, 0, 1);
+    glGenProgramPipelines(1, &pipe);
+    glUseProgramStages(pipe, GL_VERTEX_SHADER_BIT, vp);
+    glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, fp);
+
+    // compute beside a fragment stage: the link fails only after glslang
+    glAttachShader(fp, cs);
+    glLinkProgram(fp);
+    glGetProgramiv(fp, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_FALSE);
+    mgl_drain_errors();
+
+    glBindProgramPipeline(pipe);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 0, 255, 0, 255), "the unbound pipeline lost its fragment program: %d %d %d %d",
+              p[0], p[1], p[2], p[3]);
+
+    // and it cannot be put in a pipeline again until it links
+    glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, fp);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 0, 255, 0, 255), "the refused glUseProgramStages changed the pipeline: %d %d %d %d",
+              p[0], p[1], p[2], p[3]);
+
+    glBindProgramPipeline(0);
+    mgl_drain_errors();
+    glDeleteProgramPipelines(1, &pipe);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    glDeleteShader(cs);
+    glDeleteProgram(vp);
+    glDeleteProgram(fp);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+GPU_TEST(program_uniform, a_program_whose_last_link_failed_cannot_be_made_current)
+{
+    static const char *misspelt[] = { "misspelt" };
+    GLuint vs = shaderOf(GL_VERTEX_SHADER, VS_QUAD), fs = shaderOf(GL_FRAGMENT_SHADER, FS_COL);
+
+    // not in use: the late failure tears it down, and it cannot be used
+    // in use: it keeps drawing, but once put down cannot be taken up again
+    for (int in_use = 0; in_use < 2; in_use++)
+    {
+        GLuint prog = glCreateProgram();
+        GLint ok = GL_TRUE;
+
+        glAttachShader(prog, vs);
+        glAttachShader(prog, fs);
+        glLinkProgram(prog);
+        if (in_use)
+            glUseProgram(prog);
+        glTransformFeedbackVaryings(prog, 1, misspelt, GL_INTERLEAVED_ATTRIBS);
+        glLinkProgram(prog);
+        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        CHECK_EQ_INT(ok, GL_FALSE);
+        mgl_drain_errors();
+
+        glUseProgram(0);
+        glUseProgram(prog);
+        CHECK_MSG(glGetError() == GL_INVALID_OPERATION, "glUseProgram took a program whose last link failed (%s)",
+                  in_use ? "in use at the relink" : "not in use");
+
+        glUseProgram(0);
+        mgl_drain_errors();
+        glDeleteProgram(prog);
+    }
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+}
+
+GPU_TEST(program_uniform, a_failed_relink_in_use_leaves_nothing_of_the_old_link_to_query)
+{
+    static const char *misspelt[] = { "misspelt" };
+    MGLTestTarget t;
+    GLuint vbo, vao, prog = glCreateProgram();
+    GLuint vs = shaderOf(GL_VERTEX_SHADER, VS_QUAD), fs = shaderOf(GL_FRAGMENT_SHADER, FS_COL);
+    GLint n = -1, ok = GL_TRUE;
+    GLsizei len;
+    GLint size;
+    GLenum type;
+    char name[64];
+    unsigned char p[4];
+
+    if (!mgl_target_create(&t, 8, 8, GL_RGBA8, 0)) return;
+    vao = mgl_fullscreen_quad(&vbo);
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glUseProgram(prog);
+    glUniform4f(glGetUniformLocation(prog, "col"), 0, 0, 1, 1);
+    glGetProgramiv(prog, GL_ACTIVE_UNIFORMS, &n);
+    CHECK_EQ_INT(n, 1);
+
+    glTransformFeedbackVaryings(prog, 1, misspelt, GL_INTERLEAVED_ATTRIBS);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_FALSE);
+    mgl_drain_errors();
+
+    static const GLenum counts[] = { GL_ACTIVE_UNIFORMS, GL_ACTIVE_UNIFORM_MAX_LENGTH, GL_ACTIVE_ATTRIBUTES,
+                                     GL_ACTIVE_ATTRIBUTE_MAX_LENGTH, GL_ACTIVE_UNIFORM_BLOCKS };
+    for (size_t i = 0; i < sizeof counts / sizeof counts[0]; i++)
+    {
+        n = -1;
+        glGetProgramiv(prog, counts[i], &n);
+        CHECK_MSG(n == 0, "glGetProgramiv(0x%x) after the failed relink reports %d of the old link", counts[i], n);
+    }
+    glGetActiveUniform(prog, 0, sizeof name, &len, &size, &type, name);
+    CHECK_MSG(glGetError() == GL_INVALID_VALUE, "glGetActiveUniform(0) still named a uniform of the old link");
+
+    // no locations or indices either (7.3.1): each command refuses
+    mgl_drain_errors();
+    {
+        GLint r[8];
+        static const char *what[8] = {
+            "glGetUniformLocation", "glGetProgramResourceLocation", "glGetProgramResourceLocationIndex",
+            "glGetAttribLocation", "glGetFragDataLocation", "glGetFragDataIndex",
+            "glGetSubroutineUniformLocation", "glGetSubroutineIndex",
+        };
+        GLenum e[8];
+
+        r[0] = glGetUniformLocation(prog, "col");                              e[0] = glGetError();
+        r[1] = glGetProgramResourceLocation(prog, GL_UNIFORM, "col");          e[1] = glGetError();
+        r[2] = glGetProgramResourceLocationIndex(prog, GL_PROGRAM_OUTPUT, "o"); e[2] = glGetError();
+        r[3] = glGetAttribLocation(prog, "pos");                               e[3] = glGetError();
+        r[4] = glGetFragDataLocation(prog, "o");                               e[4] = glGetError();
+        r[5] = glGetFragDataIndex(prog, "o");                                  e[5] = glGetError();
+        r[6] = glGetSubroutineUniformLocation(prog, GL_FRAGMENT_SHADER, "x");  e[6] = glGetError();
+        r[7] = (GLint)glGetSubroutineIndex(prog, GL_FRAGMENT_SHADER, "x");     e[7] = glGetError();
+        for (int i = 0; i < 8; i++)
+        {
+            GLint none = i == 7 ? (GLint)GL_INVALID_INDEX : -1;
+
+            CHECK_MSG(e[i] == GL_INVALID_OPERATION && r[i] == none,
+                      "%s after the failed relink gave %d, error 0x%x; want %d, INVALID_OPERATION", what[i], r[i],
+                      e[i], none);
+        }
+    }
+    n = -1;
+    glGetProgramInterfaceiv(prog, GL_UNIFORM, GL_ACTIVE_RESOURCES, &n);
+    CHECK_MSG(n == 0, "GL_UNIFORM's active resources after the failed relink: %d", n);
+    n = -1;
+    glGetProgramInterfaceiv(prog, GL_PROGRAM_INPUT, GL_ACTIVE_RESOURCES, &n);
+    CHECK_MSG(n == 0, "GL_PROGRAM_INPUT's active resources after the failed relink: %d", n);
+    mgl_drain_errors();
+
+    // the executable in use still draws, with its value
+    drawCentre(&t, vao, p);
+    CHECK_MSG(PX_IS(p, 0, 0, 255, 255), "the program in use stopped drawing its value: %d %d %d %d",
+              p[0], p[1], p[2], p[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
 }

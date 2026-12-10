@@ -121,6 +121,9 @@ struct MGLCompat_t {
     // the same for lights, materials, fog, clip planes, texgen and texture
     // environment values
     GLuint values_serial;
+    // never the same for two contexts, so a program used by both knows whose
+    // serials it last saw
+    GLuint id;
 
     // --- vertex arrays ---
     GLuint client_active_texture;

@@ -691,8 +691,12 @@ static void leave(GLMContext ctx)
         if (how == SKIP)                              \
             return;                                   \
         MglWideDraw wide;                             \
+        MglCullDraw cull = { NULL };                  \
         mglWideLinesEnter(ctx, (compute) ? 0 : DRAW_MODE, &wide); \
+        if (!(compute))                               \
+            mglCullTwinEnter(ctx, DRAW_MODE, &cull);  \
         fn args;                                      \
+        mglCullTwinLeave(ctx, &cull);                 \
         mglWideLinesLeave(ctx, &wide);                \
         if (how == RUN_SWAPPED)                       \
             leave(ctx);                               \

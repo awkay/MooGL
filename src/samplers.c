@@ -180,6 +180,7 @@ void mglDeleteSamplers(GLMContext ctx, GLsizei count, const GLuint *samplers)
             if (ctx->state.texture_samplers[i] == ptr)
             {
                 ctx->state.texture_samplers[i] = NULL;
+                ctx->state.dirty_bits |= DIRTY_SAMPLER;
             }
         }
 
@@ -298,6 +299,15 @@ static bool sampler_value_ok(GLenum pname, GLint value)
     return true;
 }
 
+// The Metal sampler is made again from the new parameters. The unit's slot
+// on the encoder still holds the old one, so the next draw must send the
+// texture state again even though no binding changed.
+static void samplerChanged(GLMContext ctx, Sampler *ptr)
+{
+    ptr->dirty_bits |= DIRTY_SAMPLER_PARAM;
+    ctx->state.dirty_bits |= DIRTY_SAMPLER;
+}
+
 // caller passes the value in both forms; each parameter picks the one it wants
 static bool setSamplerScalar(GLMContext ctx, Sampler *ptr, GLenum pname, GLint iv, GLfloat fv)
 {
@@ -345,14 +355,14 @@ static bool setSamplerScalar(GLMContext ctx, Sampler *ptr, GLenum pname, GLint i
         case GL_TEXTURE_MAX_ANISOTROPY: params->max_anisotropy = fv; break;
     }
 
-    ptr->dirty_bits |= DIRTY_SAMPLER_PARAM;
+    samplerChanged(ctx, ptr);
 
     return true;
 }
 
 // the border colour is one piece of state with a float, a signed and an
 // unsigned reading; keep all three in step
-static void setSamplerBorderColor(Sampler *ptr, const GLfloat *f, const GLint *i, const GLuint *ui)
+static void setSamplerBorderColor(GLMContext ctx, Sampler *ptr, const GLfloat *f, const GLint *i, const GLuint *ui)
 {
     TextureParameter *params = &ptr->params;
 
@@ -363,7 +373,7 @@ static void setSamplerBorderColor(Sampler *ptr, const GLfloat *f, const GLint *i
         params->border_color_ui[n] = ui ? ui[n] : (f ? (GLuint)f[n]  : (GLuint)i[n]);
     }
 
-    ptr->dirty_bits |= DIRTY_SAMPLER_PARAM;
+    samplerChanged(ctx, ptr);
 }
 
 static bool getSamplerScalar(GLMContext ctx, Sampler *ptr, GLenum pname, GLfloat *fv)
@@ -402,7 +412,8 @@ void mglSamplerParameterf(GLMContext ctx, GLuint sampler, GLenum pname, GLfloat 
 
     ptr = findSampler(ctx, sampler);
 
-    ERROR_CHECK_RETURN(ptr, GL_INVALID_OPERATION);
+    // ARB_bindless_texture: a sampler a handle names keeps its parameters
+    ERROR_CHECK_RETURN(ptr && !ptr->has_handle, GL_INVALID_OPERATION);
 
     // a border colour needs four values
     if (pname == GL_TEXTURE_BORDER_COLOR)
@@ -419,7 +430,8 @@ void mglSamplerParameteri(GLMContext ctx, GLuint sampler, GLenum pname, GLint pa
 
     ptr = findSampler(ctx, sampler);
 
-    ERROR_CHECK_RETURN(ptr, GL_INVALID_OPERATION);
+    // ARB_bindless_texture: a sampler a handle names keeps its parameters
+    ERROR_CHECK_RETURN(ptr && !ptr->has_handle, GL_INVALID_OPERATION);
 
     if (pname == GL_TEXTURE_BORDER_COLOR)
     {
@@ -435,12 +447,13 @@ void mglSamplerParameterfv(GLMContext ctx, GLuint sampler, GLenum pname, const G
 
     ptr = findSampler(ctx, sampler);
 
-    ERROR_CHECK_RETURN(ptr, GL_INVALID_OPERATION);
+    // ARB_bindless_texture: a sampler a handle names keeps its parameters
+    ERROR_CHECK_RETURN(ptr && !ptr->has_handle, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(param, GL_INVALID_VALUE);
 
     if (pname == GL_TEXTURE_BORDER_COLOR)
     {
-        setSamplerBorderColor(ptr, param, NULL, NULL);
+        setSamplerBorderColor(ctx, ptr, param, NULL, NULL);
 
         return;
     }
@@ -454,12 +467,13 @@ void mglSamplerParameteriv(GLMContext ctx, GLuint sampler, GLenum pname, const G
 
     ptr = findSampler(ctx, sampler);
 
-    ERROR_CHECK_RETURN(ptr, GL_INVALID_OPERATION);
+    // ARB_bindless_texture: a sampler a handle names keeps its parameters
+    ERROR_CHECK_RETURN(ptr && !ptr->has_handle, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(param, GL_INVALID_VALUE);
 
     if (pname == GL_TEXTURE_BORDER_COLOR)
     {
-        setSamplerBorderColor(ptr, NULL, param, NULL);
+        setSamplerBorderColor(ctx, ptr, NULL, param, NULL);
 
         return;
     }
@@ -473,12 +487,13 @@ void mglSamplerParameterIiv(GLMContext ctx, GLuint sampler, GLenum pname, const 
 
     ptr = findSampler(ctx, sampler);
 
-    ERROR_CHECK_RETURN(ptr, GL_INVALID_OPERATION);
+    // ARB_bindless_texture: a sampler a handle names keeps its parameters
+    ERROR_CHECK_RETURN(ptr && !ptr->has_handle, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(param, GL_INVALID_VALUE);
 
     if (pname == GL_TEXTURE_BORDER_COLOR)
     {
-        setSamplerBorderColor(ptr, NULL, param, NULL);
+        setSamplerBorderColor(ctx, ptr, NULL, param, NULL);
 
         return;
     }
@@ -492,12 +507,13 @@ void mglSamplerParameterIuiv(GLMContext ctx, GLuint sampler, GLenum pname, const
 
     ptr = findSampler(ctx, sampler);
 
-    ERROR_CHECK_RETURN(ptr, GL_INVALID_OPERATION);
+    // ARB_bindless_texture: a sampler a handle names keeps its parameters
+    ERROR_CHECK_RETURN(ptr && !ptr->has_handle, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(param, GL_INVALID_VALUE);
 
     if (pname == GL_TEXTURE_BORDER_COLOR)
     {
-        setSamplerBorderColor(ptr, NULL, NULL, param);
+        setSamplerBorderColor(ctx, ptr, NULL, NULL, param);
 
         return;
     }

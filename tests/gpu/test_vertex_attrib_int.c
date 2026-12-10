@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
+#include <string.h>
 
 /* ---------- integer current value (glVertexAttribI*) ---------- */
 
@@ -928,6 +930,205 @@ GPU_TEST(vertex_attrib_int, a_plain_array_reaches_an_integer_input)
 
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(2, vbo);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+/* ---------- attribute bytes the GPU has not written yet ---------- */
+
+static GLuint attribStat(GLenum which)
+{
+    GLuint v = 0;
+
+    MGLget(NULL, which, &v);
+    return v;
+}
+
+// An integer input fed by glVertexAttribPointer reads a copy converted on the
+// CPU. A glBufferSubData into bytes a pending draw reads is a GPU copy, so
+// the conversion must wait for it or it converts the old bytes.
+GPU_TEST(vertex_attrib_int, staged_write_reaches_a_converted_attribute)
+{
+    static const char *VS_FLOAT =
+        "#version 410\n"
+        "layout(location = 1) in float code;\n"
+        "out float k;\n"
+        "void main() { k = code; gl_Position = vec4(vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0), 0.0, 1.0); }\n";
+    static const char *FS_FLOAT =
+        "#version 410\n"
+        "in float k;\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(0.0, 0.0, 1.0, 1.0); }\n";
+    static const char *VS_INT =
+        "#version 410\n"
+        "layout(location = 1) in int code;\n"
+        "flat out int k;\n"
+        "void main() { k = code; gl_Position = vec4(vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0), 0.0, 1.0); }\n";
+    static const char *FS_INT =
+        "#version 410\n"
+        "flat in int k;\n"
+        "out vec4 o;\n"
+        "void main() { o = k == 7 ? vec4(0.0, 1.0, 0.0, 1.0) : vec4(1.0, 0.0, 0.0, 1.0); }\n";
+    static const GLint sevens[3] = { 7, 7, 7 };
+    MGLTestTarget t;
+    GLuint pf, pi, vao, vbo;
+    unsigned char *px, c[4] = { 0 };
+    char log[1024];
+
+    pf = mgl_build_program(VS_FLOAT, FS_FLOAT, log, sizeof log);
+    CHECK_MSG(pf != 0, "did not build: %s", log);
+    pi = mgl_build_program(VS_INT, FS_INT, log, sizeof log);
+    CHECK_MSG(pi != 0, "did not build: %s", log);
+    if (!pf || !pi || !mgl_target_create(&t, 4, 4, GL_RGBA8, 0)) return;
+
+    GLint *ones = malloc(1 << 20);
+    for (size_t i = 0; i < (1 << 20) / sizeof *ones; i++)
+        ones[i] = 1;
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, 1 << 20, ones, GL_DYNAMIC_DRAW);
+    free(ones);
+    glEnableVertexAttribArray(1);
+
+    mgl_target_bind(&t);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // a pending draw reads the bytes as floats, which Metal reads directly
+    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 0, 0);
+    glUseProgram(pf);
+    GLuint c0 = attribStat(MGL_STAT_ATTRIB_CONVERSIONS);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_EQ_UINT(attribStat(MGL_STAT_ATTRIB_CONVERSIONS) - c0, 0);
+
+    GLuint s0 = attribStat(MGL_STAT_STAGED_BUFFER_WRITES), w0 = attribStat(MGL_STAT_GPU_WAITS);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof sevens, sevens);
+    CHECK_EQ_UINT(attribStat(MGL_STAT_STAGED_BUFFER_WRITES) - s0, 1);
+
+    // the same bytes as GL_INT into an int input: a converted copy
+    glVertexAttribPointer(1, 1, GL_INT, GL_FALSE, 0, 0);
+    glUseProgram(pi);
+    c0 = attribStat(MGL_STAT_ATTRIB_CONVERSIONS);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_EQ_UINT(attribStat(MGL_STAT_ATTRIB_CONVERSIONS) - c0, 1);
+    CHECK_EQ_UINT(attribStat(MGL_STAT_GPU_WAITS) - w0, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 1, 1, c);
+        free(px);
+    }
+    CHECK_MSG(c[1] > 200 && c[0] < 60, "pixel %d,%d,%d, want green", c[0], c[1], c[2]);
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(pf);
+    glDeleteProgram(pi);
+    mgl_target_destroy(&t);
+}
+
+// A readback into a buffer the CPU then holds new bytes for: the converted
+// copy of an integer attribute is keyed on the buffer's version, so each
+// readback has to move it or the next draw reuses the old conversion. The
+// buffer is used as an array buffer, so each readback is synchronous.
+GPU_TEST(vertex_attrib_int, a_readback_into_a_converted_attribute_buffer_reaches_the_next_draw)
+{
+    static const char *VS_INT =
+        "#version 410\n"
+        "layout(location = 1) in int code;\n"
+        "flat out int k;\n"
+        "void main() { k = code; gl_Position = vec4(vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0), 0.0, 1.0); }\n";
+    static const char *FS_INT =
+        "#version 410\n"
+        "flat in int k;\n"
+        "out vec4 o;\n"
+        "void main() { o = k == 7 ? vec4(0.0, 1.0, 0.0, 1.0) : vec4(1.0, 0.0, 0.0, 1.0); }\n";
+    static const char *names[3] = { "glReadPixels", "glGetTexImage", "glGetTextureSubImage" };
+    static const GLint ones[3] = { 1, 1, 1 };
+    static const unsigned char sevens[12] = { 7, 0, 0, 0, 7, 0, 0, 0, 7, 0, 0, 0 };
+    static const int modes[] = { 0, 1, 2 };
+    MGLTestTarget t;
+    GLuint prog, vao, vbo, src, fbo;
+    unsigned char *px, c[4];
+    char log[1024];
+
+    prog = mgl_build_program(VS_INT, FS_INT, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog || !mgl_target_create(&t, 4, 4, GL_RGBA8, 0)) return;
+
+    // three (7, 0, 0, 0) texels: read back as RGBA8 they are three GLint 7
+    glGenTextures(1, &src);
+    glBindTexture(GL_TEXTURE_2D, src);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 3, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, sevens);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src, 0);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof ones, ones, GL_DYNAMIC_DRAW);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 1, GL_INT, GL_FALSE, 0, 0);
+    glUseProgram(prog);
+
+    for (size_t m = 0; m < sizeof modes / sizeof modes[0]; m++)
+    {
+        int mode = modes[m];
+
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof ones, ones);
+        mgl_target_bind(&t);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        // the ones are converted and the copy kept
+        GLuint c0 = attribStat(MGL_STAT_ATTRIB_CONVERSIONS);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        CHECK_MSG(attribStat(MGL_STAT_ATTRIB_CONVERSIONS) - c0 == 1, "%s: first draw converted %u, want 1",
+                  names[mode], attribStat(MGL_STAT_ATTRIB_CONVERSIONS) - c0);
+
+        GLuint w0 = attribStat(MGL_STAT_GPU_WAITS);
+
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, vbo);
+        if (mode == 0)
+            glReadPixels(0, 0, 3, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+        else if (mode == 1)
+            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+        else
+            glGetTextureSubImage(src, 0, 0, 0, 0, 3, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, sizeof sevens, (void *)0);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        CHECK_MSG(attribStat(MGL_STAT_GPU_WAITS) - w0 == 1, "%s: waited %u times, want 1",
+                  names[mode], attribStat(MGL_STAT_GPU_WAITS) - w0);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+
+        // the sevens have to be converted again
+        c0 = attribStat(MGL_STAT_ATTRIB_CONVERSIONS);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        CHECK_MSG(attribStat(MGL_STAT_ATTRIB_CONVERSIONS) - c0 == 1, "%s: second draw converted %u, want 1",
+                  names[mode], attribStat(MGL_STAT_ATTRIB_CONVERSIONS) - c0);
+
+        memset(c, 0, sizeof c);
+        px = mgl_read_rgba8(&t);
+        if (px)
+        {
+            mgl_pixel_at(px, &t, 1, 1, c);
+            free(px);
+        }
+        CHECK_MSG(c[1] > 200 && c[0] < 60, "%s: pixel %d,%d,%d, want green", names[mode], c[0], c[1], c[2]);
+    }
+
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &src);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
     glDeleteProgram(prog);
     mgl_target_destroy(&t);
 }

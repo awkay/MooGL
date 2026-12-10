@@ -24,6 +24,7 @@
 #include <string.h>
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 
 static const char *VS =
     "#version 460 core\n"
@@ -425,5 +426,55 @@ GPU_TEST(pipeline_statistics, every_draw_finishes_with_fragments_counted)
 
     glDeleteQueries(1, &q);
     glDeleteBuffers(1, &vbo);
+    tearDown(&t, prog, vao, bufs);
+}
+
+static GLuint statsStat(GLenum which)
+{
+    GLuint v = 0;
+
+    MGLget(NULL, which, &v);
+    return v;
+}
+
+// A restart index splits the count, and the indices are read on the CPU to
+// find them. A glBufferSubData into indices a pending draw reads is a GPU
+// copy, so the count must wait for it or it reads the old indices.
+GPU_TEST(pipeline_statistics, staged_restart_index_counts_in_vertices_submitted)
+{
+    static const GLushort run[6] = { 0, 1, 2, 3, 4, 5 }, cut = 0xFFFF;
+    MGLTestTarget t;
+    GLuint prog, vao, bufs[2], q;
+    GLuint64 n = 0;
+
+    setUp(&t, &prog, &vao, bufs);
+    if (!prog)
+        return;
+
+    GLushort *init = calloc(1, 1 << 20);
+    memcpy(init, run, sizeof run);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, 1 << 20, init, GL_DYNAMIC_DRAW);
+    free(init);
+
+    glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+
+    // a pending draw reads [0, 12): rewriting index 2 is a GPU copy
+    glDrawElements(GL_TRIANGLE_STRIP, 6, GL_UNSIGNED_SHORT, NULL);
+    GLuint s0 = statsStat(MGL_STAT_STAGED_BUFFER_WRITES), w0 = statsStat(MGL_STAT_GPU_WAITS);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 4, sizeof cut, &cut);
+    CHECK_EQ_UINT(statsStat(MGL_STAT_STAGED_BUFFER_WRITES) - s0, 1);
+
+    glGenQueries(1, &q);
+    glBeginQuery(GL_VERTICES_SUBMITTED, q);
+    glDrawElements(GL_TRIANGLE_STRIP, 6, GL_UNSIGNED_SHORT, NULL);
+    CHECK_EQ_UINT(statsStat(MGL_STAT_GPU_WAITS) - w0, 1);
+    glEndQuery(GL_VERTICES_SUBMITTED);
+    glGetQueryObjectui64v(q, GL_QUERY_RESULT, &n);
+    glDeleteQueries(1, &q);
+    glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+
+    CHECK_EQ_INT((int)n, 5);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
     tearDown(&t, prog, vao, bufs);
 }

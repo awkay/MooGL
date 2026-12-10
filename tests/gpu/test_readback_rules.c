@@ -506,3 +506,44 @@ GPU_TEST(readback_rules, integer_and_normalized_do_not_mix)
     glDeleteTextures(1, &ti);
     glDeleteTextures(1, &tn);
 }
+
+/* glReadPixels, into memory and into a pack buffer, after a dispatch, a draw,
+   a clear or a fence that left an encoder open: it reads that work. */
+GPU_TEST(readback_rules, read_pixels_after_work_left_open)
+{
+    int how = mgl_open_work_child("readback_rules.read_pixels_after_work_left_open");
+    MGLTestTarget t;
+    GLubyte got[8 * 8 * 4];
+    GLuint pbo;
+    const char *why;
+
+    if (how < 0)
+        return;
+
+    CHECK(mgl_target_create(&t, 8, 8, GL_RGBA8, 0));
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_PACK_BUFFER, sizeof got, NULL, GL_STREAM_READ);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    mgl_drain_errors();
+
+    mgl_leave_open((MGLOpenWork)how);
+    memset(got, 0xAB, sizeof got);
+    glReadPixels(0, 0, 8, 8, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    why = mgl_open_work_check((MGLOpenWork)how, got, 8, 8);
+    CHECK_MSG(why == NULL, "into memory: %s", why);
+
+    mgl_leave_open((MGLOpenWork)how);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glReadPixels(0, 0, 8, 8, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    memset(got, 0xAB, sizeof got);
+    glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, sizeof got, got);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    why = mgl_open_work_check((MGLOpenWork)how, got, 8, 8);
+    CHECK_MSG(why == NULL, "into a pack buffer: %s", why);
+
+    glDeleteBuffers(1, &pbo);
+    mgl_target_destroy(&t);
+}

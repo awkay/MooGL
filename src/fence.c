@@ -181,9 +181,16 @@ GLenum  mglClientWaitSync(GLMContext ctx, GLsync sync, GLbitfield flags, GLuint6
     if (mtlSyncSignaled(sync))
         return GL_ALREADY_SIGNALED;
 
-    // the flush bit means "behave as if glFlush came first"; a fence this
-    // context made needs its own work sent to go off at all
-    if ((flags & GL_SYNC_FLUSH_COMMANDS_BIT) || sync->owner == ctx)
+    // A fence of this context whose command buffer is still being recorded is
+    // sent now, whatever the flags, so a poll loop with no glFlush ends. Once
+    // sent, polling never flushes again and never ends a render pass. GL asks
+    // for the flush only with SYNC_FLUSH_COMMANDS_BIT (4.1.2); more is allowed.
+    if (sync->owner == ctx)
+    {
+        if (ctx->mtl_funcs.mtlSyncUnsent == NULL || ctx->mtl_funcs.mtlSyncUnsent(ctx, sync))
+            ctx->mtl_funcs.mtlFlush(ctx, false);
+    }
+    else if (flags & GL_SYNC_FLUSH_COMMANDS_BIT)
         ctx->mtl_funcs.mtlFlush(ctx, false);
 
     return mtlSyncWait(sync, timeout) ? GL_CONDITION_SATISFIED : GL_TIMEOUT_EXPIRED;
@@ -235,6 +242,10 @@ void mglGetSynciv(GLMContext ctx, GLsync sync, GLenum pname, GLsizei count, GLsi
             break;
 
         case GL_SYNC_STATUS:
+            // as a zero-timeout wait: this context's unsent fence is sent, once
+            if (!mtlSyncSignaled(sync) && sync->owner == ctx && ctx->mtl_funcs.mtlSyncUnsent &&
+                ctx->mtl_funcs.mtlSyncUnsent(ctx, sync))
+                ctx->mtl_funcs.mtlFlush(ctx, false);
             v = mtlSyncSignaled(sync) ? GL_SIGNALED : GL_UNSIGNALED;
             break;
 

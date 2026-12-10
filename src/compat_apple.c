@@ -36,6 +36,7 @@ extern void mgl_lazy_init(void);
 GLuint textureIndexFromTarget(GLMContext ctx, GLenum target);
 Texture *currentTexture(GLMContext ctx, GLuint index);
 void *getBufferData(GLMContext ctx, Buffer *ptr);
+void mglBufferCPUReadRange(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi);
 
 static Texture *bound(GLMContext ctx, GLenum target)
 {
@@ -74,6 +75,7 @@ static GLubyte *ycbcrToRGBA(GLMContext ctx, GLsizei width, GLsizei height, GLenu
             ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
             return NULL;
         }
+        mglBufferCPUReadRange(ctx, pbo, (size_t)(uintptr_t)pixels, need);
         src = base + (uintptr_t)pixels;
     }
 

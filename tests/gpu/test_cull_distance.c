@@ -119,6 +119,121 @@ GPU_TEST(cull_distance, every_corner_negative_drops_the_triangle)
     glDeleteProgram(prog);
 }
 
+// Every draw call culls, not only the plain ones: an instanced draw of one
+// instance (with a base instance too), the indirect draws and the multi-draw
+// indirect ones, with 32- and 16-bit indices, a base vertex, and indices past
+// the index count. Each draws the all-negative
+// triangle, which must go, and then the one-negative one, which must stay.
+enum {
+    CULL_ARRAYS_INSTANCED, CULL_ELEMENTS_INSTANCED, CULL_ELEMENTS_BASE_INSTANCE,
+    CULL_ARRAYS_INDIRECT, CULL_ELEMENTS_INDIRECT, CULL_MULTI_ARRAYS_INDIRECT, CULL_MULTI_ELEMENTS_INDIRECT,
+    CULL_ELEMENTS_SHORT, CULL_ELEMENTS_BASE_VERTEX, CULL_ELEMENTS_PAST_COUNT, CULL_CALLS
+};
+static const char *const CULL_CALL_NAME[CULL_CALLS] = {
+    "glDrawArraysInstanced", "glDrawElementsInstanced", "glDrawElementsInstancedBaseVertexBaseInstance",
+    "glDrawArraysIndirect", "glDrawElementsIndirect", "glMultiDrawArraysIndirect",
+    "glMultiDrawElementsIndirect", "glDrawElements with 16-bit indices",
+    "glDrawElementsBaseVertex with base vertex 3", "glDrawElements naming vertices 3 to 5",
+};
+
+static int drawCallWithDistances(GLuint prog, int call, float d0, float d1, float d2)
+{
+    static const GLuint idx[3] = { 0, 1, 2 }, high[3] = { 3, 4, 5 };
+    static const GLushort sidx[3] = { 0, 1, 2 };
+    // count, instances, first (index), base vertex (elements only), base instance
+    static const GLuint arrays_cmd[2][4] = { { 3, 1, 0, 0 }, { 3, 1, 0, 0 } };
+    static const GLuint elements_cmd[2][5] = { { 3, 1, 0, 0, 0 }, { 3, 1, 0, 0, 0 } };
+    MGLTestTarget t;
+    GLuint vao, vbo = 0, ibo = 0, ind = 0;
+    int green;
+
+    if (!mgl_target_create(&t, 32, 32, GL_RGBA8, 0))
+        return -1;
+
+    mgl_target_bind(&t);
+    glUseProgram(prog);
+    vao = triangleWithDistances(&vbo, d0, d1, d2);
+    if (call == CULL_ELEMENTS_BASE_VERTEX || call == CULL_ELEMENTS_PAST_COUNT)
+    {
+        // a kept triangle first, then the one under test as vertices 3 to 5
+        GLfloat v[18] = {
+            -1.0f, -1.0f, 1.0f,   3.0f, -1.0f, 1.0f,   -1.0f, 3.0f, 1.0f,
+            -1.0f, -1.0f, d0,     3.0f, -1.0f, d1,     -1.0f, 3.0f, d2,
+        };
+
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+    }
+    glGenBuffers(1, &ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    if (call == CULL_ELEMENTS_PAST_COUNT)
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof high, high, GL_STATIC_DRAW);
+    else if (call == CULL_ELEMENTS_SHORT)
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof sidx, sidx, GL_STATIC_DRAW);
+    else
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx, idx, GL_STATIC_DRAW);
+    glGenBuffers(1, &ind);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, ind);
+    if (call == CULL_ARRAYS_INDIRECT || call == CULL_MULTI_ARRAYS_INDIRECT)
+        glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof arrays_cmd, arrays_cmd, GL_STATIC_DRAW);
+    else
+        glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof elements_cmd, elements_cmd, GL_STATIC_DRAW);
+
+    glViewport(0, 0, 32, 32);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    switch (call)
+    {
+        case CULL_ARRAYS_INSTANCED:       glDrawArraysInstanced(GL_TRIANGLES, 0, 3, 1); break;
+        case CULL_ELEMENTS_INSTANCED:     glDrawElementsInstanced(GL_TRIANGLES, 3, GL_UNSIGNED_INT, 0, 1); break;
+        case CULL_ELEMENTS_BASE_INSTANCE:
+            glDrawElementsInstancedBaseVertexBaseInstance(GL_TRIANGLES, 3, GL_UNSIGNED_INT, 0, 1, 0, 2);
+            break;
+        case CULL_ARRAYS_INDIRECT:        glDrawArraysIndirect(GL_TRIANGLES, 0); break;
+        case CULL_ELEMENTS_INDIRECT:      glDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT, 0); break;
+        case CULL_MULTI_ARRAYS_INDIRECT:  glMultiDrawArraysIndirect(GL_TRIANGLES, 0, 2, 0); break;
+        case CULL_MULTI_ELEMENTS_INDIRECT: glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_INT, 0, 2, 0); break;
+        case CULL_ELEMENTS_SHORT:         glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, 0); break;
+        case CULL_ELEMENTS_BASE_VERTEX:   glDrawElementsBaseVertex(GL_TRIANGLES, 3, GL_UNSIGNED_INT, 0, 3); break;
+        case CULL_ELEMENTS_PAST_COUNT:    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, 0); break;
+    }
+
+    green = greenPixels(&t);
+
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &ibo);
+    glDeleteBuffers(1, &ind);
+    mgl_target_destroy(&t);
+
+    return green;
+}
+
+GPU_TEST(cull_distance, every_draw_call_culls)
+{
+    char log[2048];
+    GLuint prog = mgl_build_program(VS, FS, log, sizeof log);
+
+    CHECK_MSG(prog != 0, "cull distance program did not link: %s", log);
+    if (!prog)
+        return;
+
+    for (int call = 0; call < CULL_CALLS; call++)
+    {
+        int gone = drawCallWithDistances(prog, call, -1.0f, -1.0f, -1.0f);
+        int kept = drawCallWithDistances(prog, call, -1.0f, 1.0f, 1.0f);
+
+        CHECK_MSG(gone == 0, "%s: every corner negative left %d green pixels", CULL_CALL_NAME[call], gone);
+        CHECK_MSG(kept == 32 * 32, "%s: one negative corner left %d of %d green pixels", CULL_CALL_NAME[call],
+                  kept, 32 * 32);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(prog);
+}
+
 GPU_TEST(cull_distance, one_negative_corner_keeps_the_whole_triangle)
 {
     char log[2048];
@@ -411,6 +526,117 @@ GPU_TEST(cull_distance, a_tessellation_stage_can_cull_a_whole_patch)
     mgl_target_destroy(&t);
 }
 
+// The last stage before the rasteriser need not declare gl_CullDistance or
+// gl_ClipDistance: written with constant indices, each is sized by them. The
+// geometry stage MGL puts behind tessellation passed on only the ones it saw
+// declared, so an evaluation stage's undeclared distances did nothing.
+GPU_TEST(cull_distance, a_tessellation_stage_culls_and_clips_with_undeclared_distances)
+{
+    static const char *vs =
+        "#version 450\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *tcs =
+        "#version 450\n"
+        "layout(vertices = %d) out;\n"
+        "void main() {\n"
+        "  gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;\n"
+        "  gl_TessLevelOuter[0] = 1.0; gl_TessLevelOuter[1] = 1.0; gl_TessLevelOuter[2] = 1.0;\n"
+        "  gl_TessLevelOuter[3] = 1.0; gl_TessLevelInner[0] = 1.0; gl_TessLevelInner[1] = 1.0;\n"
+        "}\n";
+    // triangles, quads, and isolines drawn as one horizontal line per patch
+    static const char *tes[3] = {
+        "#version 450\n"
+        "layout(triangles) in;\n"
+        "uniform float d;\n"
+        "void main() {\n"
+        "  gl_Position = gl_TessCoord.x * gl_in[0].gl_Position + gl_TessCoord.y * gl_in[1].gl_Position\n"
+        "              + gl_TessCoord.z * gl_in[2].gl_Position;\n"
+        "  %s[%d] = d;\n"
+        "}\n",
+        "#version 450\n"
+        "layout(quads) in;\n"
+        "uniform float d;\n"
+        "void main() {\n"
+        "  vec4 a = mix(gl_in[0].gl_Position, gl_in[1].gl_Position, gl_TessCoord.x);\n"
+        "  vec4 b = mix(gl_in[3].gl_Position, gl_in[2].gl_Position, gl_TessCoord.x);\n"
+        "  gl_Position = mix(a, b, gl_TessCoord.y);\n"
+        "  %s[%d] = d;\n"
+        "}\n",
+        "#version 450\n"
+        "layout(isolines) in;\n"
+        "uniform float d;\n"
+        "void main() {\n"
+        "  gl_Position = vec4(mix(-1.0, 1.0, gl_TessCoord.x), 0.0, 0.0, 1.0);\n"
+        "  %s[%d] = d;\n"
+        "}\n",
+    };
+    static const char *const domain[3] = { "triangles", "quads", "isolines" };
+    static const GLfloat quad[8] = { -1, -1, 1, -1, 1, 1, -1, 1 };
+    static const int patch[3] = { 3, 4, 2 };
+    MGLTestTarget t;
+    GLuint vao = 0, vbo = 0;
+
+    if (!mgl_target_create(&t, 32, 32, GL_RGBA8, 0))
+        return;
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    glEnableVertexAttribArray(0);
+    mgl_target_bind(&t);
+    glViewport(0, 0, 32, 32);
+    glClearColor(0, 0, 0, 1);
+
+    for (int k = 0; k < 3; k++)
+        for (int clip = 0; clip < 2; clip++)
+        {
+            char tcs_src[1024], tes_src[1024], log[2048] = "";
+            // the second element, so the size comes from the index
+            const char *name = clip ? "gl_ClipDistance" : "gl_CullDistance";
+            int at = 1;
+            GLuint prog;
+            int kept, gone;
+
+            snprintf(tcs_src, sizeof tcs_src, tcs, patch[k]);
+            snprintf(tes_src, sizeof tes_src, tes[k], name, at);
+            prog = linkTess(vs, tcs_src, tes_src, FS, log, sizeof log);
+            CHECK_MSG(prog != 0, "%s with %s did not link: %s", domain[k], name, log);
+            if (!prog)
+                continue;
+
+            glUseProgram(prog);
+            glPatchParameteri(GL_PATCH_VERTICES, patch[k]);
+            if (clip)
+                glEnable(GL_CLIP_DISTANCE1);
+
+            glUniform1f(glGetUniformLocation(prog, "d"), 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDrawArrays(GL_PATCHES, 0, patch[k]);
+            kept = greenPixels(&t);
+
+            glUniform1f(glGetUniformLocation(prog, "d"), -1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDrawArrays(GL_PATCHES, 0, patch[k]);
+            gone = greenPixels(&t);
+
+            CHECK_MSG(kept > 0, "%s with %s: a positive distance drew nothing", domain[k], name);
+            CHECK_MSG(gone == 0, "%s with %s: a negative distance still drew %d pixels", domain[k], name, gone);
+            CHECK_MSG(mgl_drain_errors() == GL_NO_ERROR, "%s with %s raised an error", domain[k], name);
+
+            glDisable(GL_CLIP_DISTANCE1);
+            glUseProgram(0);
+            glDeleteProgram(prog);
+        }
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
 // A fragment shader may read gl_CullDistance back. Metal has no such output,
 // so MGL keeps the builtin in a local in the vertex stage; each element now
 // also goes out as a plain varying for the fragment side to read.
@@ -549,5 +775,669 @@ GPU_TEST(cull_distance, distances_pass_through_tessellation)
     glDeleteProgram(prog);
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// Culled draws of a multi-draw each see their own gl_DrawID and the vertex
+// stage's uniforms: two quads side by side, the left from draw 0 and the
+// right from draw 1, coloured by the ID; a third quad's corners all cull.
+GPU_TEST(cull_distance, each_draw_of_a_culled_multi_draw_sees_its_draw_id)
+{
+    static const char *VS_ID =
+        "#version 460\n"
+        "layout(location = 0) in vec2 p;\n"
+        "layout(location = 1) in float d;\n"
+        "uniform float shift;\n"
+        "out float gl_CullDistance[1];\n"
+        "flat out int id;\n"
+        "void main()\n"
+        "{\n"
+        "    gl_Position = vec4(p.x + shift, p.y, 0.0, 1.0);\n"
+        "    gl_CullDistance[0] = d;\n"
+        "    id = gl_DrawID;\n"
+        "}\n";
+    static const char *FS_ID =
+        "#version 460\n"
+        "flat in int id;\n"
+        "out vec4 o;\n"
+        "void main() { o = id == 0 ? vec4(1, 0, 0, 1) : id == 1 ? vec4(0, 1, 0, 1) : vec4(0, 0, 1, 1); }\n";
+    // left half, right half, and the whole target culled, all moved right by
+    // the uniform
+    static const GLfloat v[] = {
+        -1.5f, -1, 1,  -0.5f, -1, 1,  -1.5f, 1, 1,  -0.5f, -1, 1,  -0.5f, 1, 1,  -1.5f, 1, 1,
+        -0.5f, -1, 1,   0.5f, -1, 1,  -0.5f, 1, 1,   0.5f, -1, 1,   0.5f, 1, 1,  -0.5f, 1, 1,
+        -1.5f, -1, -1,  0.5f, -1, -1, -1.5f, 1, -1,  0.5f, -1, -1,  0.5f, 1, -1, -1.5f, 1, -1,
+    };
+    static const GLint firsts[3] = { 0, 6, 12 };
+    static const GLsizei counts[3] = { 6, 6, 6 };
+    MGLTestTarget t;
+    GLuint prog, vao, vbo;
+    unsigned char *px, l[4] = { 0 }, r[4] = { 0 };
+    char log[2048];
+
+    prog = mgl_build_program(VS_ID, FS_ID, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog || !mgl_target_create(&t, 8, 4, GL_RGBA8, 0)) return;
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 12, (void *)0);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 12, (void *)8);
+    glEnableVertexAttribArray(1);
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 8, 4);
+    glUseProgram(prog);
+    glUniform1f(glGetUniformLocation(prog, "shift"), 0.5f);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glMultiDrawArrays(GL_TRIANGLES, firsts, counts, 3);
+
+    px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 1, 2, l);
+        mgl_pixel_at(px, &t, 6, 2, r);
+    }
+    free(px);
+    CHECK_MSG(l[0] > 200 && l[1] < 60 && l[2] < 60, "draw 0 drew %d %d %d, want red", l[0], l[1], l[2]);
+    CHECK_MSG(r[1] > 200 && r[0] < 60 && r[2] < 60, "draw 1 drew %d %d %d, want green", r[0], r[1], r[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+/* ---------- culled draws through the geometry path ---------- */
+
+// A vertex stage that culls everything, or nothing, as the uniform says;
+// "cull" 0 makes the same program without the distance.
+static GLuint linkKeep(int cull)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "uniform float d;\n"
+        "%s"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); gl_PointSize = 3.0; %s }\n";
+    char src[1024], log[2048] = "";
+
+    snprintf(src, sizeof src, vs, cull ? "out float gl_CullDistance[1];\n" : "",
+             cull ? "gl_CullDistance[0] = d;" : "");
+
+    return mgl_build_program(src, FS, log, sizeof log);
+}
+
+// What one indexed draw covers, in pixels.
+static int drawnBy(GLuint prog, float d, GLenum mode, const void *idx, GLenum type, int n)
+{
+    // two small corner triangles' worth of vertices, then a middle row
+    static const GLfloat v[24] = {
+        -1.0f, -1.0f,  -0.5f, -1.0f,  -1.0f, -0.5f,  -0.5f, -0.5f,
+         1.0f,  1.0f,   0.5f,  1.0f,   1.0f,  0.5f,   0.5f,  0.5f,
+        -0.9f,  0.1f,  -0.2f,  0.1f,   0.2f, -0.1f,   0.9f, -0.1f,
+    };
+    MGLTestTarget t;
+    GLuint vao, vbo, ibo;
+    int green;
+
+    if (!mgl_target_create(&t, 32, 32, GL_RGBA8, 0))
+        return -1;
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 32, 32);
+    glUseProgram(prog);
+    glUniform1f(glGetUniformLocation(prog, "d"), d);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    glEnableVertexAttribArray(0);
+    glGenBuffers(1, &ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, n * (type == GL_UNSIGNED_SHORT ? 2 : 4), idx, GL_STATIC_DRAW);
+    glEnable(GL_PROGRAM_POINT_SIZE);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(mode, n, type, 0);
+    green = greenPixels(&t);
+
+    glDisable(GL_PROGRAM_POINT_SIZE);
+    glUseProgram(0);
+    glDeleteBuffers(1, &ibo);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    mgl_target_destroy(&t);
+
+    return green;
+}
+
+// A restart index ends the strip, fan, loop or list it is in, for a culled
+// draw as for any other: what is kept covers what the program without
+// distances covers, and what is culled covers nothing. The culled draw read
+// the restart as vertex 0. Modes with adjacency cull their primitives too,
+// where they went unculled.
+GPU_TEST(cull_distance, a_culled_draw_follows_restarts_and_adjacency)
+{
+#define R 0xFFFFFFFFu
+    static const struct { GLenum mode; int n; GLuint idx[12]; } cases[] = {
+        { GL_TRIANGLE_STRIP, 9, { 0, 1, 2, 3, R, 4, 5, 6, 7 } },
+        { GL_TRIANGLE_FAN, 9, { 0, 1, 3, 2, R, 4, 5, 7, 6 } },
+        { GL_TRIANGLES, 8, { 0, 1, 2, R, 4, 5, 6, 7 } },
+        { GL_LINE_STRIP, 7, { 8, 9, 0, R, 10, 11, 4 } },
+        { GL_LINE_LOOP, 7, { 8, 9, 0, R, 10, 11, 4 } },
+        { GL_LINES, 7, { 8, 9, 10, R, 11, 4, 5 } },
+        { GL_POINTS, 5, { 8, 9, R, 10, 11 } },
+        { GL_LINES_ADJACENCY, 4, { 8, 9, 10, 11 } },
+        { GL_LINE_STRIP_ADJACENCY, 5, { 8, 9, 10, 11, 4 } },
+        { GL_TRIANGLES_ADJACENCY, 6, { 0, 8, 1, 9, 2, 10 } },
+        { GL_TRIANGLE_STRIP_ADJACENCY, 8, { 0, 8, 1, 9, 2, 10, 3, 11 } },
+    };
+#undef R
+    GLuint culls = linkKeep(1), plain = linkKeep(0);
+
+    CHECK_MSG(culls && plain, "the programs did not build");
+    if (!culls || !plain)
+        return;
+
+    glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++)
+        for (int wide = 0; wide < 2; wide++)
+        {
+            GLushort s[12];
+            const void *idx = cases[c].idx;
+            GLenum type = GL_UNSIGNED_INT;
+
+            if (!wide)
+            {
+                for (int k = 0; k < cases[c].n; k++)
+                    s[k] = cases[c].idx[k] == 0xFFFFFFFFu ? 0xFFFF : (GLushort)cases[c].idx[k];
+                idx = s;
+                type = GL_UNSIGNED_SHORT;
+            }
+
+            int want = drawnBy(plain, 1.0f, cases[c].mode, idx, type, cases[c].n);
+            int kept = drawnBy(culls, 1.0f, cases[c].mode, idx, type, cases[c].n);
+            int gone = drawnBy(culls, -1.0f, cases[c].mode, idx, type, cases[c].n);
+
+            CHECK_MSG(want > 0, "mode 0x%x drew nothing without distances", cases[c].mode);
+            CHECK_MSG(kept == want, "mode 0x%x %d bit: kept primitives drew %d pixels, the plain draw %d",
+                      cases[c].mode, wide ? 32 : 16, kept, want);
+            CHECK_MSG(gone == 0, "mode 0x%x %d bit: culled primitives drew %d pixels", cases[c].mode,
+                      wide ? 32 : 16, gone);
+        }
+
+    glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteProgram(culls);
+    glDeleteProgram(plain);
+}
+
+// Instances cull one by one, each seeing its own gl_InstanceID counted from
+// zero, the draw's gl_BaseInstance, and its own element of an attribute with
+// a divisor, from the base instance on. Instance i covers column i of four.
+// More than one instance drew unculled, and the one-instance capture saw
+// gl_InstanceID count from the base instance.
+GPU_TEST(cull_distance, instances_cull_one_by_one)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 1) in float per;\n"
+        "uniform int mode;\n"
+        "out float gl_CullDistance[1];\n"
+        "void main()\n"
+        "{\n"
+        "    int c = gl_VertexID % 6;\n"
+        "    float x = (c == 1 || c == 2 || c == 4) ? 0.5 : 0.0;\n"
+        "    float y = (c == 2 || c == 4 || c == 5) ? 1.0 : -1.0;\n"
+        "    gl_Position = vec4(-1.0 + 0.5 * float(gl_InstanceID) + x, y, 0.0, 1.0);\n"
+        "    bool keep = mode == 0 ? (gl_InstanceID == 1 || gl_InstanceID == 2)\n"
+        "              : mode == 1 ? per > 0.0\n"
+        "              : mode == 2 ? (gl_BaseInstance == 5 && gl_InstanceID == 3)\n"
+        "              : gl_InstanceID == 0;\n"
+        "    gl_CullDistance[0] = keep ? 1.0 : -1.0;\n"
+        "}\n";
+    static const GLfloat per[3] = { 1, -1, 1 };
+    static const GLuint idx[6] = { 0, 1, 2, 3, 4, 5 };
+    static const struct { int mode; int call; int want; const char *what; } cases[] = {
+        { 0, 0, 0x6, "four instances, the middle two kept" },
+        { 1, 0, 0x3, "a divisor of two, from element 0" },
+        { 1, 1, 0xC, "a divisor of two, from base instance 1" },
+        { 2, 2, 0x8, "gl_BaseInstance 5 and gl_InstanceID 3 of four" },
+        { 3, 3, 0x1, "one instance from base instance 2 is gl_InstanceID 0" },
+    };
+    char log[2048] = "";
+    GLuint prog = mgl_build_program(vs, FS, log, sizeof log);
+    MGLTestTarget t;
+    GLuint vao, vbo, ibo;
+
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog || !mgl_target_create(&t, 8, 2, GL_RGBA8, 0))
+        return;
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 8, 2);
+    glUseProgram(prog);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof per, per, GL_STATIC_DRAW);
+    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 0, NULL);
+    glEnableVertexAttribArray(1);
+    glVertexAttribDivisor(1, 2);
+    glGenBuffers(1, &ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx, idx, GL_STATIC_DRAW);
+    glClearColor(0, 0, 0, 1);
+
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++)
+    {
+        unsigned char *px;
+        int got = 0;
+
+        glUniform1i(glGetUniformLocation(prog, "mode"), cases[c].mode);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        switch (cases[c].call)
+        {
+            case 0: glDrawArraysInstanced(GL_TRIANGLES, 0, 6, 4); break;
+            case 1: glDrawArraysInstancedBaseInstance(GL_TRIANGLES, 0, 6, 4, 1); break;
+            case 2: glDrawElementsInstancedBaseVertexBaseInstance(GL_TRIANGLES, 6, GL_UNSIGNED_INT, 0, 4, 0, 5); break;
+            case 3: glDrawElementsInstancedBaseVertexBaseInstance(GL_TRIANGLES, 6, GL_UNSIGNED_INT, 0, 1, 0, 2); break;
+        }
+
+        px = mgl_read_rgba8(&t);
+        for (int i = 0; px && i < 4; i++)
+        {
+            unsigned char p[4];
+
+            mgl_pixel_at(px, &t, 2 * i + 1, 1, p);
+            if (p[1] > 200 && p[0] < 60)
+                got |= 1 << i;
+        }
+        free(px);
+
+        CHECK_MSG(got == cases[c].want, "%s: instances 0x%x drew, want 0x%x", cases[c].what, got, cases[c].want);
+    }
+
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteBuffers(1, &ibo);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+// The vertex stage of a culled draw runs once for each vertex the draw names,
+// in each instance, and for no other: it ran once to record the distances and
+// again to draw, and the recording ran every vertex up to the highest index.
+// Indices and a base vertex far from zero still cull, where the recording
+// needed a buffer as large as they are and the draw went unculled.
+GPU_TEST(cull_distance, a_culled_draw_runs_each_named_vertex_once)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(std430, binding = 0) buffer Runs { uint total; uint runs[8]; };\n"
+        "uniform int far;\n"
+        "uniform float d;\n"
+        "out float gl_CullDistance[1];\n"
+        "void main()\n"
+        "{\n"
+        "    int v = gl_VertexID - far;\n"
+        "    atomicAdd(total, 1u);\n"
+        "    if (v >= 0 && v < 8) atomicAdd(runs[v], 1u);\n"
+        "    gl_Position = vec4(v % 2 == 1 ? 3.0 : -1.0, v % 4 == 2 ? 3.0 : -1.0, 0.0, 1.0);\n"
+        "    gl_CullDistance[0] = d;\n"
+        "}\n";
+    static const GLuint idx[3] = { 0, 1, 2 }, far_idx[3] = { 20000000, 20000001, 20000002 };
+    static const GLuint spread[3] = { 0, 3, 6 };
+    char log[2048] = "";
+    GLuint prog = mgl_build_program(vs, FS, log, sizeof log);
+    MGLTestTarget t;
+    GLuint vao, ssbo, ibo;
+
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog || !mgl_target_create(&t, 8, 8, GL_RGBA8, 0))
+        return;
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 8, 8);
+    glUseProgram(prog);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &ssbo);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 9 * sizeof(GLuint), NULL, GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+    glGenBuffers(1, &ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    glClearColor(0, 0, 0, 1);
+
+    for (int k = 0; k < 5; k++)
+    {
+        static const char *const what[5] = {
+            "glDrawArrays", "glDrawElements naming 0, 3 and 6", "two instances", "indices twenty million on",
+            "base vertex 2^30",
+        };
+        static const GLuint want_total[5] = { 3, 3, 6, 3, 3 };
+        GLuint got[9] = { 0 };
+        GLint far = k == 3 ? 20000000 : k == 4 ? (1 << 30) : 0;
+
+        glUniform1i(glGetUniformLocation(prog, "far"), far);
+
+        for (int pass = 0; pass < 2; pass++)
+        {
+            float d = pass ? 1.0f : -1.0f;
+            int green;
+
+            glUniform1f(glGetUniformLocation(prog, "d"), d);
+            memset(got, 0, sizeof got);
+            glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof got, got);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof idx, k == 1 ? spread : k == 3 ? far_idx : idx,
+                         GL_STATIC_DRAW);
+            glClear(GL_COLOR_BUFFER_BIT);
+
+            switch (k)
+            {
+                case 0: glDrawArrays(GL_TRIANGLES, 0, 3); break;
+                case 1: glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, 0); break;
+                case 2: glDrawArraysInstanced(GL_TRIANGLES, 0, 3, 2); break;
+                case 3: glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, 0); break;
+                case 4: glDrawElementsBaseVertex(GL_TRIANGLES, 3, GL_UNSIGNED_INT, 0, 1 << 30); break;
+            }
+
+            glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+            glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof got, got);
+            green = greenPixels(&t);
+
+            CHECK_MSG(got[0] == want_total[k], "%s, distance %g: the vertex stage ran %u times, want %u", what[k], d,
+                      got[0], want_total[k]);
+            if (k == 1)
+                CHECK_MSG(got[2] == 0 && got[3] == 0 && got[5] == 0 && got[6] == 0,
+                          "%s: vertices 1, 2, 4 and 5 ran %u %u %u %u times, want none", what[k], got[2], got[3],
+                          got[5], got[6]);
+            CHECK_MSG(pass ? green > 0 : green == 0, "%s, distance %g: %d pixels drawn", what[k], d, green);
+        }
+    }
+
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteBuffers(1, &ibo);
+    glDeleteBuffers(1, &ssbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+// Transform feedback records primitives before they are clipped or culled
+// (GL 4.6 section 13.2), so a culled one is recorded and not drawn. Through
+// the geometry path a culled primitive was dropped before it was recorded,
+// and a vertex stage's own outputs were never recorded at all, as named by
+// glTransformFeedbackVaryings or by its xfb qualifiers.
+GPU_TEST(cull_distance, transform_feedback_records_culled_primitives)
+{
+    static const char *vs_api =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "uniform float d;\n"
+        "out float gl_CullDistance[1];\n"
+        "out float rec;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); gl_CullDistance[0] = d; rec = 7.0; }\n";
+    static const char *vs_qualified =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "uniform float d;\n"
+        "out float gl_CullDistance[1];\n"
+        "layout(xfb_buffer = 0, xfb_offset = 0) out float rec;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); gl_CullDistance[0] = d; rec = 7.0; }\n";
+    static const char *vs_plain =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *gs =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "uniform float d;\n"
+        "out float gl_CullDistance[1];\n"
+        "out float rec;\n"
+        "void main() {\n"
+        "    for (int i = 0; i < 3; i++)\n"
+        "    { gl_Position = gl_in[i].gl_Position; gl_CullDistance[0] = d; rec = 7.0; EmitVertex(); }\n"
+        "}\n";
+    static const char *const what[3] = { "a vertex stage, varyings named by the API",
+                                         "a vertex stage, xfb qualifiers", "a geometry stage" };
+    static const GLfloat tri[6] = { -1, -1, 3, -1, -1, 3 };
+    const char *names[] = { "rec" };
+    MGLTestTarget t;
+    GLuint vao, vbo, xfb, q;
+
+    if (!mgl_target_create(&t, 16, 16, GL_RGBA8, 0))
+        return;
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 16, 16);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof tri, tri, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    glEnableVertexAttribArray(0);
+    glGenBuffers(1, &xfb);
+    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, xfb);
+    glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 16 * sizeof(GLfloat), NULL, GL_STATIC_READ);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, xfb);
+    glGenQueries(1, &q);
+    glClearColor(0, 0, 0, 1);
+
+    for (int k = 0; k < 3; k++)
+    {
+        char log[2048] = "";
+        GLuint prog = glCreateProgram();
+        const char *src[3] = { k == 0 ? vs_api : k == 1 ? vs_qualified : vs_plain, k == 2 ? gs : NULL, FS };
+        const GLenum type[3] = { GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER };
+        GLint ok = 0;
+
+        for (int i = 0; i < 3; i++)
+        {
+            if (src[i] == NULL)
+                continue;
+
+            GLuint sh = compileStage(type[i], src[i], log, sizeof log);
+
+            glAttachShader(prog, sh);
+            glDeleteShader(sh);
+        }
+
+        if (k != 1)
+            glTransformFeedbackVaryings(prog, 1, names, GL_INTERLEAVED_ATTRIBS);
+
+        glLinkProgram(prog);
+        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        if (!ok)
+            glGetProgramInfoLog(prog, sizeof log, NULL, log);
+        CHECK_MSG(ok, "%s did not link: %s", what[k], log);
+        if (!ok)
+        {
+            glDeleteProgram(prog);
+            continue;
+        }
+
+        glUseProgram(prog);
+
+        for (int pass = 0; pass < 2; pass++)
+        {
+            float d = pass ? -1.0f : 1.0f;
+            GLfloat got[4] = { 0, 0, 0, 0 };
+            GLuint written = 0;
+
+            glBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof got, got);
+            glUniform1f(glGetUniformLocation(prog, "d"), d);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, q);
+            glBeginTransformFeedback(GL_TRIANGLES);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glEndTransformFeedback();
+            glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+            glGetQueryObjectuiv(q, GL_QUERY_RESULT, &written);
+            glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof got, got);
+
+            CHECK_MSG(written == 1, "%s, distance %g: %u primitives recorded, want 1", what[k], d, written);
+            CHECK_MSG(got[0] == 7.0f && got[1] == 7.0f && got[2] == 7.0f,
+                      "%s, distance %g: recorded %g %g %g, want 7 7 7", what[k], d, got[0], got[1], got[2]);
+            CHECK_MSG(greenPixels(&t) == (pass ? 0 : 256), "%s, distance %g: %d pixels drawn", what[k], d,
+                      greenPixels(&t));
+        }
+
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteQueries(1, &q);
+    glDeleteBuffers(1, &xfb);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    mgl_target_destroy(&t);
+}
+
+// A flat value comes from the same vertex of each triangle of a strip whether
+// the program culls or not, with and without a restart in the strip, and the
+// odd triangles keep their winding.
+GPU_TEST(cull_distance, a_culled_strip_takes_flat_values_from_the_same_vertex)
+{
+    static const char *vs_cull =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "flat out int id;\n"
+        "out float gl_CullDistance[1];\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); id = gl_VertexID; gl_CullDistance[0] = 1.0; }\n";
+    static const char *vs_plain =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "flat out int id;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); id = gl_VertexID; }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "flat in int id;\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(float(id) / 8.0, 0.0, 0.0, 1.0); }\n";
+    // two columns of a strip side by side, the second one's vertices 6 on
+    static const GLfloat v[24] = { -1, -1, -1, 1, -0.5f, -1, -0.5f, 1, 0, -1, 0, 1,
+                                   0, -1, 0, 1, 0.5f, -1, 0.5f, 1, 1, -1, 1, 1 };
+    static const GLushort whole[6] = { 0, 1, 2, 3, 4, 5 };
+    static const GLushort restarted[13] = { 0, 1, 2, 3, 4, 5, 0xFFFF, 6, 7, 8, 9, 10, 11 };
+    char log[2048] = "";
+    GLuint cull = mgl_build_program(vs_cull, fs, log, sizeof log);
+    GLuint plain = mgl_build_program(vs_plain, fs, log, sizeof log);
+    MGLTestTarget t;
+    GLuint vao, vbo, ibo;
+
+    CHECK_MSG(cull && plain, "link: %s", log);
+    if (!cull || !plain || !mgl_target_create(&t, 32, 16, GL_RGBA8, 0))
+        return;
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 32, 16);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    glEnableVertexAttribArray(0);
+    glGenBuffers(1, &ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+    // the strip winds clockwise: only a triangle turned round is culled
+    glEnable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    glFrontFace(GL_CW);
+    glClearColor(0, 0, 1, 1);
+
+    for (int c = 0; c < 3; c++)
+    {
+        static const char *const what[3] = { "a strip", "an indexed strip", "a strip with a restart" };
+        unsigned char *px[2];
+
+        for (int k = 0; k < 2; k++)
+        {
+            glUseProgram(k ? cull : plain);
+            glClear(GL_COLOR_BUFFER_BIT);
+            if (c == 0)
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 6);
+            else if (c == 1)
+            {
+                glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof whole, whole, GL_STATIC_DRAW);
+                glDrawElements(GL_TRIANGLE_STRIP, 6, GL_UNSIGNED_SHORT, NULL);
+            }
+            else
+            {
+                glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof restarted, restarted, GL_STATIC_DRAW);
+                // the plain draw is the two halves on their own
+                if (k == 0)
+                {
+                    glDrawElements(GL_TRIANGLE_STRIP, 6, GL_UNSIGNED_SHORT, NULL);
+                    glDrawElements(GL_TRIANGLE_STRIP, 6, GL_UNSIGNED_SHORT, (const void *)(7 * sizeof(GLushort)));
+                }
+                else
+                    glDrawElements(GL_TRIANGLE_STRIP, 13, GL_UNSIGNED_SHORT, NULL);
+            }
+            px[k] = mgl_read_rgba8(&t);
+        }
+
+        if (px[0] && px[1])
+        {
+            int differ = 0, x0 = -1, y0 = -1;
+
+            for (int y = 0; y < 16; y++)
+                for (int x = 0; x < 32; x++)
+                {
+                    unsigned char a[4], b[4];
+
+                    mgl_pixel_at(px[0], &t, x, y, a);
+                    mgl_pixel_at(px[1], &t, x, y, b);
+                    if (abs(a[0] - b[0]) > 2 || abs(a[2] - b[2]) > 2)
+                    {
+                        if (differ++ == 0)
+                            x0 = x, y0 = y;
+                    }
+                }
+
+            unsigned char corner[4];
+
+            mgl_pixel_at(px[0], &t, 1, 8, corner);
+            CHECK_MSG(corner[2] < 60, "%s: the plain draw left the strip's first triangle blank", what[c]);
+            CHECK_MSG(differ == 0, "%s: %d pixels differ from the plain draw, the first at %d,%d",
+                      what[c], differ, x0, y0);
+        }
+
+        free(px[0]);
+        free(px[1]);
+    }
+
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glFrontFace(GL_CCW);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+    glUseProgram(0);
+    glDeleteProgram(cull);
+    glDeleteProgram(plain);
+    glDeleteBuffers(1, &ibo);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
     mgl_target_destroy(&t);
 }

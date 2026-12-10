@@ -169,7 +169,7 @@ void mglTexStorage2DMultisample(GLMContext ctx, GLenum target, GLsizei samples,
     tex = getTex(ctx, 0, target);
     if (!tex) return;
 
-    if (tex->immutable_storage) {
+    if (tex->immutable_storage || tex->has_handle) {
         ERROR_RETURN(GL_INVALID_OPERATION);
     }
 
@@ -205,7 +205,7 @@ void mglTexStorage3DMultisample(GLMContext ctx, GLenum target, GLsizei samples,
     tex = getTex(ctx, 0, target);
     if (!tex) return;
 
-    if (tex->immutable_storage) {
+    if (tex->immutable_storage || tex->has_handle) {
         ERROR_RETURN(GL_INVALID_OPERATION);
     }
 
@@ -235,7 +235,7 @@ void mglTexImage2DMultisample(GLMContext ctx, GLenum target, GLsizei samples,
     if (!tex) return;
 
     /* TexImage form does NOT make the texture immutable. */
-    if (tex->immutable_storage) {
+    if (tex->immutable_storage || tex->has_handle) {
         ERROR_RETURN(GL_INVALID_OPERATION);
     }
 
@@ -275,7 +275,7 @@ void mglTexImage3DMultisample(GLMContext ctx, GLenum target, GLsizei samples,
     tex = getTex(ctx, 0, target);
     if (!tex) return;
 
-    if (tex->immutable_storage) {
+    if (tex->immutable_storage || tex->has_handle) {
         ERROR_RETURN(GL_INVALID_OPERATION);
     }
 
@@ -315,7 +315,7 @@ void mglTextureStorage2DMultisample(GLMContext ctx, GLuint texture,
                               width, height, 1, false, true))
         return;
 
-    if (tex->immutable_storage) {
+    if (tex->immutable_storage || tex->has_handle) {
         ERROR_RETURN(GL_INVALID_OPERATION);
     }
 
@@ -351,7 +351,7 @@ void mglTextureStorage3DMultisample(GLMContext ctx, GLuint texture,
                               width, height, depth, true, true))
         return;
 
-    if (tex->immutable_storage) {
+    if (tex->immutable_storage || tex->has_handle) {
         ERROR_RETURN(GL_INVALID_OPERATION);
     }
 

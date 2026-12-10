@@ -466,6 +466,26 @@ $(test_exe): $(test_objs) $(mgl_lib) $(fsr2_lib) $(test_dir)/Info.plist
 	  -L$(build_dir) -lmoogl -lffx_fsr2_api -Wl,-rpath,@executable_path -Wl,-rpath,$(CURDIR)/$(build_dir) \
 	  -framework Foundation -framework Metal -framework Cocoa -framework QuartzCore
 
+# --- headless frame benchmark (tests/bench) ---
+# A separate binary: the scenarios time game-shaped frames; see tests/bench/mgl_bench.c.
+# Built -O2 so the harness costs little next to the driver it measures.
+bench_srcs := $(wildcard $(test_dir)/bench/*.c)
+bench_objs := $(patsubst $(test_dir)/%.c,$(test_build_dir)/%.o,$(bench_srcs))
+bench_exe  := $(build_dir)/mgl_bench
+deps += $(bench_objs:.o=.d)
+$(bench_objs): $(flags_stamp)
+$(bench_objs): TEST_CFLAGS += -O2 -I$(test_dir)/gpu -I$(glfw_dir)/include
+
+# present_vsync draws into a window through MooGL's GLFW
+$(bench_exe): $(bench_objs) $(test_build_dir)/harness.o $(mgl_lib) $(build_dir)/libglfw.dylib $(test_dir)/bench/Info.plist
+	@mkdir -p $(dir $@)
+	$(CC) -arch $(shell uname -m) -o $@ $(bench_objs) $(test_build_dir)/harness.o \
+	  -Wl,-sectcreate,__TEXT,__info_plist,$(test_dir)/bench/Info.plist \
+	  -L$(build_dir) -lmoogl -lglfw -Wl,-rpath,@executable_path -Wl,-rpath,$(CURDIR)/$(build_dir) \
+	  -framework Foundation -framework Metal -framework Cocoa -framework QuartzCore
+
+bench: $(bench_exe)
+
 # --- gears demos: two ports of the classic gears, both runnable as tests ---
 gears_build_dir := $(build_dir)/gears
 gears_common_obj := $(gears_build_dir)/gears_common.o
@@ -681,6 +701,6 @@ clean:
 	rm -f libmoogl.dylib
 	rm -f libglfw.dylib
 
-.PHONY: default test tests cts gears gears-test window-test gles-demo dbg lib framework fsr2 sdl2 sdl3 sfml raylib clean generate FORCE
+.PHONY: default test tests bench cts gears gears-test window-test gles-demo dbg lib framework fsr2 sdl2 sdl3 sfml raylib clean generate FORCE
 
 -include $(deps)

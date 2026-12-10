@@ -33,7 +33,26 @@ enum {
     MGL_STAT_CPU_EXPANSIONS,        // draws whose indices were expanded on the CPU
     MGL_STAT_PROGRAM_REBUILDS,      // times a program's Metal functions were remade
     MGL_STAT_ATTRIB_CONVERSIONS,    // vertex attributes converted to a format Metal reads
-    MGL_STAT_FRAMES_PRESENTED       // swaps that showed a frame in the window
+    MGL_STAT_FRAMES_PRESENTED,      // swaps that showed a frame in the window
+    MGL_STAT_SAMPLERS_BUILT,        // Metal samplers made
+    MGL_STAT_BUFFERS_MADE,          // Metal buffers allocated for GL buffer storage
+    MGL_STAT_STAGED_BUFFER_WRITES,  // CPU buffer writes done as a GPU copy because recorded GPU work still uses the bytes
+    MGL_STAT_DIRECT_BUFFER_WRITES,  // CPU buffer writes into storage the GPU is using, done in place because no recorded work touches the bytes
+    MGL_STAT_COMMITS,               // command buffers committed from the GL thread
+    MGL_STAT_CLEAR_PASSES,          // render passes opened to carry out a clear
+    MGL_STAT_BUFFER_SETS,           // vertex/fragment buffer slots sent to the encoder (set*Buffer, set*Bytes, set*BufferOffset)
+    MGL_STAT_BUFFER_OFFSET_SETS,    // of those, set*BufferOffset: same buffer, new offset
+    MGL_STAT_UNIFORM_REMAPS,        // full re-maps of the stages' uniform and storage slots (mapBuffersToMTL)
+    MGL_STAT_UNIFORM_CHUNKS,        // uniform arena chunks taken from the scratch pool
+    MGL_STAT_TEXTURE_SETS,          // vertex/fragment texture and sampler slots sent to the encoder
+    MGL_STAT_PIPELINE_REUSES,       // draws whose pipeline inputs matched the last lookup's (no descriptor built)
+    MGL_STAT_ENCODER_STATE_SETS,    // render-state calls sent: pipeline, depth-stencil, viewports, scissors, cull, ...
+    MGL_STAT_BACK_BUFFER_RESTORES,  // frames shown copied back into the window's back buffer, which keeps them across a swap
+    MGL_STAT_DRAW_BUFFERS_MADE,     // window colour, depth and stencil textures allocated
+    MGL_STAT_TEXTURE_REFILLS,       // Metal textures made and filled again from the whole CPU copy
+
+    // test-only switches, for MGLset
+    MGL_TEST_POISON_TEX_PARAMS      // nonzero: the texture parameters a stage is sent are followed by 0xFF bytes
 };
 
 #ifdef __cplusplus
@@ -93,6 +112,8 @@ void MGLsetContextFlags(GLMContext ctx, GLuint flags);
 
 // MGLget can take NULL for the ctx, in this case it will use the current ctx
 void MGLget(GLMContext ctx, GLenum param, GLuint *data);
+// Sets one of the test-only switches above. NULL ctx means the current one.
+void MGLset(GLMContext ctx, GLenum param, GLuint value);
 
 // Metal interop. NULL ctx means the current one.
 // The id<MTLTexture> behind a GL texture, up to date with the GL work so far,

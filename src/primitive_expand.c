@@ -128,6 +128,9 @@ static GLsizei expanded_count(GLenum mode, GLsizei inCount)
     case GL_TRIANGLE_FAN:
         return inCount >= 3 ? 3 * (inCount - 2) : 0;
 
+    case GL_POINTS:
+        return inCount;
+
     case GL_LINES:
         return (inCount / 2) * 2;
 
@@ -161,6 +164,7 @@ static GLsizei expanded_count(GLenum mode, GLsizei inCount)
 static unsigned expanded_mtl_type(GLenum mode)
 {
     switch (mode) {
+    case GL_POINTS:                  return PEX_MTLPoint;
     case GL_TRIANGLE_FAN:            return PEX_MTLTriangle;
     case GL_LINES:                   return PEX_MTLLine;
     case GL_TRIANGLES:               return PEX_MTLTriangle;
@@ -231,7 +235,7 @@ static bool list_holds_restart(GLMContext ctx, GLsizei count, GLenum type, size_
 
 bool primitive_mode_needs_expand_ctx(GLMContext ctx, GLenum mode, GLsizei count, GLenum type, size_t offset)
 {
-    if (mode == GL_LINES || mode == GL_TRIANGLES)
+    if (mode == GL_POINTS || mode == GL_LINES || mode == GL_TRIANGLES)
         return list_holds_restart(ctx, count, type, offset);
 
     return primitive_mode_needs_expand(mode);
@@ -287,6 +291,7 @@ static GLsizei expand_run(GLenum mode, const RunSource *r, GLsizei count,
         break;
     }
 
+    case GL_POINTS:
     case GL_LINES:
     case GL_TRIANGLES: {
         /* whole primitives only, so a run's leftovers are dropped */
@@ -360,9 +365,11 @@ PrimitiveExpansion primitive_expand_arrays(PrimitiveExpander *exp,
     PrimitiveExpansion out = {0};
     (void)ctx;
 
-    /* GL_PATCHES without tessellation: error sentinel */
-    if (mode == GL_PATCHES)
+    /* GL_PATCHES without tessellation */
+    if (mode == GL_PATCHES) {
+        out.refused = true;
         return out;
+    }
 
     GLsizei n = expanded_count(mode, count);
     if (n <= 0) {
@@ -374,7 +381,7 @@ PrimitiveExpansion primitive_expand_arrays(PrimitiveExpander *exp,
     unsigned it = choose_type(maxVal);
     size_t bytes = (size_t)n * type_size(it);
     ensure(exp, bytes);
-    if (!exp->buf) return out;
+    if (!exp->buf) { out.refused = true; return out; }
 
     RunSource r = { NULL, 0, 0 };
     GLsizei k = expand_run(mode, &r, count, exp->buf, it, 0);
@@ -418,14 +425,13 @@ PrimitiveExpansion primitive_expand_elements(PrimitiveExpander *exp,
 {
     PrimitiveExpansion out = {0};
 
-    if (mode == GL_PATCHES)
+    if (mode == GL_PATCHES || (mode != GL_POINTS && expanded_mtl_type(mode) == 0)) {
+        out.refused = true;
         return out;
-
-    if (expanded_mtl_type(mode) == 0)
-        return out;
+    }
 
     Buffer *eb = ctx->state.vao->element_array.buffer;
-    if (!eb || !eb->data.buffer_data) return out;
+    if (!eb || !eb->data.buffer_data) { out.refused = true; return out; }
 
     const uint8_t *src = ((const uint8_t *)eb->data.buffer_data) + offset;
 
@@ -472,7 +478,7 @@ PrimitiveExpansion primitive_expand_elements(PrimitiveExpander *exp,
     size_t bytes = (size_t)n * type_size(it);
     ensure(exp, bytes);
     if (!exp->buf) {
-        out.mtlType = 0;
+        out.refused = true;
         return out;
     }
 

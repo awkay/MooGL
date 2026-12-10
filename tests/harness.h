@@ -53,6 +53,39 @@ GLenum mgl_drain_errors(void);
 // A VAO with one vec2 attribute at location 0 covering the viewport as 2 triangles.
 GLuint mgl_fullscreen_quad(GLuint *out_vbo);
 
+// The ways a game leaves an encoder open on the command buffer before the
+// call that follows: a compute dispatch with no flush, or a draw with its pass
+// still open, alone or followed by a clear of the lower-left 2x2 with the
+// alpha channel masked, or by glFenceSync
+typedef enum {
+    MGL_OPEN_COMPUTE,
+    MGL_OPEN_DRAW,
+    MGL_OPEN_CLEAR,
+    MGL_OPEN_FENCE,
+    MGL_OPEN_WORK_KINDS
+} MGLOpenWork;
+
+extern const char *const mgl_open_work_names[MGL_OPEN_WORK_KINDS];
+
+// Leaves that work open. It first clears the bound draw framebuffer red,
+// which the dispatch leaves waiting; a draw paints the viewport green, and the
+// clear then makes its lower-left 2x2 blue. Program, vertex array and clear
+// state are as they were. Its SSBO of 16 uints, zero until the dispatch
+// writes i + 1 to each, is left bound at binding 7.
+void mgl_leave_open(MGLOpenWork how);
+
+// What mgl_leave_open left at x,y of the framebuffer, as RGBA8
+void mgl_open_work_pixel(MGLOpenWork how, int x, int y, unsigned char rgba[4]);
+
+// NULL when px, w by h RGBA8 bottom row first, holds what mgl_leave_open left
+// in the framebuffer for that kind of work; otherwise the first wrong pixel
+const char *mgl_open_work_check(MGLOpenWork how, const unsigned char *px, int w, int h);
+
+// Draws prog (vec2 position at location 0) with glDrawArrays, glDrawElements
+// and glMultiDrawElementsIndirect into three columns; each must read want and
+// no GL error may be raised. Returns the number of failures, explained in why.
+int mgl_draw_three_ways(GLuint prog, const unsigned char want[4], char *why, int why_size);
+
 #ifdef __cplusplus
 }
 #endif

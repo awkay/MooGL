@@ -152,7 +152,10 @@ static GLuint64 textureHandle(GLMContext ctx, const char *func, GLuint texture, 
     }
 
     h->tex = tex;
+    tex->has_handle = GL_TRUE;
     h->sampler_name = sampler;
+    if (smp)
+        smp->has_handle = GL_TRUE;
     h->smp_slot = ctx->mtl_funcs.mtlBindlessSampler(ctx, smp ? &smp->params : &tex->params, tex->target);
     h->value = ((GLuint64)(HANDLE_TAG | h->smp_slot) << 32) | h->tex_slot;
 
@@ -216,6 +219,7 @@ GLuint64 glGetImageHandleARB(GLuint texture, GLint level, GLboolean layered, GLi
     }
 
     h->tex = tex;
+    tex->has_handle = GL_TRUE;
     h->image = GL_TRUE;
     (tex->view_of ? tex->view_of : tex)->image_write = GL_TRUE;
     h->level = level;
@@ -240,6 +244,22 @@ static void makeResident(GLMContext ctx, const char *func, GLuint64 handle, bool
     h->resident = resident;
     h->access = access;
     ctx->bindless.serial++;
+
+    // a resident buffer texture can be read (or, as an image, written) by any
+    // draw without a binding, so its buffer never takes a direct CPU write
+    if (resident && h->tex && h->tex->target == GL_TEXTURE_BUFFER)
+    {
+        Buffer *buf = NULL;
+        GLintptr off = 0;
+        GLsizeiptr size = 0;
+
+        if (mglBufferTextureSource(ctx, h->tex, &buf, &off, &size) && buf)
+        {
+            buf->data.bindless = GL_TRUE;
+            if (buf->data.busy)
+                buf->data.busy->poisoned = true;
+        }
+    }
 }
 
 void glMakeTextureHandleResidentARB(GLuint64 handle)
@@ -364,4 +384,12 @@ void mglBindlessForgetTexture(GLMContext ctx, Texture *tex)
         h->resident = GL_FALSE;
         b->serial++;
     }
+}
+
+// a texture with a texture or image handle may not change (ARB_bindless_texture);
+// handles belong to the share group, so one made in any context counts
+bool mglBindlessTextureHasHandle(GLMContext ctx, Texture *tex)
+{
+    (void)ctx;
+    return tex->has_handle;
 }

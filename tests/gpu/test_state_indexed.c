@@ -533,3 +533,104 @@ GPU_TEST(state_indexed, indexed_enable_takes_blend_and_scissor)
     glEnablei(GL_CULL_FACE, 0);
     CHECK_EQ_UINT(GL_INVALID_ENUM, mgl_drain_errors());
 }
+
+/* ---------- redundant calls ---------- */
+
+// A setter called with the value it already holds returns before storing,
+// but a bad argument still has to raise its error first and leave the state.
+GPU_TEST(state_indexed, a_no_op_setter_still_raises_its_error)
+{
+    GLint v = 0;
+
+    glBlendFunc(GL_ZERO, GL_ZERO);
+    glBlendFunc(GL_ZERO, GL_ZERO);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glBlendFunc(GL_ZERO, 0x1234);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_ENUM);
+    glGetIntegerv(GL_BLEND_DST_RGB, &v);
+    CHECK_EQ_INT(v, GL_ZERO);
+
+    glBlendFunci(1, GL_ONE, GL_ONE);
+    glBlendFunci(1, GL_ONE, GL_ONE);
+    glBlendFunci(999, GL_ONE, GL_ONE);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
+
+    glStencilFuncSeparate(GL_BACK, GL_GREATER, 7, 0x3F);
+    glStencilFuncSeparate(GL_BACK, GL_GREATER, 7, 0x3F);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glStencilFuncSeparate(0x1234, GL_GREATER, 7, 0x3F);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_ENUM);
+    glStencilFuncSeparate(GL_BACK, 0x1234, 7, 0x3F);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_ENUM);
+    glGetIntegerv(GL_STENCIL_BACK_FUNC, &v);
+    CHECK_EQ_INT(v, GL_GREATER);
+
+    glStencilOpSeparate(GL_FRONT, GL_ZERO, GL_KEEP, GL_INVERT);
+    glStencilOpSeparate(GL_FRONT, GL_ZERO, GL_KEEP, GL_INVERT);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glStencilOpSeparate(0x1234, GL_ZERO, GL_KEEP, GL_INVERT);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_ENUM);
+    glGetIntegerv(GL_STENCIL_PASS_DEPTH_PASS, &v);
+    CHECK_EQ_INT(v, GL_INVERT);
+
+    glStencilMaskSeparate(GL_FRONT, 0x0F);
+    glStencilMaskSeparate(GL_FRONT, 0x0F);
+    glStencilMaskSeparate(0x1234, 0x0F);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_ENUM);
+    glGetIntegerv(GL_STENCIL_WRITEMASK, &v);
+    CHECK_EQ_INT(v, 0x0F);
+
+    glLineWidth(1.0f);
+    glLineWidth(0.0f);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
+
+    glBlendFunc(GL_ONE, GL_ZERO);
+    glStencilFuncSeparate(GL_FRONT_AND_BACK, GL_ALWAYS, 0, 0xFFFFFFFF);
+    glStencilOpSeparate(GL_FRONT_AND_BACK, GL_KEEP, GL_KEEP, GL_KEEP);
+    glStencilMaskSeparate(GL_FRONT_AND_BACK, 0xFFFFFFFF);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+// A setter given a value equal to the stored one but with other bits (-0.0
+// for +0.0, a NaN with another payload) stores what it was given: glGetFloatv
+// reads it back bit for bit.
+GPU_TEST(state_indexed, float_state_keeps_the_bits_it_was_given)
+{
+    union { GLfloat f; GLuint u; } nz = { .u = 0x80000000u }, nan1 = { .u = 0x7FC00001u }, nan2 = { .u = 0x7FC00002u };
+    union { GLfloat f[4]; GLuint u[4]; } got;
+
+    glBlendColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glBlendColor(nz.f, 0.0f, 0.0f, 0.0f);
+    glGetFloatv(GL_BLEND_COLOR, got.f);
+    CHECK_MSG(got.u[0] == nz.u, "blend colour red is 0x%08x, want -0.0 (0x80000000)", got.u[0]);
+    // a guard only: NaN never compared equal, so an == compare kept it too
+    glBlendColor(nz.f, 0.0f, nan1.f, 0.0f);
+    glBlendColor(nz.f, 0.0f, nan2.f, 0.0f);
+    glGetFloatv(GL_BLEND_COLOR, got.f);
+    CHECK_MSG(got.u[2] == nan2.u, "blend colour blue is 0x%08x, want the NaN given (0x%08x)", got.u[2], nan2.u);
+
+    glPolygonOffset(0.0f, 0.0f);
+    glPolygonOffset(nz.f, 0.0f);
+    glGetFloatv(GL_POLYGON_OFFSET_FACTOR, got.f);
+    CHECK_MSG(got.u[0] == nz.u, "polygon offset factor is 0x%08x, want -0.0", got.u[0]);
+
+    glPolygonOffsetClamp(0.0f, 0.0f, 0.0f);
+    glPolygonOffsetClamp(0.0f, 0.0f, nz.f);
+    glGetFloatv(GL_POLYGON_OFFSET_CLAMP, got.f);
+    CHECK_MSG(got.u[0] == nz.u, "polygon offset clamp is 0x%08x, want -0.0", got.u[0]);
+
+    // the range is kept as doubles; -0.0 is inside [0, 1], so it stays
+    {
+        union { GLdouble d[2]; unsigned long long u[2]; } range;
+
+        glDepthRange(0.0, 1.0);
+        glDepthRange(-0.0, 1.0);
+        glGetDoublev(GL_DEPTH_RANGE, range.d);
+        CHECK_MSG(range.u[0] == 0x8000000000000000ull, "depth range near is 0x%016llx, want -0.0", range.u[0]);
+        glDepthRange(0.0, 1.0);
+    }
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glBlendColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glPolygonOffsetClamp(0.0f, 0.0f, 0.0f);
+}

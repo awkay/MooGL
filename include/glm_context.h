@@ -293,6 +293,37 @@ typedef struct {
     unsigned int  baseInstance;
 } DrawElementsIndirectCommand;
 
+// Which bytes of a buffer recorded GPU work may still touch, kept only for
+// buffers written while the GPU may be using them (buffers.c, "busy ranges").
+// A serial is the context's gpu_epoch after the work was recorded; the range
+// is idle once idle_epoch >= serial.
+#define MGL_BUSY_USE_RANGES     16
+#define MGL_BUSY_WRITE_RANGES   8
+
+typedef struct MGLBusyRange_t {
+    size_t      lo, hi;         // bytes [lo, hi) of the storage
+    uint64_t    serial;
+} MGLBusyRange;
+
+typedef struct MGLBufferBusy_t {
+    uint64_t    owner;          // busy_id of the context whose epochs the serials count
+    void        *storage;       // the mtl_data the ranges describe
+    bool        poisoned;       // used where ranges cannot follow: never write directly again
+    uint64_t    all_use;        // the whole buffer is read or written until this serial (0: none)
+    uint64_t    all_write;      // the whole buffer is written until this serial (0: none)
+    int         nuse, nwrite;
+    MGLBusyRange use[MGL_BUSY_USE_RANGES];      // GPU may read or write these
+    MGLBusyRange write[MGL_BUSY_WRITE_RANGES];  // GPU may write these
+    // the first and last 4-byte words the newest staged blit writes, so an
+    // unaligned write next to it can fill its edge bytes
+    struct {
+        bool        valid;
+        uint64_t    serial;
+        size_t      first_off, last_off;
+        uint8_t     first[4], last[4];
+    } edge;
+} MGLBufferBusy;
+
 typedef struct BufferData_t {
     GLuint          dirty_bits;
     size_t          buffer_size;
@@ -302,10 +333,35 @@ typedef struct BufferData_t {
     uint64_t        write_epoch;
     // bound somewhere a shader, copy or clear writes it
     GLboolean       gpu_written;
+    // has been bound where a shader or feedback writes it (SSBO, atomic
+    // counter, feedback, buffer texture): it may still be, so a new data
+    // store starts out GPU-written too
+    GLboolean       shader_bound;
     // a buffer texture views this storage
     GLboolean       texture_view;
+    // a buffer texture reads a copy of it: Metal has no three-channel ones
+    GLboolean       texture_copied;
+    // bound where a shader or feedback writes it: SSBO, atomic counter,
+    // feedback, or an image unit through a buffer texture (not set by a
+    // buffer texture alone, unlike shader_bound). Set on binding; worked out
+    // again from the bindings there are when its first RGB32 view is made
+    GLboolean       writable_bound;
+    // counted in the share group's copied_writable: it has RGB32 views
+    // (copy_views) and is writable_bound
+    GLboolean       copy_counted;
+    // live RGB32 buffer textures viewing it
+    GLuint          copy_views;
+    // a resident bindless handle reads it through a buffer texture: any draw
+    // may read any byte of it
+    GLboolean       bindless;
+    // busy ranges, once the buffer has been written while the GPU used it
+    struct MGLBufferBusy_t *busy;
     // goes up whenever the CPU changes the contents
     uint32_t        version;
+    // moves whenever a binder consumes this buffer's dirty bits; a stage that
+    // copied the bytes inline compares it to see if its copy is stale.
+    // Unique across all buffers for all time (mglNextBindSerial).
+    uint64_t        bind_serial;
     // whether an index range held the restart index, as of version
     struct {
         uint32_t    version;
@@ -346,6 +402,13 @@ typedef struct Buffer_t {
     GLuint storage_flags; // GL_BUFFER_STORAGE_FLAGS
     GLsizeiptr mapped_offset;
     GLsizeiptr mapped_length;
+    // bound somewhere other than GL_PIXEL_PACK_BUFFER, or named directly: the
+    // GPU or another call may use its contents at any time
+    GLboolean beyond_pack;
+    // glReadPixels calls whose bytes have not been copied in yet, oldest first
+    struct PendingRead_t *pending_reads;
+    // contexts landing a list they took off pending_reads, outside the lock
+    int pending_landing;
     BufferData data;
 } Buffer;
 
@@ -462,10 +525,13 @@ typedef struct Sampler_t {
     GLuint name;
     TextureParameter params;
     void *mtl_data;
+    GLboolean has_handle;   // a bindless handle names it; its parameters are fixed
 } Sampler;
 
 typedef struct Texture_t {
     GLuint dirty_bits;
+    // the renderer's texture bind pass that last made this texture real
+    uint32_t bound_pass;
     GLuint dirty_on_gpu;
     GLboolean is_render_target;
     GLenum access;
@@ -497,6 +563,8 @@ typedef struct Texture_t {
     // levels given a size that does not fit the chain: legal in GL, but the
     // texture is incomplete until they are given the right one
     GLuint mismatched_levels;
+    // a mutable texture's room for levels, which may run past its chain
+    GLuint level_slots;
     GLuint width;
     GLuint height;
     GLuint depth;
@@ -523,6 +591,9 @@ typedef struct Texture_t {
     // a buffer texture is a view of one MTLBuffer; which one, so a buffer given
     // new storage gets a new view instead of reading the freed one
     void    *mtl_buffer_src;
+    // a texture or image handle was made for it, in any context of the share
+    // group: its state is immutable from then on (ARB_bindless_texture)
+    GLboolean has_handle;
 
     // glTextureView: the texture whose storage this one shares (never itself
     // a view), and the part of it this one sees
@@ -552,6 +623,15 @@ typedef struct Texture_t {
     // GL 1.4's GL_GENERATE_MIPMAP: an upload to the base level remakes the rest
     GLboolean generate_mipmap;
 } Texture;
+
+// A level the Metal texture has no room for: in a mutable texture, one of a
+// size its chain does not have, or one past the end of the chain (GL 4.6
+// section 8.17 allows both). It is kept in the CPU copy only.
+static inline bool mglLevelCPUOnly(const Texture *tex, GLint level)
+{
+    return !tex->immutable_storage && !tex->view_of && level > 0 &&
+           ((GLuint)level >= tex->mipmap_levels || (level < 32 && (tex->mismatched_levels >> level & 1)));
+}
 
 #define MGL_MAX_SPARSE_SIZE     16384
 #define MGL_MAX_SPARSE_3D_SIZE  2048
@@ -712,13 +792,10 @@ int mglTessellate(int domain, int spacing, bool point_mode, bool cw,
 
 struct Program_t;
 bool mglBuildSampleRateFragment(struct GLMContextRec_t *ctx, struct Program_t *pptr);
-
-// Cull distance needs a pass of its own before the draw, and five buffers.
-#define MGL_CULL_FIRST_BINDING  20
+bool mglBuildBothBuffersFragment(struct GLMContextRec_t *ctx, struct Program_t *pptr);
 
 // a compatibility context's line width, for a geometry stage's lines
 #define MGL_GS_WIDE_BINDING 25
-#define MGL_CULL_FIRST_MSL_SLOT 24
 
 // Bindless handles are slots in one table of Metal texture IDs and one of
 // sampler IDs. Each texture type a shader reads by handle is its own argument
@@ -770,14 +847,10 @@ typedef struct MglBindlessSets_t {
     GLboolean is_sampler[MGL_BINDLESS_MAX_SETS];
 } MglBindlessSets;
 
-// What the cull distance rewrite found and built.
+// A vertex stage that writes gl_CullDistance, with no geometry or
+// tessellation stage after it (cull_distance.c).
 typedef struct CullInfo_t {
     GLint  count;            // gl_CullDistance array size, zero when unused
-    char  *capture_src;      // the vertex shader that records the distances
-    char  *kernel_src;       // the compute shader that drops whole primitives
-    GLint  cap_out_slot;     // MglCullB in the capture vertex shader
-    GLint  k_cull_slot, k_src_slot, k_out_slot, k_arg_slot, k_cfg_slot;
-    GLint  building;         // 1 while the capture compiles, 2 for the kernel
 } CullInfo;
 
 void  mglReadColorFormatAndType(GLMContext ctx, GLenum *format, GLenum *type);
@@ -789,8 +862,6 @@ bool  mglStatisticActive(GLMContext ctx, GLenum target);
 bool  mglAnyStatisticActive(GLMContext ctx);
 void  mglCountDrawStatistics(GLMContext ctx, GLuint64 vertices, GLuint64 primitives, GLsizei instances);
 GLint mglCullDistanceSize(const char *src);
-bool  mglBuildCullShaders(const char *vs_src, CullInfo *ci);
-void  mglFreeCullInfo(CullInfo *ci);
 
 // What the transform feedback rewrite produced and how it laid the capture out.
 typedef struct CaptureInfo_t {
@@ -844,6 +915,11 @@ typedef struct GeometryInfo_t {
     // the three numbers the compute pass is told about this draw
     GLint  prims_loc, indexed_loc, first_loc, stride_loc;
     GLint  per_instance_loc;    // how far apart two instances' vertices sit
+    // a geometry stage MGL stands in with for a program that has none takes
+    // an odd strip triangle as (i, i + 2, i + 1), not GL's (i + 1, i, i + 2):
+    // the same winding, led by the vertex a draw without it takes flat
+    // values from
+    bool   strip_provoking_first;
     // where each output sits in one emitted vertex, for transform feedback
     // the input interface blocks the geometry stage declared, so the capture
     // injected into the vertex shader can spell them the way IT declares them
@@ -883,7 +959,7 @@ void  mglInitLimits(GLMContext ctx);
 // really a const glslang_resource_t *, but glslang's header is C++-adjacent
 const void *mglGlslangResource(GLMContext ctx);
 
-bool  mglRewriteGeometryShader(const char *src, GeometryInfo *gi);
+bool  mglRewriteGeometryShader(const char *src, GeometryInfo *gi, bool stand_in);
 char *mglAddTessPointCapture(const char *tes_src, const GeometryInfo *gi);
 char *mglAddTessGeneralCapture(const char *tes_src, const GeometryInfo *gi);
 char *mglTouchTessInputs(const char *tes_src, const char *writer_src, bool writer_is_control);
@@ -894,6 +970,7 @@ void  mglTesLayout(const char *tes_src, int *domain, int *spacing, bool *cw, boo
 // input 0 points, 1 lines, 2 triangles
 char *mglPassThroughGeometry(const char *tes_src, int input);
 char *mglWideLineGeometry(const char *vs_src, bool triangles);
+char *mglCullGeometry(const char *vs_src, int input, bool primitive_id);
 char *mglAddGeometryCapture(const char *vs_src, const GeometryInfo *gi);
 void  mglFreeGeometryInfo(GeometryInfo *gi);
 
@@ -929,21 +1006,32 @@ char *mglFlattenOpaqueStructs(const char *src);
 
 // GL_INVALID_OPERATION when the name is the other kind of object, else GL_INVALID_VALUE
 GLenum mglProgramNameError(GLMContext ctx, GLuint name);
+GLuint mglNextMapsSerial(void);
 GLenum mglShaderNameError(GLMContext ctx, GLuint name);
 bool mglOpaqueStructUniformName(const char *gl_name, char *out, size_t size);
 bool mglOpaqueStructGLName(const char *flat, char *out, size_t size);
 int mglOpaqueStructGLNameAt(const char *flat, const int *idx, char *out, size_t size);
 int mglOpaqueStructTakeSizes(char *flat, int *dims, int max);
-void  mglForgetBufferTexture(GLuint texture);
+void  mglForgetBufferTexture(GLMContext ctx, GLuint texture);
 void  mglForgetObjectLabel(GLMContext ctx, GLenum identifier, GLuint name, const void *ptr);
 void  mglForgetContextLabels(GLMContext ctx);
 void  mtlReleaseRetained(void *obj);
+void  mtlContextGone(void *obj);
 void  mglSweepRetiredTextures(GLMContext ctx);
 void  mglSweepRetiredRenderbuffers(GLMContext ctx);
 void  mglFreeTextureObject(GLMContext ctx, Texture *tex);
 bool  mglBufferTextureLevelParam(GLMContext ctx, const Texture *tex, GLenum pname, GLint *out);
 bool  mglBufferTextureSource(GLMContext ctx, const Texture *tex, Buffer **buf,
                              GLintptr *offset, GLsizeiptr *size);
+// whether attribute a is read from a CPU-converted copy of its buffer
+bool  mglAttribNeedsConversion(GLMContext ctx, int a);
+uint64_t mglNextBindSerial(void);
+// the last serial handed out: while it stands, no buffer's serial has moved
+extern uint64_t mglBindSerialLast;
+static inline uint64_t mglBindSerialNow(void)
+{
+    return __atomic_load_n(&mglBindSerialLast, __ATOMIC_RELAXED);
+}
 // The sample count Metal will actually give: GL lets the driver round up, and
 // Metal has 2, 4 and 8. Decided when storage is defined, so every attachment
 // reports its final count before any of them reaches Metal.
@@ -1095,6 +1183,9 @@ typedef struct SpirvResource_t {
     GLint   *element_unit;
     // for uniform and storage blocks: what glGetActiveUniformBlockiv reports
     GLint   block_size;
+    // a block's declared size before rounding: where an unsized last array
+    // starts, so a binding with nothing bound reports that array as empty
+    GLint   fixed_size;
     GLint   member_count;
     // for a uniform that lives inside a block: where it sits in that block
     GLint   block_index;        // -1 for a plain uniform
@@ -1115,6 +1206,7 @@ typedef struct SpirvResource_t {
     GLboolean flat;             // a stage input or output declared flat
     GLboolean is_array;         // an array uniform, which GL names "a[0]"
     GLboolean has_binding;      // a sampler or image with a layout(binding)
+    GLboolean read_only;        // a storage block the shader cannot write (NonWritable)
 } SpirvResource;
 
 static inline GLint mglResourceUnit(const SpirvResource *res, GLint element)
@@ -1155,6 +1247,15 @@ typedef struct BufferMap_t {
     // its place in the table, not a Metal slot
     GLubyte     in_table;
     GLint       uniform_count;
+    // a block's data size (UNIFORM_BLOCK_DATA_SIZE / BUFFER_DATA_SIZE), 0 for
+    // anything else: a uniform block bound to fewer bytes is padded with zeros
+    GLuint      need;
+    // nothing was bound for the block: buf is the renderer's zero-filled
+    // stand-in, and an unsized array in it has length 0
+    GLubyte     stand_in;
+    // a storage block the shader cannot write, so a stand-in for a short
+    // binding is not copied back
+    GLubyte     read_only;
 } BufferMap;
 
 typedef struct BufferMapList_t {
@@ -1181,6 +1282,7 @@ typedef struct Program_t {
     glslang_shader_t *kept_glsl[_MAX_SHADER_TYPES][1 + MGL_STAGE_EXTRA_UNITS];
     // a link has succeeded at least once, so there is something to run
     GLboolean executable;
+    GLuint pipeline_refs;   // stages of program pipeline objects naming it, bound or not
     GLuint links_made;              // stages linked, from glslang or the shader cache
     // the shader cache has all this link needs, so glslang is not run (program.c)
     GLboolean link_from_cache;
@@ -1221,6 +1323,20 @@ typedef struct Program_t {
     // element of an array of structs
     struct SpirvResource_t *opaque_views;
     GLuint opaque_view_count;
+    // per location, where its uniform sits in spirv_resources_list (as list
+    // indices, never pointers). Dropped by mglForgetUniformSlots whenever
+    // those lists change and built again (mglBuildUniformSlots) once they
+    // have, never lazily from a draw; without one the lookups scan.
+    struct MglUniformSlot_t *uniform_slots;
+    GLint uniform_slot_count;
+    GLboolean uniform_slots_built;
+    // the driver's per-draw uniforms as last written to this program's
+    // storage; a bit per uniform says the value below is what storage holds
+    struct {
+        GLuint valid;
+        GLint num_samples, indexed, sample_mask_off, alpha_func;
+        GLfloat depth_range[3], alpha_ref;
+    } driver_cache;
     // GLSL ES 1.00 may bind two inputs to one attribute; the second reads a
     // spare Metal attribute, and this is the GL one plus 1 for each spare
     GLubyte attrib_alias[31];
@@ -1265,11 +1381,9 @@ typedef struct Program_t {
     struct Shader_t *geom_shader;
     struct Shader_t *synthetic_gs;
     Spirv gs_passthrough;
-    // gl_CullDistance drops whole primitives, which Metal cannot do, so a
-    // compute pass picks the survivors before the real draw
+    // gl_CullDistance drops whole primitives, which Metal cannot do; the
+    // program draws through a copy with a geometry stage, which does
     CullInfo cull;
-    Spirv cull_capture;
-    Spirv cull_kernel;
     // With no fragment shader the vertex function is built to return nothing,
     // for GL_RASTERIZER_DISCARD; this second one still returns a position,
     // so depth and stencil are drawn when the raster is on
@@ -1283,6 +1397,10 @@ typedef struct Program_t {
     // made the first time a draw needs it
     Spirv fs_sample_rate;
     GLboolean building_fs_sample_rate;
+    // the fragment stage writing its colour to both of a window's colour
+    // buffers, for GL_FRONT_AND_BACK and GL_LEFT; made the first time a draw
+    // needs it
+    Spirv fs_both;
     // GL's view of the program's resources, for the interface queries
     MglResourceTable resources;
     // glBindAttribLocation and glBindFragDataLocation(Indexed), applied at link
@@ -1292,6 +1410,11 @@ typedef struct Program_t {
     // pipeline can link its stages together again (pipeline_draw.c)
     char   *stage_src[_MAX_SHADER_TYPES];
     GLuint  link_serial;
+    // moves with every link and every glUniformBlockBinding or
+    // glShaderStorageBlockBinding, in any context of the share group, to a
+    // number no other has had (mglNextMapsSerial): the renderer's buffer maps
+    // for the program are current while it matches
+    GLuint  maps_serial;
     // does the vertex stage read gl_DrawID; -1 until the first draw asks
     GLint   uses_draw_id;
     GLint   uses_point_coord;
@@ -1303,6 +1426,11 @@ typedef struct Program_t {
     // the same for triangles drawn in line mode
     struct Program_t *wide_tri_twin;
     GLuint wide_tri_twin_serial;
+    // a vertex stage's cull distances are applied behind a geometry stage:
+    // this program again with one for points, lines, triangles, and lines
+    // and triangles with adjacency, each made at its first draw (cull_distance.c)
+    struct Program_t *cull_twin[5];
+    GLuint cull_twin_serial[5];
     // on a twin: the geometry stage it links with, made by MGL
     char *wide_line_gs;
 } Program;
@@ -1322,6 +1450,17 @@ typedef struct {
 void mglWideLinesEnter(GLMContext ctx, GLenum mode, MglWideDraw *wd);
 void mglWideLinesLeave(GLMContext ctx, MglWideDraw *wd);
 void mglDropWideTwin(GLMContext ctx, Program *p);
+
+struct Program_t *mglMakeGeometryTwin(GLMContext ctx, struct Program_t *p, char *gs);
+void mglDropGeometryTwin(GLMContext ctx, struct Program_t **twin, GLuint *serial);
+
+typedef struct {
+    struct Program_t *was;      // the program the draw was made with, or NULL
+} MglCullDraw;
+
+void mglCullTwinEnter(GLMContext ctx, GLenum mode, MglCullDraw *cd);
+void mglCullTwinLeave(GLMContext ctx, MglCullDraw *cd);
+void mglDropCullTwins(GLMContext ctx, struct Program_t *p);
 void mglCopyProgramState(GLMContext ctx, Program *from, Program *to);
 
 // True once a program has linked a geometry stage. An application may detach
@@ -1339,7 +1478,7 @@ static inline bool mglProgramHasGeometry(const Program *p)
 
 static inline bool mglProgramCulls(const Program *p)
 {
-    return p && p->cull.count > 0 && p->cull.kernel_src != NULL;
+    return p && p->cull.count > 0;
 }
 
 typedef struct ProgramPipeline_t {
@@ -1518,6 +1657,9 @@ typedef struct __GLsync {
     uint64_t value;
     // the context that made it, only ever compared
     void *owner;
+    // the renderer's seal count once the command buffer carrying the signal has
+    // been committed; 0 for a fence sent when it was made
+    uint64_t submit_serial;
     struct __GLsync *next;      // live list, so a bad GLsync can be spotted
 #ifdef __cplusplus
 } Sync;
@@ -1640,6 +1782,10 @@ void mglWriteNumSamples(GLMContext ctx, Program *pptr, GLint samples);
 void mglWriteDepthRange(GLMContext ctx, Program *pptr);
 void mglBuildOpaqueViews(Program *ptr);
 void mglFreeOpaqueViews(Program *ptr);
+void mglForgetUniformSlots(Program *ptr);
+void mglBuildUniformSlots(Program *ptr);
+// a successful link starts the program's default-block uniforms over
+void mglResetProgramUniforms(GLMContext ctx, Program *pptr);
 void mglWriteIndexedDraw(GLMContext ctx, Program *pptr, GLint indexed);
 void mglWriteNvMeshFirst(GLMContext ctx, Program *pptr, GLuint first);
 char *mglRewriteNvMesh(const char *src, bool task);
@@ -1760,6 +1906,7 @@ typedef struct {
     HashTable query_table;
 
     Query *active_query[_MAX_QUERY_TARGETS][MAX_QUERY_STREAMS];
+    GLuint active_query_count;      // the non-NULL entries of active_query
     DebugState debug;
 
     Shader      *shaders[_MAX_SHADER_TYPES];
@@ -1815,6 +1962,8 @@ typedef struct MGLShareGroup_t {
     pthread_mutex_t lock;
     GLMContext *contexts;
     GLuint context_count;
+    // buffers with a busy record: draws skip the range bookkeeping when 0
+    GLuint busy_buffers;
 
     HashTable buffer_table;
     HashTable texture_table;
@@ -1840,6 +1989,15 @@ typedef struct MGLShareGroup_t {
 
     // display lists, which compatibility contexts share
     void *compat_lists;
+
+    // moves whenever a buffer an RGB32 buffer texture copies from may have
+    // new contents; a context that sees it move binds its textures again
+    uint64_t copied_epoch;
+
+    // buffers both copied by an RGB32 buffer texture and bound where the GPU
+    // writes them: while there are none, a texel-fetch barrier has no GPU
+    // write to wait for (MGLRenderer.m mtlMemoryBarrier)
+    uint32_t copied_writable;
 } MGLShareGroup;
 
 // sparse_texture.c
@@ -1873,6 +2031,7 @@ struct GLMMetalFuncs {
     void (*mtlDeleteMTLObj)(GLMContext glm_ctx, void *obj);
 
     void (*mtlGetSync)(GLMContext glm_ctx, Sync *sync);
+    bool (*mtlSyncUnsent)(GLMContext glm_ctx, Sync *sync);
     void (*mtlWaitForSync)(GLMContext glm_ctx, Sync *sync);
     void (*mtlForgetSync)(GLMContext glm_ctx, Sync *sync);
 
@@ -1889,6 +2048,7 @@ struct GLMMetalFuncs {
 
     void (*mtlFlush)(GLMContext glm_ctx, bool finish);
     void (*mtlApplyPendingClears)(GLMContext glm_ctx);
+    void (*mtlCommitWork)(GLMContext glm_ctx);
     void (*mtlSwapBuffers)(GLMContext glm_ctx);
     
     void (*mtlClearBuffer)(GLMContext glm_ctx, GLuint type, GLbitfield mask);
@@ -1897,11 +2057,17 @@ struct GLMMetalFuncs {
 
     void (*mtlBufferSubData)(GLMContext glm_ctx, Buffer *buf, size_t offset, size_t size, const void *ptr);
     void (*mtlRenameBuffer)(GLMContext glm_ctx, Buffer *buf, bool keep_contents);
+    bool (*mtlOrphanBuffer)(GLMContext glm_ctx, Buffer *buf, size_t size);
     bool (*mtlStageBufferWrite)(GLMContext glm_ctx, Buffer *buf, size_t offset, size_t size, const void *data);
+    bool (*mtlCopyBufferRange)(GLMContext glm_ctx, Buffer *src, size_t src_off, Buffer *dst, size_t dst_off, size_t size);
     void *(*mtlMapUnmapBuffer)(GLMContext glm_ctx, Buffer *buf, size_t offset, size_t size, GLenum access, bool map);
     void (*mtlFlushBufferRange)(GLMContext glm_ctx, Buffer *buf, GLintptr offset, GLsizeiptr length);
 
     void (*mtlReadPixels)(GLMContext glm_ctx, void *pixelBytes, GLuint bytesPerRow, GLenum format, GLenum type, GLint x, GLint y, GLsizei width, GLsizei height);
+    // a read recorded now and collected later; End with no pixels drops it
+    void *(*mtlReadPixelsBegin)(GLMContext glm_ctx, GLenum format, GLint x, GLint y, GLsizei width, GLsizei height);
+    void (*mtlReadPixelsEnd)(GLMContext glm_ctx, void *handle, void *pixelBytes, GLuint bytesPerRow, GLenum format, GLenum type);
+    bool (*mtlReadPixelsCollect)(GLMContext glm_ctx, void *handle, void *pixelBytes, GLuint bytesPerRow, GLenum format, GLenum type);
     void (*mtlGetTexImage)(GLMContext glm_ctx, Texture *tex, void *pixelBytes, GLuint bytesPerRow, GLenum format, GLenum type, GLint x, GLint y, GLsizei width, GLsizei height, GLuint level, GLuint slice);
     // the texture may be viewed as another format of its size from now on
     void (*mtlAllowFormatViews)(GLMContext glm_ctx, Texture *tex);
@@ -1956,6 +2122,12 @@ struct GLMMetalFuncs {
 
 #define MGL_SPARSE_BUFFER_PAGE_SIZE 65536
 
+// Work recorded before a framebuffer switch sends it to the GPU: fewer command
+// buffers than one per pass, while the GPU still starts early in the frame.
+// Measured: larger budgets delay the GPU (frame time +6% at 128, +32% at 512
+// on 42 switches of 10 draws) for a few microseconds of CPU per commit saved.
+#define MGL_COMMIT_WORK_BUDGET 64
+
 typedef struct GLMContextRec_t {
     GLuint      context_flags;
 
@@ -2009,8 +2181,23 @@ typedef struct GLMContextRec_t {
     // was last known to be done with all of it
     uint64_t    gpu_epoch;
     uint64_t    idle_epoch;
-    // gpu_epoch when leaving a framebuffer last sent the work to the GPU
-    uint64_t    switch_flush_epoch;
+    // names this context in MGLBufferBusy.owner; 0 until first needed
+    uint64_t    busy_id;
+    // draws and dispatches recorded since the current command buffer was last
+    // committed; a framebuffer switch commits once this reaches MGL_COMMIT_WORK_BUDGET
+    uint32_t    work_since_commit;
+    // this context has made an RGB32 buffer texture, whose copy the CPU takes
+    // from the buffer: a texel-fetch barrier has to wait for shader writes
+    bool        rgb32_copy_live;
+    // MGL_TEST_POISON_TEX_PARAMS (MGLset): what a shader reads past the
+    // texture parameters it was sent is 0xFF, not whatever Metal left there
+    bool        test_poison_tex_params;
+    // A buffer's CPU copy can lag its Metal storage until idle_epoch reaches
+    // this: the gpu_epoch of the last staged write, or UINT64_MAX once a
+    // shader may write a buffer. Draws skip mglSyncCPUReadsForDraw below it.
+    // UINT64_MAX in every context of a group of two or more, where another
+    // context can stage a write or make a buffer shader-writable.
+    uint64_t    cpu_lag_epoch;
 
     struct {
         GLuint pipelines_built;
@@ -2022,6 +2209,22 @@ typedef struct GLMContextRec_t {
         GLuint program_rebuilds;
         GLuint attrib_conversions;
         GLuint frames_presented;
+        GLuint samplers_built;
+        GLuint buffers_made;
+        GLuint staged_buffer_writes;
+        GLuint direct_buffer_writes;
+        GLuint commits;
+        GLuint clear_passes;
+        GLuint buffer_sets;
+        GLuint buffer_offset_sets;
+        GLuint uniform_remaps;
+        GLuint uniform_chunks;
+        GLuint texture_sets;
+        GLuint pipeline_reuses;
+        GLuint encoder_state_sets;
+        GLuint back_buffer_restores;
+        GLuint draw_buffers_made;
+        GLuint texture_refills;
     } stats;
 
     void (* error_func)(GLMContext ctx, const char *func, GLenum type);
@@ -2075,7 +2278,26 @@ enum {
     MGL_STAT_CPU_EXPANSIONS,        // draws whose indices were expanded on the CPU
     MGL_STAT_PROGRAM_REBUILDS,      // times a program's Metal functions were remade
     MGL_STAT_ATTRIB_CONVERSIONS,    // vertex attributes converted to a format Metal reads
-    MGL_STAT_FRAMES_PRESENTED       // swaps that showed a frame in the window
+    MGL_STAT_FRAMES_PRESENTED,      // swaps that showed a frame in the window
+    MGL_STAT_SAMPLERS_BUILT,        // Metal samplers made
+    MGL_STAT_BUFFERS_MADE,          // Metal buffers allocated for GL buffer storage
+    MGL_STAT_STAGED_BUFFER_WRITES,  // CPU buffer writes done as a GPU copy because recorded GPU work still uses the bytes
+    MGL_STAT_DIRECT_BUFFER_WRITES,  // CPU buffer writes into storage the GPU is using, done in place because no recorded work touches the bytes
+    MGL_STAT_COMMITS,               // command buffers committed from the GL thread
+    MGL_STAT_CLEAR_PASSES,          // render passes opened to carry out a clear
+    MGL_STAT_BUFFER_SETS,           // vertex/fragment buffer slots sent to the encoder (set*Buffer, set*Bytes, set*BufferOffset)
+    MGL_STAT_BUFFER_OFFSET_SETS,    // of those, set*BufferOffset: same buffer, new offset
+    MGL_STAT_UNIFORM_REMAPS,        // full re-maps of the stages' uniform and storage slots (mapBuffersToMTL)
+    MGL_STAT_UNIFORM_CHUNKS,        // uniform arena chunks taken from the scratch pool
+    MGL_STAT_TEXTURE_SETS,          // vertex/fragment texture and sampler slots sent to the encoder
+    MGL_STAT_PIPELINE_REUSES,       // draws whose pipeline inputs matched the last lookup's (no descriptor built)
+    MGL_STAT_ENCODER_STATE_SETS,    // render-state calls sent: pipeline, depth-stencil, viewports, scissors, cull, ...
+    MGL_STAT_BACK_BUFFER_RESTORES,  // frames shown copied back into the window's back buffer, which keeps them across a swap
+    MGL_STAT_DRAW_BUFFERS_MADE,     // window colour, depth and stencil textures allocated
+    MGL_STAT_TEXTURE_REFILLS,       // Metal textures made and filled again from the whole CPU copy
+
+    // test-only switches, for MGLset
+    MGL_TEST_POISON_TEX_PARAMS      // nonzero: the texture parameters a stage is sent are followed by 0xFF bytes
 };
 
 #define MGL_CONTEXT_ES_PROFILE_BIT 0x00000004

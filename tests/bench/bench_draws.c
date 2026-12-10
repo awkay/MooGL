@@ -1,0 +1,764 @@
+/*
+ * Copyright (C) The MooGL Project
+ *
+ * bench_draws.c
+ * MGL
+ *
+ * The per-draw path: texture switching, the no-change floor, uniforms,
+ * program switching, redundant state and uniform-location lookups.
+ * All draw into one 1920x1200 colour + depth FBO, depth test on (LEQUAL),
+ * small quads from a 40x38 grid in one VAO/VBO/IBO.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "bench.h"
+
+#define TW 1920
+#define TH 1200
+#define GRID_COLS 40
+#define GRID_ROWS 38
+#define DRAWS 1500
+#define TEX_UNITS 4
+#define TEX_POOL 300
+// Pool textures are 256x256 rather than the game's 1024x1024: binding cost
+// does not depend on size and 300 x 4 MB would be 1.2 GB.
+#define TEX_SIZE 256
+#define TEXPARAMS_PER_BIND 2
+// more than 8 plain uniforms and more than 16 in all: the plain table
+#define TABLE_UNIFORMS 17
+
+static const char *FS_TEX4 =
+    "#version 460 core\n"
+    "uniform sampler2D t0;\n"
+    "uniform sampler2D t1;\n"
+    "uniform sampler2D t2;\n"
+    "uniform sampler2D t3;\n"
+    "in vec2 v_uv;\n"
+    "in vec4 v_col;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "void main() {\n"
+    "  o = (texture(t0, v_uv) + texture(t1, v_uv) + texture(t2, v_uv) + texture(t3, v_uv)) * 0.25;\n"
+    "}\n";
+
+typedef struct {
+    int mode;
+    BenchTarget t;
+    BenchGrid g;
+    BenchTexPool pool;
+    GLuint prog;
+    GLuint white;
+    int pick[DRAWS][TEX_UNITS];
+
+    // draws_uniforms
+    GLint loc_m, loc_tint, loc_f, loc_i;
+    float mat[DRAWS][16];
+    float tint[DRAWS][4];
+    float f[DRAWS];
+    int ival[DRAWS];
+
+    // program_switch
+    int nprogs, switch_every;
+    GLuint progs[40];
+    unsigned char prog_rgb[40][3];
+
+    // uniform_location_lookup
+    GLuint lprog[10];
+    GLint lookups_failed;
+    GLint gets_wrong;
+
+    // draws_uniform_table
+    GLint loc_u[TABLE_UNIFORMS];
+
+    // vao_switch_same_program
+    BenchGrid g2;
+} Draws;
+
+enum { M_TEXSWITCH, M_SAME, M_UNIFORMS, M_PROGSWITCH, M_REDUNDANT, M_LOOKUP, M_TABLE, M_VAOSWITCH };
+
+typedef struct { int mode; int switch_every; } DrawsParam;
+
+static void set_samplers(GLuint prog, int n)
+{
+    char name[8];
+
+    glUseProgram(prog);
+    for (int u = 0; u < n; u++)
+    {
+        snprintf(name, sizeof name, "t%d", u);
+        glUniform1i(glGetUniformLocation(prog, name), u);
+    }
+    glUseProgram(0);
+}
+
+static int common_setup(Draws *s)
+{
+    uint32_t r = 1234;
+
+    if (!bench_target(&s->t, TW, TH, 1)) return 0;
+    if (!bench_grid(&s->g, GRID_COLS, GRID_ROWS, 42, 0)) return 0;
+    bench_tex_pool(&s->pool, TEX_POOL, TEX_SIZE, 7);
+
+    {
+        static const unsigned char w[4] = { 255, 255, 255, 255 };
+        s->white = bench_solid_texture(16, w);
+    }
+
+    for (int d = 0; d < DRAWS; d++)
+        for (int u = 0; u < TEX_UNITS; u++)
+            s->pick[d][u] = bench_randi(&r, TEX_POOL);
+
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    return 1;
+}
+
+/* ---------- uniform values for draws_uniforms ---------- */
+
+static void make_uniforms(Draws *s)
+{
+    uint32_t r = 99;
+    float ax0, ay0, ax1, ay1;
+
+    bench_tile_ndc(&s->g, 0, &ax0, &ay0, &ax1, &ay1);
+
+    for (int d = 0; d < DRAWS; d++)
+    {
+        float x0, y0, x1, y1;
+        float *m = s->mat[d];
+
+        // translate tile 0 onto tile d (column-major)
+        bench_tile_ndc(&s->g, d, &x0, &y0, &x1, &y1);
+        memset(m, 0, 16 * sizeof *m);
+        m[0] = m[5] = m[10] = m[15] = 1.0f;
+        m[12] = x0 - ax0;
+        m[13] = y0 - ay0;
+
+        s->tint[d][0] = bench_randf(&r);
+        s->tint[d][1] = bench_randf(&r);
+        s->tint[d][2] = 0.7f * bench_randf(&r);
+        s->tint[d][3] = 1.0f;
+        s->f[d] = 0.5f + 0.5f * bench_randf(&r);
+        s->ival[d] = bench_randi(&r, 64);
+    }
+}
+
+static const char *VS_UNIFORMS =
+    "#version 460 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "layout(location = 1) in vec2 uv;\n"
+    "uniform mat4 u_m;\n"
+    "out vec2 v_uv;\n"
+    "void main() { v_uv = uv; gl_Position = u_m * vec4(pos, 0.0, 1.0); }\n";
+
+static const char *FS_UNIFORMS =
+    "#version 460 core\n"
+    "uniform sampler2D t0;\n"
+    "uniform vec4 u_tint;\n"
+    "uniform float u_f;\n"
+    "uniform int u_i;\n"
+    "in vec2 v_uv;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "void main() { o = texture(t0, v_uv) * u_tint * u_f + vec4(0.0, 0.0, float(u_i) / 255.0, 0.0); }\n";
+
+/* ---------- uniform_location_lookup ---------- */
+
+#define LOOKUP_PROGS 10
+#define LOOKUP_UNIFORMS 30
+#define LOOKUP_DRAWS 200
+#define LOOKUPS_PER_DRAW 10
+
+static char g_unames[LOOKUP_UNIFORMS][16];
+
+static GLuint lookup_program(int p)
+{
+    char fs[8192];
+    size_t len = 0;
+
+    len += (size_t)snprintf(fs + len, sizeof fs - len,
+                            "#version 460 core\nuniform sampler2D t0;\nin vec2 v_uv;\n"
+                            "layout(location = 0) out vec4 o;\n");
+    for (int i = 0; i < LOOKUP_UNIFORMS; i++)
+        len += (size_t)snprintf(fs + len, sizeof fs - len, "uniform vec4 %s;\n", g_unames[i]);
+    len += (size_t)snprintf(fs + len, sizeof fs - len, "void main() {\n  vec4 s = vec4(0.0)");
+    for (int i = 0; i < LOOKUP_UNIFORMS; i++)
+        len += (size_t)snprintf(fs + len, sizeof fs - len, " + %s", g_unames[i]);
+    // p keeps the ten programs distinct without changing the result
+    len += (size_t)snprintf(fs + len, sizeof fs - len,
+                            ";\n  o = texture(t0, v_uv) * s * %d.0 / %d.0;\n}\n", p + 1, p + 1);
+    return bench_program(BENCH_VS, fs, "lookup");
+}
+
+/* ---------- draws_uniform_table ---------- */
+
+static GLuint table_program(void)
+{
+    char fs[4096];
+    size_t len = 0;
+
+    len += (size_t)snprintf(fs + len, sizeof fs - len,
+                            "#version 460 core\nin vec2 v_uv;\nin vec4 v_col;\nlayout(location = 0) out vec4 o;\n");
+    for (int i = 0; i < TABLE_UNIFORMS; i++)
+        len += (size_t)snprintf(fs + len, sizeof fs - len, "uniform float u%d;\n", i);
+    len += (size_t)snprintf(fs + len, sizeof fs - len, "void main() {\n  float s = 0.0");
+    for (int i = 0; i < TABLE_UNIFORMS; i++)
+        len += (size_t)snprintf(fs + len, sizeof fs - len, " + u%d", i);
+    len += (size_t)snprintf(fs + len, sizeof fs - len, ";\n  o = vec4(s / %d.0, 0.0, 0.0, 1.0);\n}\n", TABLE_UNIFORMS);
+    return bench_program(BENCH_VS, fs, "uniform_table");
+}
+
+// the value draw d writes into uniform d % TABLE_UNIFORMS
+static float table_value(int d)
+{
+    return (float)((d * 37) % 101) / 100.0f;
+}
+
+// the red channel of tile d (d >= TABLE_UNIFORMS - 1: every uniform was set
+// by this frame's draws d - 16 .. d)
+static float table_sum(int d)
+{
+    float sum = 0.0f;
+
+    for (int j = d - (TABLE_UNIFORMS - 1); j <= d; j++)
+        sum += table_value(j);
+    return sum / TABLE_UNIFORMS;
+}
+
+/* ---------- vao_switch_same_program ---------- */
+
+static const char *FS_VAO4 =
+    "#version 460 core\n"
+    "uniform vec4 u_a;\n"
+    "uniform float u_b;\n"
+    "uniform vec4 u_c;\n"
+    "uniform float u_d;\n"
+    "in vec2 v_uv;\n"
+    "in vec4 v_col;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "void main() { o = v_col * u_a * u_b + u_c * u_d; }\n";
+
+/* ---------- setup ---------- */
+
+static void *draws_setup(const void *param)
+{
+    const DrawsParam *pa = param;
+    Draws *s = calloc(1, sizeof *s);
+
+    s->mode = pa->mode;
+    if (!common_setup(s))
+        goto fail;
+
+    switch (s->mode)
+    {
+    case M_TEXSWITCH:
+    case M_SAME:
+    case M_REDUNDANT:
+        if (!(s->prog = bench_program(BENCH_VS, FS_TEX4, "tex4"))) goto fail;
+        set_samplers(s->prog, 4);
+        // the identical draws all cover tile 0: with LESS the first one wins and
+        // early depth rejects the rest, so frame_ms is not 1500x overdraw
+        if (s->mode != M_TEXSWITCH)
+            glDepthFunc(GL_LESS);
+        break;
+
+    case M_UNIFORMS:
+        if (!(s->prog = bench_program(VS_UNIFORMS, FS_UNIFORMS, "uniforms"))) goto fail;
+        set_samplers(s->prog, 1);
+        s->loc_m = glGetUniformLocation(s->prog, "u_m");
+        s->loc_tint = glGetUniformLocation(s->prog, "u_tint");
+        s->loc_f = glGetUniformLocation(s->prog, "u_f");
+        s->loc_i = glGetUniformLocation(s->prog, "u_i");
+        if (s->loc_m < 0 || s->loc_tint < 0 || s->loc_f < 0 || s->loc_i < 0)
+        {
+            bench_fail("uniform locations: m %d tint %d f %d i %d", s->loc_m, s->loc_tint, s->loc_f, s->loc_i);
+            goto fail;
+        }
+        make_uniforms(s);
+        break;
+
+    case M_PROGSWITCH:
+    {
+        uint32_t r = 555;
+
+        s->nprogs = 40;
+        s->switch_every = pa->switch_every;
+        for (int p = 0; p < s->nprogs; p++)
+        {
+            char fs[1024];
+
+            s->prog_rgb[p][0] = (unsigned char)(40 + bench_randi(&r, 200));
+            s->prog_rgb[p][1] = (unsigned char)(40 + bench_randi(&r, 200));
+            s->prog_rgb[p][2] = (unsigned char)(40 + bench_randi(&r, 200));
+            snprintf(fs, sizeof fs,
+                     "#version 460 core\nuniform sampler2D t0;\nin vec2 v_uv;\nin vec4 v_col;\n"
+                     "layout(location = 0) out vec4 o;\n"
+                     "void main() { o = texture(t0, v_uv) * vec4(%d.0 / 255.0, %d.0 / 255.0, %d.0 / 255.0, 1.0); }\n",
+                     s->prog_rgb[p][0], s->prog_rgb[p][1], s->prog_rgb[p][2]);
+            if (!(s->progs[p] = bench_program(BENCH_VS, fs, "switch"))) goto fail;
+        }
+        break;
+    }
+
+    case M_TABLE:
+        if (!(s->prog = table_program())) goto fail;
+        glUseProgram(s->prog);
+        for (int i = 0; i < TABLE_UNIFORMS; i++)
+        {
+            char name[8];
+
+            snprintf(name, sizeof name, "u%d", i);
+            if ((s->loc_u[i] = glGetUniformLocation(s->prog, name)) < 0)
+            {
+                bench_fail("uniform %s has no location", name);
+                goto fail;
+            }
+            glUniform1f(s->loc_u[i], 0.0f);
+        }
+        glUseProgram(0);
+        break;
+
+    case M_VAOSWITCH:
+        if (!bench_grid(&s->g2, GRID_COLS, GRID_ROWS, 4242, 0)) goto fail;
+        if (!(s->prog = bench_program(BENCH_VS, FS_VAO4, "vao_switch"))) goto fail;
+        glUseProgram(s->prog);
+        glUniform4f(glGetUniformLocation(s->prog, "u_a"), 1.0f, 1.0f, 1.0f, 1.0f);
+        glUniform1f(glGetUniformLocation(s->prog, "u_b"), 1.0f);
+        glUniform4f(glGetUniformLocation(s->prog, "u_c"), 0.0f, 0.0f, 0.0f, 0.0f);
+        glUniform1f(glGetUniformLocation(s->prog, "u_d"), 0.5f);
+        glUseProgram(0);
+        break;
+
+    case M_LOOKUP:
+        for (int i = 0; i < LOOKUP_UNIFORMS; i++)
+            snprintf(g_unames[i], sizeof g_unames[i], "u_param%02d", i);
+        for (int p = 0; p < LOOKUP_PROGS; p++)
+        {
+            if (!(s->lprog[p] = lookup_program(p))) goto fail;
+            glUseProgram(s->lprog[p]);
+            for (int i = 0; i < LOOKUP_UNIFORMS; i++)
+                glUniform4f(glGetUniformLocation(s->lprog[p], g_unames[i]), 0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        glUseProgram(0);
+        break;
+    }
+
+    // the unchanged state the no-change scenarios draw with
+    glBindVertexArray(s->g.vao);
+    glUseProgram(s->prog);
+    for (int u = 0; u < TEX_UNITS; u++)
+        bench_bind_tex(u, s->pool.tex[s->pick[0][u]], 0);
+    glActiveTexture(GL_TEXTURE0);
+    return s;
+
+fail:
+    free(s);
+    return NULL;
+}
+
+/* ---------- frames ---------- */
+
+static void begin(Draws *s)
+{
+    bench_bind_target(&s->t);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glBindVertexArray(s->g.vao);
+}
+
+static void frame_texswitch(void *st, int frame)
+{
+    Draws *s = st;
+
+    (void)frame;
+    begin(s);
+    glUseProgram(s->prog);
+
+    for (int d = 0; d < DRAWS; d++)
+    {
+        for (int u = 0; u < TEX_UNITS; u++)
+            bench_bind_tex(u, s->pool.tex[s->pick[d][u]], TEXPARAMS_PER_BIND);
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(d));
+    }
+}
+
+static void frame_same(void *st, int frame)
+{
+    Draws *s = st;
+
+    (void)frame;
+    begin(s);
+    glUseProgram(s->prog);
+
+    for (int d = 0; d < DRAWS; d++)
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(0));
+}
+
+static void frame_uniforms(void *st, int frame)
+{
+    Draws *s = st;
+
+    (void)frame;
+    begin(s);
+    glUseProgram(s->prog);
+    bench_bind_tex(0, s->white, 0);
+
+    for (int d = 0; d < DRAWS; d++)
+    {
+        glUniformMatrix4fv(s->loc_m, 1, GL_FALSE, s->mat[d]);
+        glUniform4fv(s->loc_tint, 1, s->tint[d]);
+        glUniform1f(s->loc_f, s->f[d]);
+        glUniform1i(s->loc_i, s->ival[d]);
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(0));
+    }
+}
+
+static int prog_for_draw(const Draws *s, int d)
+{
+    return (d / s->switch_every) % s->nprogs;
+}
+
+static void frame_progswitch(void *st, int frame)
+{
+    Draws *s = st;
+    int cur = -1;
+
+    (void)frame;
+    begin(s);
+    bench_bind_tex(0, s->white, 0);
+
+    for (int d = 0; d < DRAWS; d++)
+    {
+        int p = prog_for_draw(s, d);
+
+        if (p != cur)
+        {
+            glUseProgram(s->progs[p]);
+            cur = p;
+        }
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(d));
+    }
+}
+
+// Each draw is preceded by calls that set exactly what is already set.
+static void frame_redundant(void *st, int frame)
+{
+    Draws *s = st;
+
+    (void)frame;
+    begin(s);
+    glUseProgram(s->prog);
+    for (int u = 0; u < TEX_UNITS; u++)
+        bench_bind_tex(u, s->pool.tex[s->pick[0][u]], 0);
+
+    for (int d = 0; d < DRAWS; d++)
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, s->t.fbo);
+        glViewport(0, 0, s->t.w, s->t.h);
+        glUseProgram(s->prog);
+        glBindVertexArray(s->g.vao);
+        glBindBuffer(GL_ARRAY_BUFFER, s->g.vbo);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, s->pool.tex[s->pick[0][0]]);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LESS);
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ZERO);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(0));
+    }
+}
+
+static void frame_lookup(void *st, int frame)
+{
+    Draws *s = st;
+    int cur = -1;
+
+    (void)frame;
+    begin(s);
+    bench_bind_tex(0, s->white, 0);
+
+    for (int d = 0; d < LOOKUP_DRAWS; d++)
+    {
+        int p = (d / 20) % LOOKUP_PROGS;
+        GLint loc = -1, v[4];
+
+        if (p != cur)
+        {
+            glUseProgram(s->lprog[p]);
+            cur = p;
+        }
+
+        for (int j = 0; j < LOOKUPS_PER_DRAW; j++)
+        {
+            int u = j == 0 ? 0 : (d * 7 + j * 3) % LOOKUP_UNIFORMS;
+            GLint l = glGetUniformLocation(s->lprog[p], g_unames[u]);
+
+            if (l < 0) s->lookups_failed++;
+            if (j == 0) loc = l;
+        }
+
+        if (glGetError() != GL_NO_ERROR) s->gets_wrong++;
+        glGetIntegerv(GL_CURRENT_PROGRAM, v);
+        if ((GLuint)v[0] != s->lprog[p]) s->gets_wrong++;
+        glGetIntegerv(GL_VIEWPORT, v);
+        glGetIntegerv(GL_ACTIVE_TEXTURE, v);
+
+        glUniform4f(loc, s->g.rgba[d][0] / 255.0f, s->g.rgba[d][1] / 255.0f, s->g.rgba[d][2] / 255.0f, 1.0f);
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(d));
+    }
+}
+
+static void frame_table(void *st, int frame)
+{
+    Draws *s = st;
+
+    (void)frame;
+    begin(s);
+    glUseProgram(s->prog);
+
+    for (int d = 0; d < DRAWS; d++)
+    {
+        glUniform1f(s->loc_u[d % TABLE_UNIFORMS], table_value(d));
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(d));
+    }
+}
+
+static void frame_vaoswitch(void *st, int frame)
+{
+    Draws *s = st;
+
+    (void)frame;
+    begin(s);
+    glUseProgram(s->prog);
+
+    for (int d = 0; d < DRAWS; d++)
+    {
+        glBindVertexArray((d & 1) ? s->g2.vao : s->g.vao);
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(d));
+    }
+}
+
+/* ---------- verification ---------- */
+
+static void tex4_expect(const Draws *s, int d, unsigned char e[4])
+{
+    for (int c = 0; c < 4; c++)
+    {
+        int sum = 0;
+
+        for (int u = 0; u < TEX_UNITS; u++)
+            sum += s->pool.rgba[s->pick[d][u]][c];
+        e[c] = (unsigned char)((sum + 2) / 4);
+    }
+}
+
+static int check_tile(const Draws *s, int tile, const unsigned char e[4], int tol, char *msg, size_t n)
+{
+    unsigned char got[4];
+    int x, y;
+
+    bench_tile_centre(&s->g, tile, s->t.w, s->t.h, &x, &y);
+    bench_read(&s->t, x, y, got);
+    if (!bench_near(got, e, tol))
+    {
+        snprintf(msg, n, "tile %d at (%d,%d) is %d,%d,%d,%d, expected %d,%d,%d,%d",
+                 tile, x, y, got[0], got[1], got[2], got[3], e[0], e[1], e[2], e[3]);
+        return 0;
+    }
+    return 1;
+}
+
+static int check_clear(const Draws *s, char *msg, size_t n)
+{
+    static const unsigned char black[4] = { 0, 0, 0, 255 };
+    unsigned char got[4];
+
+    // the gap between tiles 0 and 1 is never drawn
+    bench_read(&s->t, s->t.w / GRID_COLS, 2, got);
+    if (!bench_near(got, black, 1))
+    {
+        snprintf(msg, n, "undrawn pixel is %d,%d,%d,%d, expected the clear colour", got[0], got[1], got[2], got[3]);
+        return 0;
+    }
+    return 1;
+}
+
+static int draws_verify(void *st, char *msg, size_t n)
+{
+    Draws *s = st;
+    unsigned char e[4];
+    static const int tiles[] = { 0, 777, DRAWS - 1 };
+
+    glFinish();
+    if (!check_clear(s, msg, n))
+        return 0;
+
+    switch (s->mode)
+    {
+    case M_TEXSWITCH:
+        for (int i = 0; i < 3; i++)
+        {
+            tex4_expect(s, tiles[i], e);
+            if (!check_tile(s, tiles[i], e, 2, msg, n)) return 0;
+        }
+        return 1;
+
+    case M_SAME:
+    case M_REDUNDANT:
+        tex4_expect(s, 0, e);
+        if (!check_tile(s, 0, e, 2, msg, n)) return 0;
+        // nothing but tile 0 was drawn
+        e[0] = e[1] = e[2] = 0; e[3] = 255;
+        return check_tile(s, 1, e, 1, msg, n);
+
+    case M_UNIFORMS:
+        for (int i = 0; i < 3; i++)
+        {
+            int d = tiles[i];
+            float b = s->tint[d][2] * s->f[d] + (float)s->ival[d] / 255.0f;
+
+            e[0] = (unsigned char)(s->tint[d][0] * s->f[d] * 255.0f + 0.5f);
+            e[1] = (unsigned char)(s->tint[d][1] * s->f[d] * 255.0f + 0.5f);
+            e[2] = (unsigned char)(b * 255.0f + 0.5f);
+            e[3] = (unsigned char)(s->f[d] * 255.0f + 0.5f);
+            if (!check_tile(s, d, e, 2, msg, n)) return 0;
+        }
+        return 1;
+
+    case M_PROGSWITCH:
+        for (int i = 0; i < 3; i++)
+        {
+            int p = prog_for_draw(s, tiles[i]);
+
+            e[0] = s->prog_rgb[p][0]; e[1] = s->prog_rgb[p][1]; e[2] = s->prog_rgb[p][2]; e[3] = 255;
+            if (!check_tile(s, tiles[i], e, 1, msg, n)) return 0;
+        }
+        return 1;
+
+    case M_TABLE:
+    {
+        static const int tt[] = { TABLE_UNIFORMS - 1, 777, DRAWS - 1 };
+
+        for (int i = 0; i < 3; i++)
+        {
+            e[0] = (unsigned char)(table_sum(tt[i]) * 255.0f + 0.5f);
+            e[1] = 0; e[2] = 0; e[3] = 255;
+            if (!check_tile(s, tt[i], e, 2, msg, n)) return 0;
+        }
+        return 1;
+    }
+
+    case M_VAOSWITCH:
+    {
+        static const int tv[] = { 0, 777, 1000, DRAWS - 1 };
+
+        for (int i = 0; i < 4; i++)
+        {
+            const BenchGrid *g = (tv[i] & 1) ? &s->g2 : &s->g;
+
+            memcpy(e, g->rgba[tv[i]], 4);
+            if (!check_tile(s, tv[i], e, 1, msg, n)) return 0;
+        }
+        return 1;
+    }
+
+    case M_LOOKUP:
+        if (s->lookups_failed || s->gets_wrong)
+        {
+            snprintf(msg, n, "%d uniform lookups returned -1, %d glGetError/glGetIntegerv results were wrong",
+                     s->lookups_failed, s->gets_wrong);
+            return 0;
+        }
+        for (int i = 0; i < 3; i++)
+        {
+            int d = i == 0 ? 0 : i == 1 ? 117 : LOOKUP_DRAWS - 1;
+
+            e[0] = s->g.rgba[d][0]; e[1] = s->g.rgba[d][1]; e[2] = s->g.rgba[d][2]; e[3] = 255;
+            if (!check_tile(s, d, e, 1, msg, n)) return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static void draws_teardown(void *st)
+{
+    Draws *s = st;
+
+    bench_grid_free(&s->g);
+    if (s->mode == M_VAOSWITCH)
+        bench_grid_free(&s->g2);
+    bench_tex_pool_free(&s->pool);
+    free(s);
+}
+
+/* ---------- registrations ---------- */
+
+static const DrawsParam P_TEX = { M_TEXSWITCH, 0 };
+static const DrawsParam P_SAME = { M_SAME, 0 };
+static const DrawsParam P_UNI = { M_UNIFORMS, 0 };
+static const DrawsParam P_PS30 = { M_PROGSWITCH, 30 };
+static const DrawsParam P_PS1 = { M_PROGSWITCH, 1 };
+static const DrawsParam P_RED = { M_REDUNDANT, 0 };
+static const DrawsParam P_LOOK = { M_LOOKUP, 0 };
+static const DrawsParam P_TABLE = { M_TABLE, 0 };
+static const DrawsParam P_VAO = { M_VAOSWITCH, 0 };
+
+const BenchScenario bench_draws_texture_switch = {
+    "draws_texture_switch",
+    "1500 glDrawElements, each binding 4 textures from a pool of 300 (+2 redundant glTexParameteri per bind)",
+    draws_setup, frame_texswitch, draws_verify, draws_teardown, &P_TEX
+};
+
+const BenchScenario bench_draws_same_state = {
+    "draws_same_state",
+    "1500 identical glDrawElements with nothing changed between them (per-draw floor)",
+    draws_setup, frame_same, draws_verify, draws_teardown, &P_SAME
+};
+
+const BenchScenario bench_draws_uniforms = {
+    "draws_uniforms",
+    "1500 draws, each after glUniformMatrix4fv + glUniform4fv + glUniform1f + glUniform1i",
+    draws_setup, frame_uniforms, draws_verify, draws_teardown, &P_UNI
+};
+
+const BenchScenario bench_program_switch_30 = {
+    "program_switch_30",
+    "1500 draws cycling 40 programs, switching every 30 draws (50 switches)",
+    draws_setup, frame_progswitch, draws_verify, draws_teardown, &P_PS30
+};
+
+const BenchScenario bench_program_switch_every = {
+    "program_switch_every",
+    "1500 draws cycling 40 programs, switching on every draw",
+    draws_setup, frame_progswitch, draws_verify, draws_teardown, &P_PS1
+};
+
+const BenchScenario bench_redundant_state = {
+    "redundant_state",
+    "draws_same_state plus 14 calls per draw that set what is already set",
+    draws_setup, frame_redundant, draws_verify, draws_teardown, &P_RED
+};
+
+const BenchScenario bench_uniform_location_lookup = {
+    "uniform_location_lookup",
+    "200 draws over 10 programs of 30 uniforms: 10 glGetUniformLocation, glGetError, 3 glGetIntegerv each",
+    draws_setup, frame_lookup, draws_verify, draws_teardown, &P_LOOK
+};
+
+const BenchScenario bench_draws_uniform_table = {
+    "draws_uniform_table",
+    "1500 draws, fragment shader with 17 plain float uniforms (plain table), one uniform changed per draw",
+    draws_setup, frame_table, draws_verify, draws_teardown, &P_TABLE
+};
+
+const BenchScenario bench_vao_switch_same_program = {
+    "vao_switch_same_program",
+    "1500 draws alternating 2 VAOs (separate VBOs) with one program and 4 plain uniforms unchanged",
+    draws_setup, frame_vaoswitch, draws_verify, draws_teardown, &P_VAO
+};

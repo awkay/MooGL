@@ -424,7 +424,19 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
         case 0x0BE1: RET_TYPE_VAR(type, blend_src_rgb[0]); break; // GL_BLEND_SRC
 
         case 0x0BF0: RET_TYPE_VAR(type, logic_op_mode); break; // GL_LOGIC_OP_MODE
-        case 0x0C01: RET_TYPE(type, draw_buffer); break; // GL_DRAW_BUFFER
+        // GL_DRAW_BUFFER: the first draw buffer of the bound draw framebuffer,
+        // whichever framebuffer a DSA call changed last
+        case 0x0C01: {
+            Framebuffer *fbo = ctx->state.framebuffer;
+            GLenum b = fbo ? (fbo->n_draw_buffers ? fbo->draw_buffers[0] : GL_NONE) : ctx->state.default_draw_buffer;
+
+            RET_TYPE_CONST(type, b);
+            break;
+        }
+
+        // window properties of the bound draw framebuffer; an FBO has neither
+        case 0x0C32: RET_TYPE_CONST(type, (GLboolean)(!ctx->state.framebuffer && !ctx->present_on_flush)); break; // GL_DOUBLEBUFFER
+        case 0x0C33: RET_TYPE_CONST(type, (GLboolean)GL_FALSE); break; // GL_STEREO
         case 0x0C02: RET_TYPE(type, read_buffer); break; // GL_READ_BUFFER
 
         case 0x0C10: { GLdouble v[4]; int n = mglIndexedStateValues(ctx, GL_SCISSOR_BOX, 0, v); mglWriteTypedValues(data, type, v, n); } break; // GL_SCISSOR_BOX

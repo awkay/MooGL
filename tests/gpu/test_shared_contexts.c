@@ -14,8 +14,12 @@
 #include "harness.h"
 #include "MGLContext.h"
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 
 #define W 16
 #define H 16
@@ -299,16 +303,26 @@ GPU_TEST(shared_contexts, a_fence_orders_rendering_between_contexts)
     MGLsetCurrentContext(a);
 }
 
-// A fence that has not been reached times out instead of reporting done
+// A fence that has not been reached times out instead of reporting done. With
+// another context in the group a fence goes to the GPU at once (mtlGetSync),
+// so slow draws go ahead of it: it cannot have gone off by the zero-timeout
+// wait, whatever the GPU's speed.
 GPU_TEST(shared_contexts, a_client_wait_on_a_fence_not_yet_reached_times_out)
 {
     GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    MGLTestTarget t;
+    char log[1024];
+    GLuint slow;
 
     CHECK(b);
     if (!b) return;
 
-    // made in b, whose work has not been sent: a can't see it go off
     MGLsetCurrentContext(b);
+    slow = mgl_build_program(VS, FS_SLOW_GREEN, log, sizeof log);
+    CHECK_MSG(slow, "%s", log);
+    mgl_target_create(&t, 512, 512, GL_RGBA8, 0);
+    for (int i = 0; i < 4; i++)
+        drawQuad(&t, slow);
     GLsync s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 
     MGLsetCurrentContext(a);
@@ -321,6 +335,10 @@ GPU_TEST(shared_contexts, a_client_wait_on_a_fence_not_yet_reached_times_out)
     CHECK(r == GL_CONDITION_SATISFIED || r == GL_ALREADY_SIGNALED);
     glDeleteSync(s);
 
+    MGLsetCurrentContext(b);
+    glDeleteProgram(slow);
+    mgl_target_destroy(&t);
+    MGLsetCurrentContext(a);
     destroyGLMContext(b);
     MGLsetCurrentContext(a);
 }
@@ -532,4 +550,1457 @@ GPU_TEST(shared_contexts, contexts_on_two_threads_load_at_once)
     }
 
     MGLsetCurrentContext(a);
+}
+
+// Draws of another context sharing the buffer are not recorded in its busy
+// ranges, so while a second context exists every streamed write keeps the
+// ordered path: staged after the pending draw, never written in place.
+GPU_TEST(shared_contexts, a_second_context_keeps_streamed_writes_on_the_ordered_path)
+{
+    static const char *FS_UBO =
+        "#version 460 core\n"
+        "layout(std140, binding = 0) uniform Colour { vec4 colour; };\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = colour; }\n";
+    static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 0 }, one = 1.0f;
+    static const float junk[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
+    static const unsigned char zero16[16] = { 0 };
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, ubo, direct0, staged0;
+    unsigned char *px, c[4];
+
+    CHECK(b != NULL);
+    if (!b) return;
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) { destroyGLMContext(b); MGLsetCurrentContext(a); SKIP("no target"); }
+    p = mgl_build_program(VS, FS_UBO, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    glGenBuffers(1, &ubo);
+    glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+    glBufferStorage(GL_UNIFORM_BUFFER, 1 << 20, NULL, GL_DYNAMIC_STORAGE_BIT);
+    glBufferSubData(GL_UNIFORM_BUFFER, 256, sizeof red, red);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 0, ubo, 256, 16);
+    mgl_target_bind(&t);
+    glUseProgram(p);
+
+    direct0 = 0;
+    MGLget(NULL, MGL_STAT_DIRECT_BUFFER_WRITES, &direct0);
+    staged0 = 0;
+    MGLget(NULL, MGL_STAT_STAGED_BUFFER_WRITES, &staged0);
+
+    // what would start the busy ranges in a context of its own
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBufferSubData(GL_UNIFORM_BUFFER, (1 << 20) - 16, 16, zero16);
+    glFinish();
+
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glViewport(0, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBufferSubData(GL_UNIFORM_BUFFER, 256, 16, green);
+    glBufferSubData(GL_UNIFORM_BUFFER, 272, 16, junk);
+    glBufferSubData(GL_UNIFORM_BUFFER, 240, 16, junk);
+    glBufferSubData(GL_UNIFORM_BUFFER, 268, 4, &one);
+    glViewport(W / 2, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    GLuint direct = 0, staged = 0;
+
+    MGLget(NULL, MGL_STAT_DIRECT_BUFFER_WRITES, &direct);
+    MGLget(NULL, MGL_STAT_STAGED_BUFFER_WRITES, &staged);
+    CHECK_EQ_UINT(direct - direct0, 0);
+    CHECK_EQ_UINT(staged - staged0, 5);
+
+    px = mgl_read_rgba8(&t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, W / 4, H / 2, c);
+        CHECK_MSG(c[0] > 128 && c[1] < 128, "first draw %d,%d,%d, want red", c[0], c[1], c[2]);
+        mgl_pixel_at(px, &t, 3 * W / 4, H / 2, c);
+        CHECK_MSG(c[1] > 128 && c[0] < 128 && c[3] > 250, "second draw %d,%d,%d,%d, want green",
+                  c[0], c[1], c[2], c[3]);
+        free(px);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteBuffers(1, &ubo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// A small uniform buffer sent inline by one context, rewritten and drawn with
+// by another: the first context's next draw, with nothing of its own changed,
+// reads the new contents though the buffer's dirty bits are gone.
+GPU_TEST(shared_contexts, a_uniform_buffer_another_context_rewrote_reaches_the_next_draw)
+{
+    static const char *fs_ubo =
+        "#version 460 core\n"
+        "layout(std140, binding = 0) uniform Colour { vec4 colour; };\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = colour; }\n";
+    static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 };
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    char log[1024];
+    unsigned char *px, c[4];
+    GLuint prog, ubo, vao, vbo;
+    MGLTestTarget ta, tb;
+
+    CHECK(b);
+    if (!b) return;
+
+    prog = mgl_build_program(VS, fs_ubo, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    glGenBuffers(1, &ubo);
+    glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+    glBufferData(GL_UNIFORM_BUFFER, 256, NULL, GL_DYNAMIC_DRAW);
+    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof red, red);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo);
+
+    mgl_target_create(&ta, W, H, GL_RGBA8, 0);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&ta);
+    glBindVertexArray(vao);
+    glUseProgram(prog);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    MGLsetCurrentContext(b);
+    mgl_target_create(&tb, W, H, GL_RGBA8, 0);
+    glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof green, green);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo);
+    drawQuad(&tb, prog);
+    centre(&tb, c);
+    CHECK_MSG(c[1] > 250 && c[0] < 5, "other context drew %d,%d,%d, want green", c[0], c[1], c[2]);
+    mgl_target_destroy(&tb);
+
+    MGLsetCurrentContext(a);
+    glScissor(W / 2, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_SCISSOR_TEST);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&ta);
+    if (px)
+    {
+        mgl_pixel_at(px, &ta, W / 4, H / 2, c);
+        CHECK_MSG(c[0] > 250 && c[1] < 5, "left %d,%d,%d, want red", c[0], c[1], c[2]);
+        mgl_pixel_at(px, &ta, 3 * W / 4, H / 2, c);
+        CHECK_MSG(c[1] > 250 && c[0] < 5, "right %d,%d,%d, want the other context's green", c[0], c[1], c[2]);
+        free(px);
+    }
+
+    mgl_target_destroy(&ta);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &ubo);
+    glDeleteProgram(prog);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// glBufferData on a buffer another context may still be drawing from: the old
+// data store must not be handed out again as some other buffer's store while
+// that context's work can still read it, so with two contexts each orphan
+// gets fresh storage instead of recycled storage.
+GPU_TEST(shared_contexts, an_orphaned_store_is_not_recycled_while_another_context_shares_it)
+{
+    static float quad[4096] = { -1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1 };
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, made0 = 0, made = 0;
+    unsigned char c[4];
+
+    CHECK(b != NULL);
+    if (!b) return;
+    // b's renderer is new, so its pool starts empty
+    MGLsetCurrentContext(b);
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) { MGLsetCurrentContext(a); destroyGLMContext(b); SKIP("no target"); }
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glUseProgram(p);
+    // big enough to live in a Metal buffer rather than be sent inline
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STREAM_DRAW);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFinish();
+
+    for (int frame = 0; frame < 6; frame++)
+    {
+        if (frame == 3)
+            MGLget(NULL, MGL_STAT_BUFFERS_MADE, &made0);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STREAM_DRAW);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glFinish();
+    }
+    MGLget(NULL, MGL_STAT_BUFFERS_MADE, &made);
+    CHECK_MSG(made - made0 == 3, "the last 3 orphans made %u Metal buffers, want 3 (none from the pool)", made - made0);
+
+    centre(&t, c);
+    CHECK_MSG(c[1] > 250 && c[0] < 5, "drew %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+    MGLsetCurrentContext(a);
+    destroyGLMContext(b);
+}
+
+// A fence made while its context was alone in the share group, with that
+// context's pass still open, then waited on from a context that joined the
+// group later, while the first issues nothing more: the wait ends.
+GPU_TEST(shared_contexts, a_fence_made_before_another_context_joined_is_reached)
+{
+    GLMContext a = MGLgetCurrentContext(), b;
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo;
+    GLsync s;
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glUseProgram(p);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+
+    b = newContext(a);
+    CHECK(b != NULL);
+    if (b)
+    {
+        // bounded, so a fence that is never sent fails here instead of hanging
+        MGLsetCurrentContext(b);
+        GLenum r = glClientWaitSync(s, GL_SYNC_FLUSH_COMMANDS_BIT, 3000000000ull);
+        CHECK_MSG(r == GL_CONDITION_SATISFIED || r == GL_ALREADY_SIGNALED, "wait in the new context gave 0x%x", r);
+        MGLsetCurrentContext(a);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteSync(s);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+    if (b)
+        destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// A program linked again by another context with its blocks at other
+// bindings: once this context uses it again, its draws run the new link with
+// the buffers bound where the new link reads them (GL 4.6 appendix D.3.3).
+GPU_TEST(shared_contexts, a_relink_in_another_context_reaches_the_next_draw)
+{
+    static const char *fs_first =
+        "#version 460 core\n"
+        "layout(std140, binding = 0) uniform First { vec4 first; };\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = first; }\n";
+    static const char *fs_second =
+        "#version 460 core\n"
+        "layout(std140, binding = 2) uniform Pad { vec4 pad; };\n"
+        "layout(std140, binding = 1) uniform Second { vec4 second; };\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = second + pad * 0.0; }\n";
+    static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 }, blue[4] = { 0, 0, 1, 1 };
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    GLuint vs, fs1, fs2, prog, ubo[3], vao, vbo;
+    MGLTestTarget t;
+    unsigned char c[4];
+    GLint ok = 0;
+
+    CHECK(b != NULL);
+    if (!b) return;
+
+    vs = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(vs, 1, &VS, NULL);
+    glCompileShader(vs);
+    fs1 = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(fs1, 1, &fs_first, NULL);
+    glCompileShader(fs1);
+    fs2 = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(fs2, 1, &fs_second, NULL);
+    glCompileShader(fs2);
+    prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs1);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK(ok);
+
+    glGenBuffers(3, ubo);
+    const float *colours[3] = { red, green, blue };
+    for (int i = 0; i < 3; i++)
+    {
+        glBindBuffer(GL_UNIFORM_BUFFER, ubo[i]);
+        glBufferData(GL_UNIFORM_BUFFER, 256, NULL, GL_STATIC_DRAW);
+        glBufferSubData(GL_UNIFORM_BUFFER, 0, 16, colours[i]);
+        glBindBufferBase(GL_UNIFORM_BUFFER, (GLuint)i, ubo[i]);
+    }
+
+    mgl_target_create(&t, W, H, GL_RGBA8, 0);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(prog);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    centre(&t, c);
+    CHECK_MSG(c[0] > 250 && c[1] < 5, "first link drew %d,%d,%d, want red", c[0], c[1], c[2]);
+
+    MGLsetCurrentContext(b);
+    glDetachShader(prog, fs1);
+    glAttachShader(prog, fs2);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK(ok);
+    glFinish();
+    MGLsetCurrentContext(a);
+
+    glUseProgram(prog);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    centre(&t, c);
+    CHECK_MSG(c[1] > 250 && c[0] < 5 && c[2] < 5, "after the relink drew %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    for (int i = 0; i < 3; i++)
+        glBindBufferBase(GL_UNIFORM_BUFFER, (GLuint)i, 0);
+    glDeleteBuffers(3, ubo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs1);
+    glDeleteShader(fs2);
+    mgl_target_destroy(&t);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// Two quads: 0..3 the left half of the target, 4..7 the right half. A fan
+// over 0..3 or 4..7 fills one half; fans are cut into triangles on the CPU
+// from their indices.
+static const float HALVES[16] = {
+    -1, -1,  0, -1,  0, 1,  -1, 1,
+     0, -1,  1, -1,  1, 1,   0, 1,
+};
+
+static void fanSetup(GLuint *vao, GLuint *vbo, GLuint ebo)
+{
+    glGenVertexArrays(1, vao);
+    glBindVertexArray(*vao);
+    glGenBuffers(1, vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, *vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof HALVES, HALVES, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    glEnableVertexAttribArray(0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+}
+
+// left half and right half of t
+static void halves(const MGLTestTarget *t, unsigned char l[4], unsigned char r[4])
+{
+    unsigned char *px = mgl_read_rgba8(t);
+
+    memset(l, 0, 4);
+    memset(r, 0, 4);
+    if (px)
+    {
+        mgl_pixel_at(px, t, t->width / 4, t->height / 2, l);
+        mgl_pixel_at(px, t, 3 * t->width / 4, t->height / 2, r);
+    }
+    free(px);
+}
+
+// A buffer texture made in one context, then written through an image unit by
+// a compute dispatch in another, which then draws a fan from it: the fan's
+// indices are read on the CPU, after the barrier, so they are the ones the
+// dispatch wrote (GL 4.6 7.13.2), whichever context made the buffer texture.
+GPU_TEST(shared_contexts, indices_a_shader_wrote_into_a_buffer_texture_made_in_another_context_reach_a_fan)
+{
+    static const char *cs =
+        "#version 460 core\n"
+        "layout(local_size_x = 4) in;\n"
+        "layout(r32ui, binding = 0) uniform writeonly uimageBuffer img;\n"
+        "void main() { imageStore(img, int(gl_GlobalInvocationID.x), uvec4(4u + gl_GlobalInvocationID.x)); }\n";
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    GLuint tex, ebo, vao, vbo, comp, prog;
+    MGLTestTarget t;
+    char log[1024];
+    unsigned char l[4], r[4];
+
+    CHECK(b != NULL);
+    if (!b) return;
+
+    GLuint *init = calloc(1, 65536);
+    for (GLuint i = 0; i < 4; i++)
+        init[i] = i;
+    glGenBuffers(1, &ebo);
+    glBindBuffer(GL_TEXTURE_BUFFER, ebo);
+    glBufferData(GL_TEXTURE_BUFFER, 65536, init, GL_DYNAMIC_DRAW);
+    free(init);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, ebo);
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) { MGLsetCurrentContext(a); destroyGLMContext(b); SKIP("no target"); }
+    comp = mgl_build_compute_program(cs, log, sizeof log);
+    CHECK_MSG(comp, "%s", log);
+    prog = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK_MSG(prog, "%s", log);
+    fanSetup(&vao, &vbo, ebo);
+    mgl_target_bind(&t);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glBindImageTexture(0, tex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32UI);
+    glUseProgram(comp);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_ELEMENT_ARRAY_BARRIER_BIT);
+    glUseProgram(prog);
+    glDrawElements(GL_TRIANGLE_FAN, 4, GL_UNSIGNED_INT, NULL);
+
+    halves(&t, l, r);
+    CHECK_MSG(r[1] > 250 && r[0] < 5, "right half %d,%d,%d, want green", r[0], r[1], r[2]);
+    CHECK_MSG(l[1] < 5, "left half %d,%d,%d, want black (the old indices)", l[0], l[1], l[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(comp);
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+    MGLsetCurrentContext(a);
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(1, &ebo);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// A glBufferSubData into indices a pending draw reads is a GPU copy in that
+// context. Another context that waits on a fence after it and draws a fan
+// from the buffer reads the new indices (GL 4.6 5.3, D.3.3).
+GPU_TEST(shared_contexts, a_staged_index_write_in_another_context_reaches_a_fan_after_a_wait_sync)
+{
+    static const GLuint left[6] = { 0, 1, 2, 0, 2, 3 }, fan[4] = { 4, 5, 6, 7 };
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    GLuint ebo, vao, vbo, vaob, vbob, slow, prog;
+    MGLTestTarget ta, t;
+    char log[1024];
+    unsigned char l[4], r[4];
+    GLsync s;
+
+    CHECK(b != NULL);
+    if (!b) return;
+
+    GLuint *init = calloc(1, 1 << 20);
+    memcpy(init, left, sizeof left);
+    glGenBuffers(1, &ebo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, 1 << 20, init, GL_DYNAMIC_DRAW);
+    free(init);
+
+    // a slow pending draw reads [0, 24): the rewrite of [0, 16) is staged
+    mgl_target_create(&ta, 256, 256, GL_RGBA8, 0);
+    slow = mgl_build_program(VS, FS_SLOW_GREEN, log, sizeof log);
+    CHECK_MSG(slow, "%s", log);
+    prog = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK_MSG(prog, "%s", log);
+    fanSetup(&vao, &vbo, ebo);
+    mgl_target_bind(&ta);
+    glUseProgram(slow);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, NULL);
+    GLuint s0 = 0, s1 = 0;
+    MGLget(NULL, MGL_STAT_STAGED_BUFFER_WRITES, &s0);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof fan, fan);
+    MGLget(NULL, MGL_STAT_STAGED_BUFFER_WRITES, &s1);
+    CHECK_EQ_UINT(s1 - s0, 1);
+    s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+
+    MGLsetCurrentContext(b);
+    mgl_target_create(&t, W, H, GL_RGBA8, 0);
+    fanSetup(&vaob, &vbob, ebo);
+    mgl_target_bind(&t);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(prog);
+    glWaitSync(s, 0, GL_TIMEOUT_IGNORED);
+    glDrawElements(GL_TRIANGLE_FAN, 4, GL_UNSIGNED_INT, NULL);
+
+    halves(&t, l, r);
+    CHECK_MSG(r[1] > 250 && r[0] < 5, "right half %d,%d,%d, want green", r[0], r[1], r[2]);
+    CHECK_MSG(l[1] < 5, "left half %d,%d,%d, want black (the old indices)", l[0], l[1], l[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteVertexArrays(1, &vaob);
+    glDeleteBuffers(1, &vbob);
+    mgl_target_destroy(&t);
+    MGLsetCurrentContext(a);
+    glFinish();
+    glDeleteSync(s);
+    glDeleteProgram(slow);
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &ebo);
+    mgl_target_destroy(&ta);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// The buffer behind a buffer texture given a new data store in another
+// context: binding the texture again here, even where it is already bound,
+// makes the draws after it read the new store (GL 4.6 D.3.3, rule 4).
+GPU_TEST(shared_contexts, a_buffer_texture_whose_buffer_another_context_respecified_reads_the_new_store_when_rebound)
+{
+    static const char *fs_tbo =
+        "#version 460 core\n"
+        "uniform samplerBuffer tb;\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = texelFetch(tb, 0); }\n";
+    static const GLubyte red[4] = { 255, 0, 0, 255 };
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    GLuint tex, buf, prog, vao, vbo;
+    MGLTestTarget t;
+    char log[1024];
+    unsigned char l[4], r[4];
+
+    CHECK(b != NULL);
+    if (!b) return;
+
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_TEXTURE_BUFFER, buf);
+    glBufferData(GL_TEXTURE_BUFFER, sizeof red, red, GL_STATIC_DRAW);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA8, buf);
+    prog = mgl_build_program(VS, fs_tbo, log, sizeof log);
+    CHECK_MSG(prog, "%s", log);
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) { MGLsetCurrentContext(a); destroyGLMContext(b); SKIP("no target"); }
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glUseProgram(prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    // the left half first, in a pass that stays open
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    MGLsetCurrentContext(a);
+    GLubyte *green = calloc(1, 65536);
+    green[1] = 255;
+    green[3] = 255;
+    glBindBuffer(GL_TEXTURE_BUFFER, buf);
+    glBufferData(GL_TEXTURE_BUFFER, 65536, green, GL_STATIC_DRAW);
+    free(green);
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glScissor(W / 2, 0, W / 4, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    // the same through glBindTextureUnit
+    MGLsetCurrentContext(a);
+    GLubyte blue[4] = { 0, 0, 255, 255 };
+    glBufferData(GL_TEXTURE_BUFFER, sizeof blue, blue, GL_STATIC_DRAW);
+    glFinish();
+    MGLsetCurrentContext(b);
+    glBindTextureUnit(0, tex);
+    glScissor(3 * W / 4, 0, W / 4, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_SCISSOR_TEST);
+
+    unsigned char *px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, W / 4, H / 2, l);
+        CHECK_MSG(l[0] > 250 && l[1] < 5, "first drew %d,%d,%d, want red", l[0], l[1], l[2]);
+        mgl_pixel_at(px, &t, 5 * W / 8, H / 2, r);
+        CHECK_MSG(r[1] > 250 && r[0] < 5, "after glBindTexture drew %d,%d,%d, want the new store's green", r[0], r[1], r[2]);
+        mgl_pixel_at(px, &t, 7 * W / 8, H / 2, r);
+        CHECK_MSG(r[2] > 250 && r[1] < 5, "after glBindTextureUnit drew %d,%d,%d, want the new store's blue", r[0], r[1], r[2]);
+        free(px);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+    MGLsetCurrentContext(a);
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// A texture handle made in one context makes the texture's state immutable
+// for the whole share group (ARB_bindless_texture): another context cannot
+// give the buffer texture another buffer.
+GPU_TEST(shared_contexts, a_buffer_texture_with_a_handle_from_another_context_cannot_change_its_buffer)
+{
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    GLuint tex = 0, bufs[2] = { 0, 0 };
+    GLint store = 0;
+    GLuint64 h;
+
+    CHECK(b != NULL);
+    if (!b) return;
+
+    glGenBuffers(2, bufs);
+    for (int i = 0; i < 2; i++)
+    {
+        glBindBuffer(GL_TEXTURE_BUFFER, bufs[i]);
+        glBufferData(GL_TEXTURE_BUFFER, 4096, NULL, GL_STATIC_DRAW);
+    }
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA8, bufs[0]);
+    h = glGetTextureHandleARB(tex);
+    CHECK(h != 0);
+    glMakeTextureHandleResidentARB(h);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    MGLsetCurrentContext(b);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA8, bufs[1]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glTextureBufferRange(tex, GL_RGBA8, bufs[1], 0, 256);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glGetTexLevelParameteriv(GL_TEXTURE_BUFFER, 0, GL_TEXTURE_BUFFER_DATA_STORE_BINDING, &store);
+    CHECK_EQ_UINT((GLuint)store, bufs[0]);
+    glBindTexture(GL_TEXTURE_BUFFER, 0);
+
+    MGLsetCurrentContext(a);
+    glMakeTextureHandleNonResidentARB(h);
+    glBindTexture(GL_TEXTURE_BUFFER, 0);
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(2, bufs);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// glUniformBlockBinding and glShaderStorageBlockBinding in another context on
+// the program this one uses: once this context uses it again, its draws read
+// the blocks from the new bindings (GL 4.6 D.3.3, rule 4).
+GPU_TEST(shared_contexts, a_block_binding_changed_in_another_context_reaches_the_next_draw)
+{
+    static const char *fs_blocks =
+        "#version 460 core\n"
+        "layout(std140, binding = 0) uniform U { vec4 u; };\n"
+        "layout(std430, binding = 0) readonly buffer S { vec4 s; };\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = vec4(u.rgb + s.rgb, 1.0); }\n";
+    static const float red[4] = { 1, 0, 0, 0 }, none[4] = { 0, 0, 0, 0 }, blue[4] = { 0, 0, 1, 0 };
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    GLuint prog, ubo[2], ssbo[2], vao, vbo;
+    MGLTestTarget t;
+    char log[1024];
+    unsigned char c[4];
+
+    CHECK(b != NULL);
+    if (!b) return;
+
+    prog = mgl_build_program(VS, fs_blocks, log, sizeof log);
+    CHECK_MSG(prog, "%s", log);
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) { MGLsetCurrentContext(a); destroyGLMContext(b); SKIP("no target"); }
+    glGenBuffers(2, ubo);
+    glGenBuffers(2, ssbo);
+    const float *uc[2] = { red, none }, *sc[2] = { none, blue };
+    for (int i = 0; i < 2; i++)
+    {
+        glBindBuffer(GL_UNIFORM_BUFFER, ubo[i]);
+        glBufferData(GL_UNIFORM_BUFFER, 256, NULL, GL_STATIC_DRAW);
+        glBufferSubData(GL_UNIFORM_BUFFER, 0, 16, uc[i]);
+        glBindBufferBase(GL_UNIFORM_BUFFER, (GLuint)i, ubo[i]);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo[i]);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, 256, NULL, GL_STATIC_DRAW);
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16, sc[i]);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, (GLuint)i, ssbo[i]);
+    }
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glClearColor(1, 1, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glClearColor(0, 0, 0, 0);
+    glUseProgram(prog);
+    glEnable(GL_SCISSOR_TEST);
+    // thirds of one open pass: both blocks at 0, U at 1, then S at 1 too
+    glScissor(0, 0, W / 4, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    MGLsetCurrentContext(a);
+    glUniformBlockBinding(prog, glGetUniformBlockIndex(prog, "U"), 1);
+    glFinish();
+    MGLsetCurrentContext(b);
+    glUseProgram(prog);
+    glScissor(W / 4, 0, W / 4, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    MGLsetCurrentContext(a);
+    glShaderStorageBlockBinding(prog, glGetProgramResourceIndex(prog, GL_SHADER_STORAGE_BLOCK, "S"), 1);
+    glFinish();
+    MGLsetCurrentContext(b);
+    glUseProgram(prog);
+    glScissor(W / 2, 0, W / 4, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_SCISSOR_TEST);
+
+    unsigned char *px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, W / 8, H / 2, c);
+        CHECK_MSG(c[0] > 250 && c[1] < 5 && c[2] < 5, "both at 0 drew %d,%d,%d, want red", c[0], c[1], c[2]);
+        mgl_pixel_at(px, &t, 3 * W / 8, H / 2, c);
+        CHECK_MSG(c[0] < 5 && c[1] < 5 && c[2] < 5, "U at 1 drew %d,%d,%d, want black", c[0], c[1], c[2]);
+        mgl_pixel_at(px, &t, 5 * W / 8, H / 2, c);
+        CHECK_MSG(c[0] < 5 && c[1] < 5 && c[2] > 250, "S at 1 drew %d,%d,%d, want blue", c[0], c[1], c[2]);
+        free(px);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(2, ubo);
+    glDeleteBuffers(2, ssbo);
+    mgl_target_destroy(&t);
+    MGLsetCurrentContext(a);
+    glDeleteProgram(prog);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// A program with more plain uniforms than fit in arguments reads them through
+// a table of buffer addresses. Another context sets one of them and draws,
+// which consumes the uniform storage's upload; this context, with its pass
+// still open, re-attaches the program (Appendix D.3.3) and draws: that draw
+// reads the new value (§7.6, D.3.3), which only the table's serial can tell.
+GPU_TEST(shared_contexts, a_plain_uniform_another_context_set_reaches_the_next_draw)
+{
+    static const char *fs_plain =
+        "#version 460 core\n"
+        "uniform float u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u16;\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() {\n"
+        "    float rest = u0 + u1 + u2 + u3 + u4 + u5 + u6 + u7 + u8 + u9 + u10 + u11 + u12 + u13 + u14 + u15;\n"
+        "    frag = vec4(1.0 - u16, u16, rest, 1.0);\n"
+        "}\n";
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    char log[1024];
+    unsigned char *px, c[4];
+    GLuint prog, vao, vbo;
+    MGLTestTarget ta, tb;
+
+    CHECK(b);
+    if (!b) return;
+
+    prog = mgl_build_program(VS, fs_plain, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog) { destroyGLMContext(b); MGLsetCurrentContext(a); return; }
+
+    mgl_target_create(&ta, W, H, GL_RGBA8, 0);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&ta);
+    glBindVertexArray(vao);
+    glUseProgram(prog);
+    glViewport(0, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    MGLsetCurrentContext(b);
+    mgl_target_create(&tb, W, H, GL_RGBA8, 0);
+    glUseProgram(prog);
+    glUniform1f(glGetUniformLocation(prog, "u16"), 1.0f);
+    drawQuad(&tb, prog);
+    glFinish();
+    centre(&tb, c);
+    CHECK_MSG(c[1] > 250 && c[0] < 5, "other context drew %d,%d,%d, want green", c[0], c[1], c[2]);
+    mgl_target_destroy(&tb);
+
+    MGLsetCurrentContext(a);
+    glUseProgram(prog);
+    glViewport(W / 2, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&ta);
+    if (px)
+    {
+        mgl_pixel_at(px, &ta, W / 4, H / 2, c);
+        CHECK_MSG(c[0] > 250 && c[1] < 5, "left %d,%d,%d, want red", c[0], c[1], c[2]);
+        mgl_pixel_at(px, &ta, 3 * W / 4, H / 2, c);
+        CHECK_MSG(c[1] > 250 && c[0] < 5, "right %d,%d,%d, want the other context's green", c[0], c[1], c[2]);
+        free(px);
+    }
+
+    glUseProgram(0);
+    mgl_target_destroy(&ta);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// A read into a pack buffer is left for later in the context that made it.
+// When that context is destroyed and another context sharing the buffer reads
+// it, the read lands there without touching the destroyed context. Run with
+// MallocScribble=1 to make a use of the freed context crash.
+GPU_TEST(shared_contexts, a_pack_read_left_by_a_destroyed_context_still_lands)
+{
+    GLMContext h = MGLgetCurrentContext(), a = newContext(NULL), b;
+    MGLTestTarget t;
+    GLuint buf, w0 = 0, w1 = 0;
+    unsigned char got[4] = { 0, 0, 0, 0 };
+
+    CHECK(a);
+    if (!a) return;
+
+    MGLsetCurrentContext(a);
+    mgl_target_create(&t, W, H, GL_RGBA8, 0);
+    mgl_target_bind(&t);
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, buf);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 16, NULL, GL_STREAM_READ);
+
+    MGLget(NULL, MGL_STAT_GPU_WAITS, &w0);
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+    MGLget(NULL, MGL_STAT_GPU_WAITS, &w1);
+    CHECK_MSG(w1 - w0 == 0, "the read waited %u times, want 0 (left for later)", w1 - w0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    mgl_target_destroy(&t);
+
+    b = newContext(a);
+    CHECK(b);
+    destroyGLMContext(a);
+    if (!b)
+    {
+        MGLsetCurrentContext(h);
+        return;
+    }
+
+    MGLsetCurrentContext(b);
+    glBindBuffer(GL_COPY_READ_BUFFER, buf);
+    glGetBufferSubData(GL_COPY_READ_BUFFER, 0, sizeof got, got);
+    CHECK_MSG(got[0] < 5 && got[1] > 250 && got[2] < 5 && got[3] > 250, "read %d,%d,%d,%d, want green",
+              got[0], got[1], got[2], got[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteBuffers(1, &buf);
+
+    MGLsetCurrentContext(h);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(h);
+}
+
+// GL 4.6 §5.3: an object another context of the share group changed is seen
+// here once this context binds it again, even when it is the object already
+// bound. Each quarter of the target is one draw. A texture respecified (a new
+// image) and given a new parameter (swizzle) in the other context, with this
+// context's pass still open, then rebound through glBindTexture and
+// glBindTextureUnit; then, after a finish, given new texels and rebound
+// through glBindTextures.
+GPU_TEST(shared_contexts, a_texture_another_context_changed_is_seen_when_bound_again_here)
+{
+    static const GLubyte red[4] = { 255, 0, 0, 255 }, green[16] = { 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255 };
+    static const GLubyte blue[4] = { 0, 0, 255, 255 };
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    GLuint tex, prog, vao, vbo;
+    MGLTestTarget t;
+    char log[1024];
+    unsigned char c[4][4];
+
+    CHECK(b != NULL);
+    if (!b) return;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, red);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    prog = mgl_build_program(VS, FS_TEX, log, sizeof log);
+    CHECK_MSG(prog, "%s", log);
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) { MGLsetCurrentContext(a); destroyGLMContext(b); SKIP("no target"); }
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glUseProgram(prog);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, W / 4, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    // a new, larger image: the draw above keeps the old one
+    MGLsetCurrentContext(a);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, green);
+    glFinish();
+    MGLsetCurrentContext(b);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glScissor(W / 4, 0, W / 4, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    // a parameter: green read as magenta
+    MGLsetCurrentContext(a);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_GREEN);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_ZERO);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_GREEN);
+    glFinish();
+    MGLsetCurrentContext(b);
+    glBindTextureUnit(0, tex);
+    glScissor(W / 2, 0, W / 4, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    // new texels, once the draws reading the old ones are done
+    glFinish();
+    MGLsetCurrentContext(a);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_GREEN);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_BLUE);
+    for (int i = 0; i < 4; i++)
+        glTexSubImage2D(GL_TEXTURE_2D, 0, i & 1, i >> 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, blue);
+    glFinish();
+    MGLsetCurrentContext(b);
+    glBindTextures(0, 1, &tex);
+    glScissor(3 * W / 4, 0, W / 4, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_SCISSOR_TEST);
+
+    unsigned char *px = mgl_read_rgba8(&t);
+    for (int i = 0; i < 4; i++)
+        if (px)
+            mgl_pixel_at(px, &t, i * W / 4 + W / 8, H / 2, c[i]);
+    free(px);
+    CHECK_MSG(c[0][0] > 250 && c[0][1] < 5, "first drew %d,%d,%d, want red", c[0][0], c[0][1], c[0][2]);
+    CHECK_MSG(c[1][1] > 250 && c[1][0] < 5, "after a new image drew %d,%d,%d, want green", c[1][0], c[1][1], c[1][2]);
+    CHECK_MSG(c[2][0] > 250 && c[2][1] < 5 && c[2][2] > 250, "after a new swizzle drew %d,%d,%d, want magenta", c[2][0], c[2][1], c[2][2]);
+    CHECK_MSG(c[3][2] > 250 && c[3][0] < 5 && c[3][1] < 5, "after new texels drew %d,%d,%d, want blue", c[3][0], c[3][1], c[3][2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+    MGLsetCurrentContext(a);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(prog);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// GL 4.6 §5.3: a buffer whose storage another context replaced (glBufferData,
+// a whole rewrite) is read from the new storage once this context binds it
+// again, the same buffer as before: a vertex buffer through glBindBuffer and
+// glVertexAttribPointer, then glBindVertexBuffer, and a uniform buffer
+// through glBindBufferBase and glBindBufferRange.
+GPU_TEST(shared_contexts, a_buffer_another_context_replaced_is_read_from_the_new_storage_when_bound_again_here)
+{
+    static const char *vs_off =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "layout(location = 1) in vec4 col;\n"
+        "layout(std140, binding = 0) uniform B { vec4 tint; };\n"
+        "out vec4 c;\n"
+        "void main() { c = col * tint; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char *fs_col =
+        "#version 460 core\n"
+        "in vec4 c;\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = c; }\n";
+    static const float quad[12] = { -1, -1, 1, -1, -1, 1, 1, -1, 1, 1, -1, 1 };
+    static const float white[4] = { 1, 1, 1, 1 };
+    float cols[4][24];
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    GLuint prog, vao, pos, col, ubo;
+    MGLTestTarget t;
+    char log[1024];
+    unsigned char c[4][4];
+
+    CHECK(b != NULL);
+    if (!b) return;
+
+    // red, green, blue, then yellow, a colour for every vertex
+    for (int k = 0; k < 4; k++)
+        for (int v = 0; v < 6; v++)
+        {
+            cols[k][v * 4 + 0] = k == 0 || k == 3;
+            cols[k][v * 4 + 1] = k == 1 || k == 3;
+            cols[k][v * 4 + 2] = k == 2;
+            cols[k][v * 4 + 3] = 1;
+        }
+
+    glGenBuffers(1, &col);
+    glBindBuffer(GL_ARRAY_BUFFER, col);
+    glBufferData(GL_ARRAY_BUFFER, sizeof cols[0], cols[0], GL_STATIC_DRAW);
+    glGenBuffers(1, &ubo);
+    glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+    glBufferData(GL_UNIFORM_BUFFER, sizeof white, white, GL_STATIC_DRAW);
+    prog = mgl_build_program(vs_off, fs_col, log, sizeof log);
+    CHECK_MSG(prog, "%s", log);
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) { MGLsetCurrentContext(a); destroyGLMContext(b); SKIP("no target"); }
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &pos);
+    glBindBuffer(GL_ARRAY_BUFFER, pos);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, col);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(1);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo);
+    mgl_target_bind(&t);
+    glUseProgram(prog);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, W / 4, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    // new storage for the colours: rebound through glBindBuffer and the pointer
+    MGLsetCurrentContext(a);
+    glBindBuffer(GL_ARRAY_BUFFER, col);
+    glBufferData(GL_ARRAY_BUFFER, sizeof cols[1], cols[1], GL_STATIC_DRAW);
+    glFinish();
+    MGLsetCurrentContext(b);
+    glBindBuffer(GL_ARRAY_BUFFER, col);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 0, 0);
+    glScissor(W / 4, 0, W / 4, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    // again, rebound through glBindVertexBuffer
+    MGLsetCurrentContext(a);
+    glBufferData(GL_ARRAY_BUFFER, sizeof cols[2], cols[2], GL_STATIC_DRAW);
+    glFinish();
+    MGLsetCurrentContext(b);
+    glBindVertexBuffer(1, col, 0, 16);
+    glScissor(W / 2, 0, W / 4, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    // yellow colours, and a uniform buffer whose new storage halves green
+    MGLsetCurrentContext(a);
+    glBufferData(GL_ARRAY_BUFFER, sizeof cols[3], cols[3], GL_STATIC_DRAW);
+    {
+        static const float half[4] = { 1, 0.5f, 1, 1 };
+        glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+        glBufferData(GL_UNIFORM_BUFFER, sizeof half, half, GL_STATIC_DRAW);
+    }
+    glFinish();
+    MGLsetCurrentContext(b);
+    glBindVertexBuffer(1, col, 0, 16);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 0, ubo, 0, 16);
+    glScissor(3 * W / 4, 0, W / 4, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_SCISSOR_TEST);
+
+    unsigned char *px = mgl_read_rgba8(&t);
+    for (int i = 0; i < 4; i++)
+        if (px)
+            mgl_pixel_at(px, &t, i * W / 4 + W / 8, H / 2, c[i]);
+    free(px);
+    CHECK_MSG(c[0][0] > 250 && c[0][1] < 5, "first drew %d,%d,%d, want red", c[0][0], c[0][1], c[0][2]);
+    CHECK_MSG(c[1][1] > 250 && c[1][0] < 5, "after glBindBuffer drew %d,%d,%d, want green", c[1][0], c[1][1], c[1][2]);
+    CHECK_MSG(c[2][2] > 250 && c[2][1] < 5, "after glBindVertexBuffer drew %d,%d,%d, want blue", c[2][0], c[2][1], c[2][2]);
+    CHECK_MSG(c[3][0] > 250 && c[3][1] > 120 && c[3][1] < 135 && c[3][2] < 5,
+              "after glBindBufferRange drew %d,%d,%d, want yellow with half its green", c[3][0], c[3][1], c[3][2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &pos);
+    mgl_target_destroy(&t);
+    MGLsetCurrentContext(a);
+    glDeleteBuffers(1, &col);
+    glDeleteBuffers(1, &ubo);
+    glDeleteProgram(prog);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+typedef struct
+{
+    GLMContext ctx;
+    GLuint prog;
+    unsigned char px[4];
+    volatile int done;
+} SampleRateDraw;
+
+// draws prog once per sample into a 4x target and resolves the centre
+static void *sampleRateDraw(void *arg)
+{
+    SampleRateDraw *d = (SampleRateDraw *)arg;
+    static const GLfloat quad[12] = { -1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1 };
+    GLuint ms, fbo, vao, vbo;
+    MGLTestTarget t;
+    unsigned char *px;
+
+    MGLsetCurrentContext(d->ctx);
+    memset(d->px, 0, 4);
+    if (mgl_target_create(&t, W, H, GL_RGBA8, 0))
+    {
+        glGenTextures(1, &ms);
+        glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, ms);
+        glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, W, H, GL_TRUE);
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, ms, 0);
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        glGenBuffers(1, &vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+        glEnableVertexAttribArray(0);
+        glViewport(0, 0, W, H);
+        glEnable(GL_SAMPLE_SHADING);
+        glMinSampleShading(1.0f);
+        glUseProgram(d->prog);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glDisable(GL_SAMPLE_SHADING);
+
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
+        glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        px = mgl_read_rgba8(&t);
+        if (px)
+            mgl_pixel_at(px, &t, W / 2, H / 2, d->px);
+        free(px);
+
+        glUseProgram(0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &ms);
+        glDeleteVertexArrays(1, &vao);
+        glDeleteBuffers(1, &vbo);
+        mgl_target_destroy(&t);
+    }
+    glFinish();
+    MGLsetCurrentContext(NULL);
+    __atomic_store_n(&d->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+// The per-sample fragment stage is built by the first draw that shades per
+// sample. That build must leave the program as other contexts see it alone:
+// while one context's draw builds it, another keeps finding the fragment
+// stage's uniform, and the value set on it reaches the draw.
+GPU_TEST(shared_contexts, a_per_sample_build_in_one_context_leaves_the_program_alone_for_another)
+{
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    int lost = 0, probes = 0, wrong = 0;
+
+    CHECK(b != NULL);
+    if (!b) return;
+
+    for (int i = 0; i < 12; i++)
+    {
+        char fs[512], log[1024];
+        SampleRateDraw d;
+        pthread_t th;
+
+        // a stage of its own each time, so the build has to translate it
+        snprintf(fs, sizeof fs,
+                 "#version 460 core\n"
+                 "uniform vec4 c;\n"
+                 "uniform float k%d;\n"
+                 "layout(location = 0) out vec4 frag;\n"
+                 "void main() { frag = c + vec4(k%d * 0.0); }\n", i, i);
+        memset(&d, 0, sizeof d);
+        d.ctx = b;
+        d.prog = mgl_build_program(VS, fs, log, sizeof log);
+        CHECK_MSG(d.prog, "%s", log);
+        if (!d.prog) break;
+        glProgramUniform4f(d.prog, glGetUniformLocation(d.prog, "c"), 0, 1, 0, 1);
+        glFinish();
+
+        pthread_create(&th, NULL, sampleRateDraw, &d);
+        while (!__atomic_load_n(&d.done, __ATOMIC_ACQUIRE))
+        {
+            lost += glGetUniformLocation(d.prog, "c") < 0;
+            probes++;
+        }
+        pthread_join(th, NULL);
+
+        wrong += !(d.px[1] > 250 && d.px[0] < 5);
+        glDeleteProgram(d.prog);
+    }
+
+    CHECK_MSG(lost == 0, "the uniform went missing %d times in %d looks", lost, probes);
+    CHECK_MSG(wrong == 0, "%d of 12 per-sample draws did not draw the uniform's green", wrong);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+typedef struct {
+    GLMContext ctx;
+    GLuint buf;
+    volatile int *go;
+    unsigned char got[4];
+} PackReader;
+
+static void *readPackBuffer(void *arg)
+{
+    PackReader *r = (PackReader *)arg;
+
+    MGLsetCurrentContext(r->ctx);
+    while (!__atomic_load_n(r->go, __ATOMIC_ACQUIRE))
+        ;
+    glBindBuffer(GL_COPY_READ_BUFFER, r->buf);
+    glGetBufferSubData(GL_COPY_READ_BUFFER, 0, sizeof r->got, r->got);
+    glFinish();
+    MGLsetCurrentContext(NULL);
+    return NULL;
+}
+
+// A read into a pack buffer left for later while its context was alone, then
+// read back by that context and by one that joined since, on two threads at
+// once (GL allows it: neither changes the buffer). The read lands once, not
+// once per context: two landings released the same handle twice, and each
+// context reads the landed bytes, not the buffer from before they landed.
+// Run under Guard Malloc, so a second use of a freed record faults; the 40
+// contexts made and destroyed also catch a renderer outliving its context.
+GPU_TEST(shared_contexts, a_pack_read_two_contexts_read_back_at_once_lands_once)
+{
+    static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };
+    GLMContext h = MGLgetCurrentContext();
+    int wrong = 0, wrong_b = 0;
+
+    if (!mgl_run_in_child("shared_contexts.a_pack_read_two_contexts_read_back_at_once_lands_once", guard))
+        return;
+
+    for (int i = 0; i < 40; i++)
+    {
+        GLMContext a = newContext(NULL), b;
+        volatile int go = 0;
+        PackReader ra, rb;
+        MGLTestTarget t;
+        pthread_t th;
+        GLuint buf;
+
+        CHECK(a);
+        if (!a) break;
+
+        MGLsetCurrentContext(a);
+        mgl_target_create(&t, W, H, GL_RGBA8, 0);
+        mgl_target_bind(&t);
+        glClearColor(0, 1, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glGenBuffers(1, &buf);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, buf);
+        glBufferData(GL_PIXEL_PACK_BUFFER, 16, NULL, GL_STREAM_READ);
+        glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        glFlush();
+
+        b = newContext(a);
+        CHECK(b);
+        if (!b) { mgl_target_destroy(&t); MGLsetCurrentContext(h); destroyGLMContext(a); break; }
+
+        memset(&ra, 0, sizeof ra);
+        memset(&rb, 0, sizeof rb);
+        ra.ctx = a; rb.ctx = b;
+        ra.buf = rb.buf = buf;
+        ra.go = rb.go = &go;
+
+        MGLsetCurrentContext(NULL);
+        pthread_create(&th, NULL, readPackBuffer, &rb);
+        __atomic_store_n(&go, 1, __ATOMIC_RELEASE);
+        readPackBuffer(&ra);
+        pthread_join(th, NULL);
+
+        wrong += !(ra.got[1] > 250 && ra.got[0] < 5);
+        wrong_b += !(rb.got[1] > 250 && rb.got[0] < 5);
+        MGLsetCurrentContext(a);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        glDeleteBuffers(1, &buf);
+        mgl_target_destroy(&t);
+        MGLsetCurrentContext(h);
+        destroyGLMContext(b);
+        destroyGLMContext(a);
+        MGLsetCurrentContext(h);
+    }
+
+    CHECK_MSG(wrong == 0, "the context that made the read read it back wrong %d times of 40", wrong);
+    CHECK_MSG(wrong_b == 0, "the context that joined read it back wrong %d times of 40", wrong_b);
+}
+
+static double msSince(const struct timespec *t0)
+{
+    struct timespec t1;
+
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    return (t1.tv_sec - t0->tv_sec) * 1e3 + (t1.tv_nsec - t0->tv_nsec) / 1e6;
+}
+
+typedef struct {
+    GLMContext ctx;
+    GLuint buf;
+    volatile int started, done;
+    double longest;
+} Looker;
+
+static void *lookUpBuffers(void *arg)
+{
+    Looker *l = (Looker *)arg;
+
+    MGLsetCurrentContext(l->ctx);
+    while (!__atomic_load_n(&l->done, __ATOMIC_ACQUIRE))
+    {
+        struct timespec t0;
+        double ms;
+
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        glIsBuffer(l->buf);
+        ms = msSince(&t0);
+        if (ms > l->longest)
+            l->longest = ms;
+        __atomic_add_fetch(&l->started, 1, __ATOMIC_RELEASE);
+    }
+    MGLsetCurrentContext(NULL);
+    return NULL;
+}
+
+// Landing a pack read left for later waits for the GPU; another context's
+// object lookups, which take the share group's lock, must not wait with it.
+GPU_TEST(shared_contexts, landing_a_deferred_pack_read_does_not_hold_up_another_context)
+{
+    GLMContext h = MGLgetCurrentContext(), a = newContext(NULL), b;
+    MGLTestTarget t;
+    Looker l;
+    pthread_t th;
+    struct timespec t0;
+    GLuint buf, slow;
+    unsigned char got[4] = { 0 };
+    char log[1024];
+    double land;
+
+    CHECK(a);
+    if (!a) return;
+    MGLsetCurrentContext(a);
+    slow = mgl_build_program(VS, FS_SLOW_GREEN, log, sizeof log);
+    CHECK_MSG(slow, "%s", log);
+    mgl_target_create(&t, 512, 512, GL_RGBA8, 0);
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, buf);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 16, NULL, GL_STREAM_READ);
+
+    // alone in its group, so the read is left for later, behind slow work
+    for (int i = 0; i < 4; i++)
+        drawQuad(&t, slow);
+    glReadPixels(256, 256, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+
+    b = newContext(a);
+    CHECK(b);
+    memset(&l, 0, sizeof l);
+    l.ctx = b;
+    l.buf = buf;
+    if (b)
+    {
+        pthread_create(&th, NULL, lookUpBuffers, &l);
+        while (__atomic_load_n(&l.started, __ATOMIC_ACQUIRE) < 10)
+            ;
+
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        glBindBuffer(GL_COPY_READ_BUFFER, buf);
+        glGetBufferSubData(GL_COPY_READ_BUFFER, 0, sizeof got, got);
+        land = msSince(&t0);
+
+        __atomic_store_n(&l.done, 1, __ATOMIC_RELEASE);
+        pthread_join(th, NULL);
+
+        CHECK_MSG(got[1] > 250, "the read landed %d %d %d %d, want green", got[0], got[1], got[2], got[3]);
+        if (land < 40)
+            printf("    note: the landing took only %.1f ms, too short to tell\n", land);
+        else
+            CHECK_MSG(l.longest < land / 2, "a lookup in the other context took %.1f ms while the read landed in %.1f",
+                      l.longest, land);
+    }
+
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(slow);
+    mgl_target_destroy(&t);
+    MGLsetCurrentContext(h);
+    if (b)
+        destroyGLMContext(b);
+    destroyGLMContext(a);
+    MGLsetCurrentContext(h);
+}
+
+// A command buffer the renderer finds already committed (here by the
+// application, through MGLgetMetalCommandBuffer) is skipped, not committed,
+// so no completion handler is owed for it: destroying the context then does
+// not sit out contextGone's two-second wait for one.
+GPU_TEST(shared_contexts, destroying_a_context_after_a_skipped_commit_does_not_wait)
+{
+    GLMContext h = MGLgetCurrentContext();
+    GLMContext c = newContext(NULL);
+    MGLTestTarget t;
+    struct timespec t0, t1;
+    double ms;
+
+    CHECK(c);
+    if (!c) return;
+
+    MGLsetCurrentContext(c);
+    if (mgl_target_create(&t, W, H, GL_RGBA8, 0))
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            id cb;
+
+            mgl_target_bind(&t);
+            glClearColor(0, 1, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            cb = (id)MGLgetMetalCommandBuffer(c);
+            if (cb)
+                ((void (*)(id, SEL))objc_msgSend)(cb, sel_registerName("commit"));
+            MGLswapBuffers(c);
+        }
+        mgl_target_destroy(&t);
+    }
+    mgl_drain_errors();
+    MGLsetCurrentContext(h);
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    destroyGLMContext(c);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    CHECK_MSG(ms < 1000, "destroying the context took %.0f ms", ms);
 }

@@ -713,6 +713,76 @@ static const char *glslRuleProblem(const char *src)
     return NULL;
 }
 
+// GL_ARB_shader_draw_parameters' three names need its #extension at every
+// desktop version: below 4.60 they exist only through it, and 4.60 core has
+// only the unsuffixed names (the glslang MGL carries declares them from 1.40).
+// glslang only warns about a missing directive, since MGL compiles with
+// relaxed errors, which every other extension still relies on; these three
+// are refused here instead. Directives apply in order, a later one
+// overriding an earlier (GLSL 4.60 3.3): the last one before the first use
+// that names the extension, or names "all" with warn or disable, decides.
+// pp is the preprocessed text: no comments, no #if'd-out code, macros
+// expanded. ES is left to glslang.
+static const char *drawParametersProblem(const char *pp)
+{
+    static const char *const names[] = { "gl_DrawIDARB", "gl_BaseVertexARB", "gl_BaseInstanceARB" };
+    int version = 0;
+    char profile[8] = "";
+    const char *v = strstr(pp, "#version");
+    const char *used = NULL, *at = NULL;
+    bool enabled = false;
+
+    if (v)
+        sscanf(v, "#version %d %7s", &version, profile);
+
+    if (version < 140 || !strcmp(profile, "es"))
+        return NULL;
+
+    for (const char *p = pp; *p && used == NULL; p++)
+        if (*p == 'g')
+            for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+                if (isWord(p, pp, names[i]))
+                {
+                    used = names[i];
+                    at = p;
+                }
+
+    if (used == NULL)
+        return NULL;
+
+    for (const char *e = pp; e < at && (e = strchr(e, '#')) != NULL && e < at; e++)
+    {
+        const char *d = e + 1;
+        char name[64] = "", behavior[16] = "";
+
+        // a directive starts its line
+        for (const char *b = e; b > pp && b[-1] != '\n'; b--)
+            if (b[-1] != ' ' && b[-1] != '\t')
+                goto next;
+
+        while (*d == ' ' || *d == '\t')
+            d++;
+        if (strncmp(d, "extension", 9) != 0 ||
+            sscanf(d + 9, " %63[A-Za-z0-9_] : %15[a-z]", name, behavior) != 2)
+            continue;
+
+        if (!strcmp(name, "GL_ARB_shader_draw_parameters"))
+            enabled = strcmp(behavior, "disable") != 0;
+        else if (!strcmp(name, "all") && (!strcmp(behavior, "warn") || !strcmp(behavior, "disable")))
+            enabled = !strcmp(behavior, "warn");
+    next:;
+    }
+
+    if (enabled)
+        return NULL;
+
+    return !strcmp(used, "gl_DrawIDARB")
+        ? "ERROR: gl_DrawIDARB needs #extension GL_ARB_shader_draw_parameters\n"
+        : !strcmp(used, "gl_BaseVertexARB")
+        ? "ERROR: gl_BaseVertexARB needs #extension GL_ARB_shader_draw_parameters\n"
+        : "ERROR: gl_BaseInstanceARB needs #extension GL_ARB_shader_draw_parameters\n";
+}
+
 static bool sharedBlockPlacesMembers(const char *src)
 {
     bool std_default[2] = { false, false };   // uniform, buffer
@@ -1487,6 +1557,256 @@ static char *rewriteLimitNames(const char *src, const glslang_resource_t *r)
     }
 
     out[n] = 0;
+
+    if (!hit)
+    {
+        free(out);
+        return NULL;
+    }
+
+    return out;
+}
+
+// GLSL 4.60 section 7.1.1 lets a stage redeclare gl_PerVertex with only the
+// members it uses, and the stage on the other side of the boundary need not
+// do the same. glslang links the stages of a program together and refuses
+// two blocks that do not list the same members, so a redeclaration is put
+// back to the built-in block wherever that says the same thing:
+//   - one that only names members goes, as if it were never written;
+//   - an output block (no instance name) whose members only carry a size
+//     or invariant becomes "out float gl_ClipDistance[2];" and
+//     "invariant gl_Position;", which GLSL allows outside the block;
+//   - anything else (an input array sized for variable indexing, a layout)
+//     is filled out to the four members glslang's own block shows, in its
+//     order, what the shader wrote for each member kept.
+// Core profiles only; a compatibility block carries the legacy members too.
+static char *rewritePerVertex(const char *src)
+{
+    static const struct { const char *name, *decl; } members[] = {
+        { "gl_Position", "vec4 gl_Position" },
+        { "gl_PointSize", "float gl_PointSize" },
+        { "gl_ClipDistance", "float gl_ClipDistance[]" },
+        { "gl_CullDistance", "float gl_CullDistance[]" },
+    };
+    enum { MEMBERS = sizeof members / sizeof members[0] };
+    const char *v = strstr(src, "#version");
+    char *out = NULL;
+    size_t len = 0, cap = 0;
+    const char *p = src;
+    bool hit = false;
+
+    if (v == NULL || strstr(src, "gl_PerVertex") == NULL)
+        return NULL;
+
+    {
+        const char *eol = strchr(v, '\n');
+        size_t n = eol ? (size_t)(eol - v) : strlen(v);
+        char line[128];
+
+        snprintf(line, sizeof line, "%.*s", (int)(n < sizeof line - 1 ? n : sizeof line - 1), v);
+        if (atoi(line + 8) < 150 || strstr(line, "compatibility") || strstr(line, " es"))
+            return NULL;
+    }
+
+#define PV_PUT(_s_, _n_) do { \
+        size_t _len_ = (_n_); \
+        if (len + _len_ + 1 > cap) { \
+            size_t _cap_ = (len + _len_ + 1) * 2; \
+            char *_grown_ = realloc(out, _cap_); \
+            if (_grown_ == NULL) { free(out); return NULL; } \
+            out = _grown_; cap = _cap_; \
+        } \
+        memcpy(out + len, (_s_), _len_); len += _len_; out[len] = 0; \
+    } while (0)
+#define PV_IDENT(_c_) (isalnum((unsigned char)(_c_)) || (_c_) == '_')
+
+    for (const char *at = strstr(p, "gl_PerVertex"); at; at = strstr(p, "gl_PerVertex"))
+    {
+        const char *b = at, *w, *open, *close, *semi, *before;
+        bool is_out;
+
+        // the storage word right before it: in or out
+        while (b > src && isspace((unsigned char)b[-1]))
+            b--;
+        w = b;
+        while (w > src && PV_IDENT(w[-1]))
+            w--;
+        before = w;
+        while (before > src && isspace((unsigned char)before[-1]))
+            before--;
+
+        open = at + 12;
+        while (isspace((unsigned char)*open))
+            open++;
+
+        close = *open == '{' ? strchr(open, '}') : NULL;
+        semi = close ? strchr(close, ';') : NULL;
+        is_out = b - w == 3 && !strncmp(w, "out", 3);
+
+        if ((at > src && PV_IDENT(at[-1])) || PV_IDENT(at[12]) || semi == NULL ||
+            !(is_out || (b - w == 2 && !strncmp(w, "in", 2))))
+        {
+            PV_PUT(p, (size_t)(at + 12 - p));
+            p = at + 12;
+            continue;
+        }
+
+        // the members as written, by name
+        const char *mine[MEMBERS] = { NULL };
+        size_t mine_len[MEMBERS] = { 0 };
+        const char *extra[16];
+        size_t extra_len[16], extras = 0;
+        bool sized = false, qualified = false, laid = false, named = false;
+
+        for (const char *m = open + 1; m < close; )
+        {
+            const char *end = memchr(m, ';', (size_t)(close - m));
+            const char *e = end ? end : close, *t = m;
+            int k;
+
+            while (t < e && isspace((unsigned char)*t))
+                t++;
+
+            if (t < e)
+            {
+                for (k = 0; k < MEMBERS; k++)
+                {
+                    const char *f = t;
+                    size_t nl = strlen(members[k].name);
+
+                    for (; f + nl <= e; f++)
+                        if (!strncmp(f, members[k].name, nl) && !PV_IDENT(f[nl]) && (f == t || !PV_IDENT(f[-1])))
+                            break;
+
+                    if (f + nl <= e)
+                        break;
+                }
+
+                if (k < MEMBERS)
+                {
+                    const char *open_sq = memchr(t, '[', (size_t)(e - t));
+
+                    mine[k] = t;
+                    mine_len[k] = (size_t)(e - t);
+                    laid |= memchr(t, '(', (size_t)(e - t)) != NULL;
+
+                    if (open_sq)
+                    {
+                        const char *q = open_sq + 1;
+
+                        while (q < e && isspace((unsigned char)*q))
+                            q++;
+                        sized |= q < e && *q != ']';
+                    }
+
+                    // a type and a name is all a plain member says
+                    {
+                        const char *q = t;
+                        int words = 0;
+
+                        while (q < e)
+                        {
+                            while (q < e && isspace((unsigned char)*q))
+                                q++;
+                            if (q < e && PV_IDENT(*q))
+                            {
+                                words++;
+                                while (q < e && PV_IDENT(*q))
+                                    q++;
+                            }
+                            else if (q < e)
+                            {
+                                if (*q == '[')
+                                    break;
+                                q++;
+                                words += 10;
+                            }
+                        }
+
+                        if (words > 2)
+                            qualified = true;
+                    }
+                }
+                else if (extras < 16)
+                {
+                    extra[extras] = t;
+                    extra_len[extras++] = (size_t)(e - t);
+                }
+            }
+
+            m = end ? end + 1 : close;
+        }
+
+        for (const char *q = close + 1; q < semi; q++)
+            named |= PV_IDENT(*q);
+
+        // a qualifier on the block itself (a layout, a stream) stays with it
+        bool block_qualified = before > src && before[-1] != ';' && before[-1] != '}' && before[-1] != '\n' &&
+                               before[-1] != '{';
+
+        PV_PUT(p, (size_t)(w - p));
+
+        if (extras == 0 && !block_qualified && !sized && !qualified)
+        {
+            // nothing the built-in block does not already say
+        }
+        else if (extras == 0 && !block_qualified && !laid && is_out && !named)
+        {
+            // an output's sizes and invariance, said outside the block
+            for (int k = 0; k < MEMBERS; k++)
+            {
+                if (mine[k] == NULL)
+                    continue;
+
+                if (memchr(mine[k], '[', mine_len[k]) && k >= 2)
+                {
+                    PV_PUT("out ", 4);
+                    PV_PUT(mine[k], mine_len[k]);
+                    PV_PUT("; ", 2);
+                }
+
+                for (const char *q = mine[k]; q + 9 <= mine[k] + mine_len[k]; q++)
+                    if (!strncmp(q, "invariant", 9) && !PV_IDENT(q[9]) && (q == mine[k] || !PV_IDENT(q[-1])))
+                    {
+                        PV_PUT("invariant ", 10);
+                        PV_PUT(members[k].name, strlen(members[k].name));
+                        PV_PUT("; ", 2);
+                        break;
+                    }
+            }
+        }
+        else
+        {
+            PV_PUT(w, (size_t)(open + 1 - w));
+
+            for (int k = 0; k < MEMBERS; k++)
+            {
+                PV_PUT(" ", 1);
+                if (mine[k])
+                    PV_PUT(mine[k], mine_len[k]);
+                else
+                    PV_PUT(members[k].decl, strlen(members[k].decl));
+                PV_PUT(";", 1);
+            }
+
+            for (size_t k = 0; k < extras; k++)
+            {
+                PV_PUT(" ", 1);
+                PV_PUT(extra[k], extra_len[k]);
+                PV_PUT(";", 1);
+            }
+
+            PV_PUT(" ", 1);
+            PV_PUT(close, (size_t)(semi + 1 - close));
+        }
+
+        p = semi + 1;
+        hit = true;
+    }
+
+    PV_PUT(p, strlen(p));
+#undef PV_PUT
+#undef PV_IDENT
 
     if (!hit)
     {
@@ -2500,6 +2820,18 @@ static void compileShaderSource(GLMContext ctx, Shader *ptr)
 
     err = glslang_shader_preprocess(glsl_shader, &glsl_input);
 
+    if (err && drawParametersProblem(glslang_shader_get_preprocessed_code(glsl_shader)))
+    {
+        free(ptr->log);
+        ptr->log = strdup(drawParametersProblem(glslang_shader_get_preprocessed_code(glsl_shader)));
+        glslang_shader_delete(glsl_shader);
+        free(desub);
+        free(raised);
+        free(ended);
+        ctx->error_suppress--;
+        return;
+    }
+
     if (err)
     {
         const char *pp = glslang_shader_get_preprocessed_code(glsl_shader);
@@ -2581,7 +2913,16 @@ static void compileShaderSource(GLMContext ctx, Shader *ptr)
                     }
                 }
 
-                glslang_shader_set_preprocessed_code(glsl_shader, fixed);
+                // glslang links what has its gl_PerVertex put back; the
+                // source MGL reads keeps the redeclarations as written, for
+                // the link to hold two stages that both redeclare to the same
+                // members and for the stages MGL generates from it
+                char *filled = ptr->glm_type == _VERTEX_SHADER || ptr->glm_type == _TESS_CONTROL_SHADER ||
+                               ptr->glm_type == _TESS_EVALUATION_SHADER || ptr->glm_type == _GEOMETRY_SHADER
+                               ? rewritePerVertex(fixed) : NULL;
+
+                glslang_shader_set_preprocessed_code(glsl_shader, filled ? filled : fixed);
+                free(filled);
 
                 free(ptr->pp_src);
                 ptr->pp_src = fixed;

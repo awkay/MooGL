@@ -396,6 +396,171 @@ GPU_TEST(mesh_shader, uniforms_set_between_draws_reach_the_mesh_stage)
     mgl_target_destroy(&t);
 }
 
+// A storage buffer both the mesh and fragment stages read, given new storage
+// by glBufferData between two draws. Updating the fragment stage's buffers
+// cleared the bits the mesh stage decides from, so it kept the old storage.
+GPU_TEST(mesh_shader, a_buffer_shared_with_the_fragment_stage_reaches_the_mesh_stage_after_new_storage)
+{
+    static const char *m =
+        "#version 460\n"
+        "#extension GL_EXT_mesh_shader : require\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(triangles, max_vertices = 4, max_primitives = 2) out;\n"
+        "layout(binding = 0, std430) readonly buffer Colors { vec4 col[4]; };\n"
+        "layout(location = 0) out perprimitiveEXT vec4 color[];\n"
+        "void main() {\n"
+        "    SetMeshOutputsEXT(4u, 2u);\n"
+        "    for (uint i = 0u; i < 4u; i++) gl_MeshVerticesEXT[i].gl_Position = vec4(float(i & 1u) * 2.0 - 1.0, float(i >> 1u) * 2.0 - 1.0, 0, 1);\n"
+        "    gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);\n"
+        "    gl_PrimitiveTriangleIndicesEXT[1] = uvec3(1, 3, 2);\n"
+        "    color[0] = color[1] = col[0];\n"
+        "}\n";
+    static const char *f =
+        "#version 460\n"
+        "#extension GL_EXT_mesh_shader : require\n"
+        "layout(binding = 0, std430) readonly buffer Colors { vec4 col[4]; };\n"
+        "layout(location = 0) in perprimitiveEXT vec4 color;\n"
+        "layout(location = 0) out vec4 o;\n"
+        "void main() { o = vec4(color.rgb, col[1].a); }\n";
+    static const GLfloat green[8] = { 0,1,0,1,  0,0,0,1 }, blue[8] = { 0,0,1,1,  0,0,0,1 };
+    const GLsizeiptr size = 8192;
+    void (*draw)(GLuint, GLuint, GLuint) = (void (*)(GLuint, GLuint, GLuint))dlsym(RTLD_DEFAULT, "glDrawMeshTasksEXT");
+    MGLTestTarget t;
+    GLuint prog, buf;
+    unsigned char *px;
+    char log[4096];
+
+    prog = linkMesh(NULL, m, f, log, sizeof log);
+    CHECK_MSG(prog != 0, "mesh program did not link: %s", log);
+    if (!prog || !draw || !mgl_target_create(&t, 64, 64, GL_RGBA8, 0))
+        return;
+
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, size, NULL, GL_DYNAMIC_DRAW);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof green, green);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 64, 64);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(prog);
+    draw(1, 1, 1);
+
+    // new storage, then a write: the write is what marks the context's buffers dirty
+    glBufferData(GL_SHADER_STORAGE_BUFFER, size, NULL, GL_DYNAMIC_DRAW);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof blue, blue);
+    draw(1, 1, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        unsigned char *c = px + (32 * 64 + 32) * 4;
+
+        CHECK_MSG(c[0] < 8 && c[1] < 8 && c[2] > 247, "centre %d,%d,%d, want blue", c[0], c[1], c[2]);
+        free(px);
+    }
+
+    glUseProgram(0);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+// glDeleteBuffers drops the buffer from every stage's map, the task and mesh
+// stages' too: those were missed, so the next mesh draw read the freed buffer.
+// Run under Guard Malloc, which unmaps freed memory, so reading it faults every
+// time (MallocScribble does not: the block is reused first). GL leaves what the
+// stage reads then undefined; it must not crash.
+GPU_TEST(mesh_shader, a_buffer_deleted_while_a_task_and_mesh_stage_map_it_is_not_read_again)
+{
+    static const char *task =
+        "#version 460\n"
+        "#extension GL_EXT_mesh_shader : require\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(binding = 2, std430) readonly buffer Groups { uint groups; };\n"
+        "struct P { uint n; };\n"
+        "taskPayloadSharedEXT P payload;\n"
+        "void main() { payload.n = groups; EmitMeshTasksEXT(1u, 1u, 1u); }\n";
+    static const char *m =
+        "#version 460\n"
+        "#extension GL_EXT_mesh_shader : require\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(triangles, max_vertices = 4, max_primitives = 2) out;\n"
+        "layout(binding = 0, std430) readonly buffer Colors { vec4 col[4]; };\n"
+        "struct P { uint n; };\n"
+        "taskPayloadSharedEXT P payload;\n"
+        "layout(location = 0) out perprimitiveEXT vec4 color[];\n"
+        "void main() {\n"
+        "    SetMeshOutputsEXT(4u, 2u);\n"
+        "    for (uint i = 0u; i < 4u; i++) gl_MeshVerticesEXT[i].gl_Position = vec4(float(i & 1u) * 2.0 - 1.0, float(i >> 1u) * 2.0 - 1.0, 0, 1);\n"
+        "    gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);\n"
+        "    gl_PrimitiveTriangleIndicesEXT[1] = uvec3(1, 3, 2);\n"
+        "    color[0] = color[1] = vec4(col[0].rgb, float(payload.n));\n"
+        "}\n";
+    static const GLfloat green[16] = { 0,1,0,1 };
+    static const GLuint one = 1;
+    void (*draw)(GLuint, GLuint, GLuint) = (void (*)(GLuint, GLuint, GLuint))dlsym(RTLD_DEFAULT, "glDrawMeshTasksEXT");
+    static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };
+    MGLTestTarget t;
+    GLuint prog, buf[3];
+    unsigned char *px;
+    char log[4096];
+
+    if (!mgl_run_in_child("mesh_shader.a_buffer_deleted_while_a_task_and_mesh_stage_map_it_is_not_read_again",
+                          guard))
+        return;
+
+    prog = linkMesh(task, m, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "mesh program did not link: %s", log);
+    if (!prog || !draw || !mgl_target_create(&t, 64, 64, GL_RGBA8, 0))
+        return;
+
+    glGenBuffers(3, buf);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf[0]);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof green, green, GL_DYNAMIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf[0]);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf[2]);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof one, &one, GL_DYNAMIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, buf[2]);
+
+    mgl_target_bind(&t);
+    glViewport(0, 0, 64, 64);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(prog);
+    draw(1, 1, 1);
+
+    px = mgl_read_rgba8(&t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        unsigned char *c = px + (32 * 64 + 32) * 4;
+
+        CHECK_MSG(c[0] < 8 && c[1] > 247 && c[2] < 8, "centre %d,%d,%d before the delete, want green",
+                  c[0], c[1], c[2]);
+        free(px);
+    }
+
+    // both stages' buffers go, the program stays, and it draws again: twice,
+    // in this pass and in a new one
+    glDeleteBuffers(1, &buf[0]);
+    glDeleteBuffers(1, &buf[2]);
+    draw(1, 1, 1);
+    glFinish();
+    glClear(GL_COLOR_BUFFER_BIT);
+    draw(1, 1, 1);
+    glFinish();
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
 // Each primitive picks its layer of a layered target, as cube shadow maps do.
 GPU_TEST(mesh_shader, primitives_choose_their_layer)
 {
@@ -903,3 +1068,229 @@ GPU_TEST(mesh_shader, a_shadow_meshlet_draws_the_same_with_a_layer)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 }
 
+
+// A mesh draw binds its own fragment buffers into the slots a plain program
+// uses, on the same render encoder. The plain program drawn again after it,
+// with nothing of its own changed, must still read its own uniform.
+GPU_TEST(mesh_shader, a_plain_program_after_a_mesh_draw_reads_its_own_uniform)
+{
+    static const char *m =
+        "#version 460\n"
+        "#extension GL_EXT_mesh_shader : require\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(triangles, max_vertices = 4, max_primitives = 2) out;\n"
+        "void main() {\n"
+        "    SetMeshOutputsEXT(4u, 2u);\n"
+        "    for (uint i = 0u; i < 4u; i++)\n"
+        "        gl_MeshVerticesEXT[i].gl_Position = vec4(float(i & 1u) * 2.0 - 1.0, float(i >> 1u) * 2.0 - 1.0, 0, 1);\n"
+        "    gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);\n"
+        "    gl_PrimitiveTriangleIndicesEXT[1] = uvec3(1, 3, 2);\n"
+        "}\n";
+    static const char *colour_fs =
+        "#version 460\n"
+        "uniform vec4 colour;\n"
+        "layout(location = 0) out vec4 o;\n"
+        "void main() { o = colour; }\n";
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    void (*draw)(GLuint, GLuint, GLuint) = (void (*)(GLuint, GLuint, GLuint))dlsym(RTLD_DEFAULT, "glDrawMeshTasksEXT");
+    MGLTestTarget t;
+    GLuint meshp, plain, vao, vbo;
+    unsigned char *px, c[4];
+    char log[4096];
+
+    meshp = linkMesh(NULL, m, colour_fs, log, sizeof log);
+    CHECK_MSG(meshp != 0, "mesh program did not link: %s", log);
+    plain = mgl_build_program(vs, colour_fs, log, sizeof log);
+    CHECK_MSG(plain != 0, "plain program did not link: %s", log);
+    if (!meshp || !plain || !draw || !mgl_target_create(&t, 64, 64, GL_RGBA8, 0))
+        return;
+
+    glUseProgram(meshp);
+    glUniform4f(glGetUniformLocation(meshp, "colour"), 1, 0, 0, 1);
+    glUseProgram(plain);
+    glUniform4f(glGetUniformLocation(plain, "colour"), 0, 1, 0, 1);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    mgl_target_bind(&t);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindVertexArray(vao);
+
+    // plain on the left, mesh in the middle, plain again on the right
+    glViewport(0, 0, 16, 64);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glUseProgram(meshp);
+    glViewport(24, 0, 16, 64);
+    draw(1, 1, 1);
+    glUseProgram(plain);
+    glViewport(48, 0, 16, 64);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glViewport(0, 0, 64, 64);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 8, 32, c);
+        CHECK_MSG(c[1] > 200 && c[0] < 60, "left %d,%d,%d, want the plain program's green", c[0], c[1], c[2]);
+        mgl_pixel_at(px, &t, 32, 32, c);
+        CHECK_MSG(c[0] > 200 && c[1] < 60, "middle %d,%d,%d, want the mesh program's red", c[0], c[1], c[2]);
+        mgl_pixel_at(px, &t, 56, 32, c);
+        CHECK_MSG(c[1] > 200 && c[0] < 60, "right %d,%d,%d, want the plain program's green", c[0], c[1], c[2]);
+        free(px);
+    }
+
+    glUseProgram(0);
+    glDeleteProgram(meshp);
+    glDeleteProgram(plain);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A mesh draw reads its uniform block on the GPU after the call returns, so a
+// glBufferSubData into the bytes it reads, before that work is done, is done
+// as a GPU copy ordered after it, never in place: the draw sees the old bytes
+// and the next draw the new ones (§7.6, §5.3.3 rule 1). Run for each mesh
+// entry point, which each record the draw's reads.
+
+static GLuint meshStat(GLenum which)
+{
+    GLuint v = 0;
+
+    MGLget(NULL, which, &v);
+    return v;
+}
+
+enum { MESH_EXT, MESH_EXT_INDIRECT, MESH_EXT_MULTI_INDIRECT, MESH_EXT_MULTI_INDIRECT_COUNT, MESH_NV, MESH_ENTRIES };
+
+static void meshDrawBy(int entry)
+{
+    static void (*direct)(GLuint, GLuint, GLuint);
+    static void (*indirect)(GLintptr);
+    static void (*multi)(GLintptr, GLsizei, GLsizei);
+    static void (*multi_count)(GLintptr, GLintptr, GLsizei, GLsizei);
+    static void (*nv)(GLuint, GLuint);
+
+    if (!direct)
+    {
+        direct = (void (*)(GLuint, GLuint, GLuint))dlsym(RTLD_DEFAULT, "glDrawMeshTasksEXT");
+        indirect = (void (*)(GLintptr))dlsym(RTLD_DEFAULT, "glDrawMeshTasksIndirectEXT");
+        multi = (void (*)(GLintptr, GLsizei, GLsizei))dlsym(RTLD_DEFAULT, "glMultiDrawMeshTasksIndirectEXT");
+        multi_count = (void (*)(GLintptr, GLintptr, GLsizei, GLsizei))dlsym(RTLD_DEFAULT,
+                                                                            "glMultiDrawMeshTasksIndirectCountEXT");
+        nv = (void (*)(GLuint, GLuint))dlsym(RTLD_DEFAULT, "glDrawMeshTasksNV");
+    }
+
+    switch (entry)
+    {
+        case MESH_EXT:                      if (direct) direct(1, 1, 1); break;
+        case MESH_EXT_INDIRECT:             if (indirect) indirect(0); break;
+        case MESH_EXT_MULTI_INDIRECT:       if (multi) multi(0, 1, 0); break;
+        case MESH_EXT_MULTI_INDIRECT_COUNT: if (multi_count) multi_count(0, 0, 1, 0); break;
+        case MESH_NV:                       if (nv) nv(0, 1); break;
+    }
+}
+
+GPU_TEST(mesh_shader, a_write_into_a_block_a_pending_mesh_draw_reads_is_staged)
+{
+    static const char *m =
+        "#version 460\n"
+        "#extension GL_EXT_mesh_shader : require\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(triangles, max_vertices = 4, max_primitives = 2) out;\n"
+        "layout(std140, binding = 0) uniform Colour { vec4 colour; };\n"
+        "uniform float side;\n"
+        "layout(location = 0) out perprimitiveEXT vec4 color[];\n"
+        "void main() {\n"
+        "    SetMeshOutputsEXT(4u, 2u);\n"
+        "    for (uint i = 0u; i < 4u; i++)\n"
+        "        gl_MeshVerticesEXT[i].gl_Position = vec4(side - 1.0 + float(i & 1u), float(i >> 1u) * 2.0 - 1.0, 0, 1);\n"
+        "    gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);\n"
+        "    gl_PrimitiveTriangleIndicesEXT[1] = uvec3(1, 3, 2);\n"
+        "    color[0] = color[1] = colour;\n"
+        "}\n";
+    static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 };
+    static const unsigned char junk[16] = { 0 };
+    static const GLuint cmd[3] = { 1, 1, 1 }, one = 1;
+    static const char *const name[MESH_ENTRIES] = {
+        "glDrawMeshTasksEXT", "glDrawMeshTasksIndirectEXT", "glMultiDrawMeshTasksIndirectEXT",
+        "glMultiDrawMeshTasksIndirectCountEXT", "glDrawMeshTasksNV",
+    };
+    MGLTestTarget t;
+    GLuint prog, ubo, ind, param;
+    GLint side;
+    char log[4096];
+
+    prog = linkMesh(NULL, m, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "mesh program did not link: %s", log);
+    if (!prog || !mgl_target_create(&t, 64, 64, GL_RGBA8, 0))
+        return;
+    side = glGetUniformLocation(prog, "side");
+
+    glGenBuffers(1, &ind);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, ind);
+    glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof cmd, cmd, GL_STATIC_DRAW);
+    glGenBuffers(1, &param);
+    glBindBuffer(GL_PARAMETER_BUFFER, param);
+    glBufferData(GL_PARAMETER_BUFFER, sizeof one, &one, GL_STATIC_DRAW);
+    mgl_target_bind(&t);
+    glViewport(0, 0, 64, 64);
+    glUseProgram(prog);
+
+    for (int e = 0; e < MESH_ENTRIES; e++)
+    {
+        GLuint s0, d0;
+        unsigned char *px, l[4] = { 0 }, r[4] = { 0 };
+
+        glGenBuffers(1, &ubo);
+        glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+        glBufferData(GL_UNIFORM_BUFFER, 1 << 20, NULL, GL_DYNAMIC_DRAW);
+        glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof red, red);
+        glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        // the first write after a draw takes the whole buffer as busy; after
+        // the finish the busy ranges are exact
+        glUniform1f(side, 0.0f);
+        meshDrawBy(e);
+        glBufferSubData(GL_UNIFORM_BUFFER, (1 << 20) - 16, 16, junk);
+        glFinish();
+
+        meshDrawBy(e);
+        s0 = meshStat(MGL_STAT_STAGED_BUFFER_WRITES);
+        d0 = meshStat(MGL_STAT_DIRECT_BUFFER_WRITES);
+        glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof green, green);
+        CHECK_MSG(meshStat(MGL_STAT_STAGED_BUFFER_WRITES) - s0 == 1 && meshStat(MGL_STAT_DIRECT_BUFFER_WRITES) - d0 == 0,
+                  "%s: the write was staged +%u direct +%u, want +1 +0", name[e],
+                  meshStat(MGL_STAT_STAGED_BUFFER_WRITES) - s0, meshStat(MGL_STAT_DIRECT_BUFFER_WRITES) - d0);
+        glUniform1f(side, 1.0f);
+        meshDrawBy(e);
+        CHECK_MSG(mgl_drain_errors() == GL_NO_ERROR, "%s raised an error", name[e]);
+
+        px = mgl_read_rgba8(&t);
+        if (px)
+        {
+            mgl_pixel_at(px, &t, 16, 32, l);
+            mgl_pixel_at(px, &t, 48, 32, r);
+            free(px);
+        }
+        CHECK_MSG(l[0] > 250 && l[1] < 5, "%s: the first draw read %d,%d,%d, want red", name[e], l[0], l[1], l[2]);
+        CHECK_MSG(r[1] > 250 && r[0] < 5, "%s: the second draw read %d,%d,%d, want green", name[e], r[0], r[1], r[2]);
+
+        glBindBufferBase(GL_UNIFORM_BUFFER, 0, 0);
+        glDeleteBuffers(1, &ubo);
+    }
+
+    glUseProgram(0);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+    glBindBuffer(GL_PARAMETER_BUFFER, 0);
+    glDeleteBuffers(1, &ind);
+    glDeleteBuffers(1, &param);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}

@@ -95,6 +95,22 @@ int  mgl_test_is_skipped(void);
             _a ? _a : "(null)", _b ? _b : "(null)");                          \
     } while (0)
 
+// For a test that must survive Metal aborting the process. Run as part of
+// the suite it runs the test named (suite.name) again in a child process once
+// for each MGLOpenWork, checks each child passed, and returns -1; in the child
+// it returns the MGLOpenWork to leave open.
+int mgl_open_work_child(const char *test);
+
+// Runs the test named (suite.name) again in a child process with the extra
+// environment given ("NAME=value" strings, NULL-terminated), for a failure
+// that only shows under it: Metal's validation layer set to abort, or
+// MallocScribble. Returns 1 in the child, which runs the body; in the parent
+// it checks the child passed and returns 0.
+int mgl_run_in_child(const char *test, const char *const *env);
+
+// The environment that makes a Metal validation error abort the child.
+extern const char *const mgl_metal_validation_env[];
+
 #define SKIP(reason) do { mgl_test_skip(reason); return; } while (0)
 
 #ifdef __cplusplus

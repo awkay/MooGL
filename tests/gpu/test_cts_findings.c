@@ -362,3 +362,166 @@ GPU_TEST(cts_findings, stride_only_feedback_buffer_needs_no_binding)
     glDeleteBuffers(1, &buf);
     glDeleteProgram(prog);
 }
+
+/* ---------- depth/stencil blits against a renderbuffer "default" framebuffer ---------- */
+
+// The CTS in FBO surface mode stands its default framebuffer in for a user
+// framebuffer: an RGBA8 colour renderbuffer and one DEPTH24_STENCIL8
+// renderbuffer attached at both DEPTH_ATTACHMENT and STENCIL_ATTACHMENT. Its
+// blit tests then copy depth and stencil between that and DEPTH24_STENCIL8
+// textures made with glTexImage2D. The formats agree (GL 4.6 18.3.1), so the
+// blit must not raise INVALID_OPERATION.
+static GLuint cts_surface_fbo(GLuint rbo[2], int w, int h)
+{
+    GLuint fbo;
+
+    glGenRenderbuffers(2, rbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, rbo[0]);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, w, h);
+    glBindRenderbuffer(GL_RENDERBUFFER, rbo[1]);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo[0]);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rbo[1]);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rbo[1]);
+    return fbo;
+}
+
+// KHR-GL46.framebuffer_blit.scissor_blit: surface framebuffer -> textures at
+// COLOR0, DEPTH and STENCIL (one D24S8 texture at both), scissored.
+GPU_TEST(cts_findings, scissored_depth_stencil_blit_from_a_renderbuffer_framebuffer)
+{
+    GLuint rbo[2], src, dst, tex[2];
+    GLfloat d_in = -1.0f, d_out = -1.0f;
+    GLubyte s_in = 0xff, s_out = 0xff, c_in[4] = { 0 }, c_out[4] = { 0 };
+
+    src = cts_surface_fbo(rbo, 64, 64);
+    glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+    glClearDepth(0.25);
+    glClearStencil(1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+    glGenTextures(2, tex);
+    glBindTexture(GL_TEXTURE_2D, tex[0]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glBindTexture(GL_TEXTURE_2D, tex[1]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, 64, 64, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glGenFramebuffers(1, &dst);
+    glBindFramebuffer(GL_FRAMEBUFFER, dst);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[0], 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tex[1], 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, tex[1], 0);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClearDepth(0.0);
+    glClearStencil(0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst);
+    glScissor(0, 0, 32, 32);
+    glEnable(GL_SCISSOR_TEST);
+    glBlitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64,
+                      GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDisable(GL_SCISSOR_TEST);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, dst);
+    glReadPixels(16, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, c_in);
+    glReadPixels(48, 48, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, c_out);
+    glReadPixels(16, 16, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &d_in);
+    glReadPixels(48, 48, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &d_out);
+    glReadPixels(16, 16, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &s_in);
+    glReadPixels(48, 48, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &s_out);
+    CHECK_MSG(c_in[1] == 255 && c_out[1] == 0, "green in %d out %d, want 255 and 0", c_in[1], c_out[1]);
+    CHECK_MSG(d_in > 0.24f && d_in < 0.26f, "depth inside %g, want 0.25", d_in);
+    CHECK_MSG(d_out < 0.01f, "depth outside %g, want 0", d_out);
+    CHECK_MSG(s_in == 1 && s_out == 0, "stencil in %d out %d, want 1 and 0", s_in, s_out);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glClearColor(0, 0, 0, 0);
+    glClearDepth(1.0);
+    glDeleteFramebuffers(1, &src);
+    glDeleteFramebuffers(1, &dst);
+    glDeleteRenderbuffers(2, rbo);
+    glDeleteTextures(2, tex);
+}
+
+// KHR-GL46.framebuffer_blit.multisampled_to_singlesampled_blit_depth_config_test:
+// a multisampled D24S8 texture at DEPTH_STENCIL_ATTACHMENT, no colour, resolved
+// into the surface framebuffer's depth.
+GPU_TEST(cts_findings, multisampled_depth_blit_into_a_renderbuffer_framebuffer)
+{
+    GLuint rbo[2], src, dst, tex;
+    GLfloat d = -1.0f;
+
+    dst = cts_surface_fbo(rbo, 64, 64);
+    glClearDepth(0.0);
+    glClear(GL_DEPTH_BUFFER_BIT);
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, tex);
+    glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_DEPTH24_STENCIL8, 64, 64, GL_TRUE);
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, 0);
+    glGenFramebuffers(1, &src);
+    glBindFramebuffer(GL_FRAMEBUFFER, src);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D_MULTISAMPLE, tex, 0);
+    CHECK_EQ_UINT(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+    glClearDepth(0.75);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst);
+    glBlitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, dst);
+    glReadPixels(32, 32, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &d);
+    CHECK_MSG(d > 0.74f && d < 0.76f, "resolved depth %g, want 0.75", d);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glClearDepth(1.0);
+    glDeleteFramebuffers(1, &src);
+    glDeleteFramebuffers(1, &dst);
+    glDeleteRenderbuffers(2, rbo);
+    glDeleteTextures(1, &tex);
+}
+
+// Why the two CTS cases above fail under run-cts.sh's default config: with no
+// --deqp-gl-config-name the CTS's FBO surface picks DEPTH32F_STENCIL8 (first
+// in its list) for its stand-in default framebuffer, while the blit tests
+// assume DEPTH24_STENCIL8 whenever the default framebuffer is an FBO. Blitting
+// depth or stencil between different formats is INVALID_OPERATION (GL 4.6
+// 18.3.1), so those failures are the CTS setup's. With
+// --deqp-gl-config-name=rgba8888d24s8ms0 every framebuffer_blit case passes.
+GPU_TEST(cts_findings, depth_stencil_blit_between_different_formats_is_refused)
+{
+    GLuint rbo[2], dst, src, ds;
+
+    dst = cts_surface_fbo(rbo, 16, 16);
+    glGenRenderbuffers(1, &ds);
+    glBindRenderbuffer(GL_RENDERBUFFER, ds);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH32F_STENCIL8, 16, 16);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    glGenFramebuffers(1, &src);
+    glBindFramebuffer(GL_FRAMEBUFFER, src);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, ds);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst);
+    glBlitFramebuffer(0, 0, 16, 16, 0, 0, 16, 16, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
+    glBlitFramebuffer(0, 0, 16, 16, 0, 0, 16, 16, GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &src);
+    glDeleteFramebuffers(1, &dst);
+    glDeleteRenderbuffers(2, rbo);
+    glDeleteRenderbuffers(1, &ds);
+}

@@ -13,6 +13,7 @@
 
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 
 /* GL lets the client data format and type differ from the internal format;
    the driver converts. These three had no converter and were refused. */
@@ -628,4 +629,478 @@ GPU_TEST(packed_formats, rgtc_readback_rounds_between_endpoints)
 
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
     glDeleteTextures(2, tex);
+}
+
+/* A glTexSubImage2D into a sampled D24S8 texture between two draws in one
+   pass: the upload goes through the CPU copy (Metal's packed depth-stencil
+   format cannot take it in place), and the second draw still samples the
+   new depth (§8.6, §5.3.3 rule 1). */
+GPU_TEST(packed_formats, a_depth_stencil_sub_image_between_draws_reaches_the_next_draw)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "uniform sampler2D d;\n"
+        "layout(location = 0) out vec4 o;\n"
+        "void main() { o = vec4(texelFetch(d, ivec2(0), 0).r, 0.0, 0.0, 1.0); }\n";
+    GLuint quarter[16], full[16];
+    MGLTestTarget t;
+    GLuint prog, vao, vbo, tex;
+    char log[1024];
+    unsigned char *px, c[4];
+
+    for (int i = 0; i < 16; i++)
+    {
+        quarter[i] = (0x400000u << 8) | 0x01u;      // depth 0.25, stencil 1
+        full[i] = 0xFFFFFF00u | 0x07u;              // depth 1.0, stencil 7
+    }
+
+    if (!mgl_target_create(&t, 16, 16, GL_RGBA8, 0)) { CHECK(0); return; }
+    prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(prog, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+    glGenTextures(1, &tex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, 4, 4, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, quarter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "d"), 0);
+
+    glViewport(0, 0, 8, 16);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, full);
+    glViewport(8, 0, 8, 16);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    px = mgl_read_rgba8(&t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 4, 8, c);
+        CHECK_MSG(c[0] > 55 && c[0] < 75, "first draw sampled %d, want 0.25 (64)", c[0]);
+        mgl_pixel_at(px, &t, 12, 8, c);
+        CHECK_MSG(c[0] > 250, "second draw sampled %d, want the uploaded 1.0", c[0]);
+        free(px);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteTextures(1, &tex);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+/* ---------- a sub-image over depth and stencil the GPU wrote ---------- */
+
+// A depth-stencil sub-image replaces its own texels and no others. Depth and
+// stencil the GPU wrote into the rest of the image stay, and the sub-image
+// lands after the draws recorded before it. MGL used to make the whole
+// texture again from its CPU copy, which never saw what the GPU wrote.
+
+// the GPU writes depth 0.25 and stencil 5 into a whole n x n image
+static void dsGPUWrite(GLuint tex, GLenum target, int level, int layer, int n)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, -0.5, 1.0); }\n";
+    static const char *fs = "#version 460 core\nvoid main() { }\n";
+    char log[1024];
+    GLuint fbo, prog = mgl_build_program(vs, fs, log, sizeof log), vao, vbo;
+
+    CHECK_MSG(prog, "%s", log);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    if (target == GL_TEXTURE_2D)
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, tex, level);
+    else
+        glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, tex, level, layer);
+    glDrawBuffer(GL_NONE);
+    glReadBuffer(GL_NONE);
+    glViewport(0, 0, n, n);
+    glClearDepth(1.0);
+    glClearStencil(5);
+    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glUseProgram(0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+}
+
+// one texel of depth 1.0 and stencil 7, in the type the format takes
+static size_t dsTexel(GLenum type, GLubyte *out)
+{
+    if (type == GL_UNSIGNED_INT_24_8)
+    {
+        GLuint w = 0xFFFFFF00u | 7u;
+
+        memcpy(out, &w, 4);
+        return 4;
+    }
+
+    GLfloat one = 1.0f;
+    GLuint s = 7;
+
+    memcpy(out, &one, 4);
+    memcpy(out + 4, &s, 4);
+    return 8;
+}
+
+// draws into a 16x8 target: depth (stencil 0) or stencil (stencil 1) of one
+// image, texel for pixel, into the 8x8 square at origin x, as red/255
+typedef struct {
+    MGLTestTarget t;
+    GLuint depth, stencil, vao, vbo;
+} DsScene;
+
+static GLuint dsProgram(const char *sampler, const char *fetch)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    char fs[640], log[1024];
+    GLuint prog;
+
+    snprintf(fs, sizeof fs,
+             "#version 460 core\n"
+             "uniform %s t;\n"
+             "uniform int lod, layer, origin;\n"
+             "out vec4 o;\n"
+             "void main() { ivec2 p = ivec2(gl_FragCoord.xy) - ivec2(origin, 0);\n"
+             "    o = vec4(%s, 0.0, 0.0, 1.0); }\n", sampler, fetch);
+    prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(prog, "%s", log);
+    return prog;
+}
+
+static int dsSceneMake(DsScene *s, int array)
+{
+    memset(s, 0, sizeof *s);
+    if (!mgl_target_create(&s->t, 16, 8, GL_RGBA8, 0))
+        return 0;
+    s->depth = array ? dsProgram("sampler2DArray", "texelFetch(t, ivec3(p, layer), lod).r")
+                     : dsProgram("sampler2D", "texelFetch(t, p, lod).r");
+    s->stencil = array ? dsProgram("usampler2DArray", "float(texelFetch(t, ivec3(p, layer), lod).r) / 255.0")
+                       : dsProgram("usampler2D", "float(texelFetch(t, p, lod).r) / 255.0");
+    s->vao = mgl_fullscreen_quad(&s->vbo);
+    return s->depth && s->stencil;
+}
+
+static void dsDraw(DsScene *s, GLenum target, GLuint tex, int stencil, int lod, int layer, int origin, int n)
+{
+    GLuint prog = stencil ? s->stencil : s->depth;
+
+    mgl_target_bind(&s->t);
+    glViewport(origin, 0, n, n);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(target, tex);
+    glTexParameteri(target, GL_DEPTH_STENCIL_TEXTURE_MODE, stencil ? GL_STENCIL_INDEX : GL_DEPTH_COMPONENT);
+    glUseProgram(prog);
+    glBindVertexArray(s->vao);
+    glUniform1i(glGetUniformLocation(prog, "t"), 0);
+    glUniform1i(glGetUniformLocation(prog, "lod"), lod);
+    glUniform1i(glGetUniformLocation(prog, "layer"), layer);
+    glUniform1i(glGetUniformLocation(prog, "origin"), origin);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+static int dsRed(const unsigned char *px, const MGLTestTarget *t, int x, int y)
+{
+    unsigned char c[4];
+
+    mgl_pixel_at(px, t, x, y, c);
+    return c[0];
+}
+
+static void dsSceneFree(DsScene *s)
+{
+    glUseProgram(0);
+    glDeleteProgram(s->depth);
+    glDeleteProgram(s->stencil);
+    glDeleteVertexArrays(1, &s->vao);
+    glDeleteBuffers(1, &s->vbo);
+    mgl_target_destroy(&s->t);
+}
+
+static GLuint dsTexture(GLenum target, GLenum ifmt, GLenum type, int n, int levels, int layers)
+{
+    GLuint tex;
+
+    glGenTextures(1, &tex);
+    glBindTexture(target, tex);
+    for (int l = 0; l < levels; l++)
+    {
+        if (target == GL_TEXTURE_2D)
+            glTexImage2D(target, l, ifmt, n >> l, n >> l, 0, GL_DEPTH_STENCIL, type, NULL);
+        else
+            glTexImage3D(target, l, ifmt, n >> l, n >> l, layers, 0, GL_DEPTH_STENCIL, type, NULL);
+    }
+    glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, levels - 1);
+    return tex;
+}
+
+// the upper-right quarter of an n x n image is 1.0 / 7, the rest the GPU's 0.25 / 5
+static void dsCheckQuarter(const unsigned char *px, const MGLTestTarget *t, int origin, int n, int stencil,
+                           const char *what)
+{
+    int kept = dsRed(px, t, origin, 0), fresh = dsRed(px, t, origin + n - 1, n - 1);
+
+    if (stencil)
+    {
+        CHECK_MSG(kept == 5, "%s: stencil the GPU wrote reads %d, want 5", what, kept);
+        CHECK_MSG(fresh == 7, "%s: uploaded stencil reads %d, want 7", what, fresh);
+    }
+    else
+    {
+        CHECK_MSG(kept > 55 && kept < 75, "%s: depth the GPU wrote reads %d/255, want 0.25 (64)", what, kept);
+        CHECK_MSG(fresh > 250, "%s: uploaded depth reads %d/255, want 1.0", what, fresh);
+    }
+}
+
+GPU_TEST(packed_formats, a_depth_stencil_sub_image_keeps_what_the_gpu_wrote_around_it)
+{
+    static const GLenum formats[2][2] = { { GL_DEPTH24_STENCIL8, GL_UNSIGNED_INT_24_8 },
+                                          { GL_DEPTH32F_STENCIL8, GL_FLOAT_32_UNSIGNED_INT_24_8_REV } };
+    DsScene s;
+
+    if (!dsSceneMake(&s, 0)) { CHECK(0); return; }
+
+    for (int f = 0; f < 2; f++)
+    {
+        GLubyte quarter[16 * 8];
+        size_t texel = formats[f][1] == GL_UNSIGNED_INT_24_8 ? 4 : 8;
+        GLuint tex = dsTexture(GL_TEXTURE_2D, formats[f][0], formats[f][1], 8, 1, 1);
+        unsigned char *px;
+
+        for (int i = 0; i < 16; i++)
+            dsTexel(formats[f][1], quarter + i * texel);
+        dsGPUWrite(tex, GL_TEXTURE_2D, 0, 0, 8);
+        glFinish();
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 4, 4, 4, 4, GL_DEPTH_STENCIL, formats[f][1], quarter);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        dsDraw(&s, GL_TEXTURE_2D, tex, 0, 0, 0, 0, 8);
+        dsDraw(&s, GL_TEXTURE_2D, tex, 1, 0, 0, 8, 8);
+
+        px = mgl_read_rgba8(&s.t);
+        CHECK(px != NULL);
+        if (px)
+        {
+            dsCheckQuarter(px, &s.t, 0, 8, 0, f ? "DEPTH32F_STENCIL8" : "DEPTH24_STENCIL8");
+            dsCheckQuarter(px, &s.t, 8, 8, 1, f ? "DEPTH32F_STENCIL8" : "DEPTH24_STENCIL8");
+            free(px);
+        }
+        glDeleteTextures(1, &tex);
+    }
+
+    dsSceneFree(&s);
+}
+
+GPU_TEST(packed_formats, a_depth_stencil_sub_image_lands_between_draws_that_sample_it)
+{
+    GLubyte quarter[16 * 4];
+    DsScene s;
+    GLuint tex;
+    unsigned char *px;
+
+    if (!dsSceneMake(&s, 0)) { CHECK(0); return; }
+
+    for (int i = 0; i < 16; i++)
+        dsTexel(GL_UNSIGNED_INT_24_8, quarter + i * 4);
+    tex = dsTexture(GL_TEXTURE_2D, GL_DEPTH24_STENCIL8, GL_UNSIGNED_INT_24_8, 8, 1, 1);
+    dsGPUWrite(tex, GL_TEXTURE_2D, 0, 0, 8);
+
+    // nothing waits between the draws and the sub-image
+    dsDraw(&s, GL_TEXTURE_2D, tex, 0, 0, 0, 0, 8);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 4, 4, 4, 4, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, quarter);
+    dsDraw(&s, GL_TEXTURE_2D, tex, 0, 0, 0, 8, 8);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&s.t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        int before = dsRed(px, &s.t, 7, 7);
+
+        CHECK_MSG(before > 55 && before < 75, "the draw before the sub-image read %d/255, want 0.25 (64)", before);
+        dsCheckQuarter(px, &s.t, 8, 8, 0, "the draw after");
+        free(px);
+    }
+
+    glDeleteTextures(1, &tex);
+    dsSceneFree(&s);
+}
+
+GPU_TEST(packed_formats, a_depth_stencil_sub_image_reaches_a_mip_level)
+{
+    GLubyte quarter[4 * 8];
+    DsScene s;
+    GLuint tex;
+    unsigned char *px;
+
+    if (!dsSceneMake(&s, 0)) { CHECK(0); return; }
+
+    for (int i = 0; i < 4; i++)
+        dsTexel(GL_FLOAT_32_UNSIGNED_INT_24_8_REV, quarter + i * 8);
+    // level 1 of an 8x8 texture is 4x4
+    tex = dsTexture(GL_TEXTURE_2D, GL_DEPTH32F_STENCIL8, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, 8, 2, 1);
+    dsGPUWrite(tex, GL_TEXTURE_2D, 1, 0, 4);
+    glFinish();
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexSubImage2D(GL_TEXTURE_2D, 1, 2, 2, 2, 2, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, quarter);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    dsDraw(&s, GL_TEXTURE_2D, tex, 0, 1, 0, 0, 4);
+    dsDraw(&s, GL_TEXTURE_2D, tex, 1, 1, 0, 8, 4);
+
+    px = mgl_read_rgba8(&s.t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        dsCheckQuarter(px, &s.t, 0, 4, 0, "level 1");
+        dsCheckQuarter(px, &s.t, 8, 4, 1, "level 1");
+        free(px);
+    }
+
+    glDeleteTextures(1, &tex);
+    dsSceneFree(&s);
+}
+
+GPU_TEST(packed_formats, a_depth_stencil_sub_image_reaches_one_array_layer)
+{
+    GLubyte quarter[16 * 4];
+    DsScene s;
+    GLuint tex;
+    unsigned char *px;
+
+    if (!dsSceneMake(&s, 1)) { CHECK(0); return; }
+
+    for (int i = 0; i < 16; i++)
+        dsTexel(GL_UNSIGNED_INT_24_8, quarter + i * 4);
+    tex = dsTexture(GL_TEXTURE_2D_ARRAY, GL_DEPTH24_STENCIL8, GL_UNSIGNED_INT_24_8, 8, 1, 2);
+    dsGPUWrite(tex, GL_TEXTURE_2D_ARRAY, 0, 0, 8);
+    dsGPUWrite(tex, GL_TEXTURE_2D_ARRAY, 0, 1, 8);
+    glFinish();
+    glBindTexture(GL_TEXTURE_2D_ARRAY, tex);
+    glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 4, 4, 1, 4, 4, 1, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, quarter);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    dsDraw(&s, GL_TEXTURE_2D_ARRAY, tex, 0, 0, 1, 0, 8);
+    dsDraw(&s, GL_TEXTURE_2D_ARRAY, tex, 0, 0, 0, 8, 8);
+
+    px = mgl_read_rgba8(&s.t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        int other = dsRed(px, &s.t, 15, 7);
+
+        dsCheckQuarter(px, &s.t, 0, 8, 0, "layer 1");
+        CHECK_MSG(other > 55 && other < 75, "layer 0 reads %d/255 where layer 1 was written, want 0.25 (64)", other);
+        free(px);
+    }
+
+    glDeleteTextures(1, &tex);
+    dsSceneFree(&s);
+}
+
+GPU_TEST(packed_formats, a_depth_stencil_sub_image_from_an_unpack_buffer_keeps_the_pixel_store)
+{
+    // a 6-texel-wide image in the buffer; the quarter starts 2 in and 1 down
+    GLuint image[6 * 6], pbo, tex;
+    DsScene s;
+    unsigned char *px;
+
+    if (!dsSceneMake(&s, 0)) { CHECK(0); return; }
+
+    memset(image, 0, sizeof image);
+    for (int y = 1; y < 5; y++)
+        for (int x = 2; x < 6; x++)
+            dsTexel(GL_UNSIGNED_INT_24_8, (GLubyte *)&image[y * 6 + x]);
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_UNPACK_BUFFER, sizeof image, image, GL_STATIC_DRAW);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+
+    tex = dsTexture(GL_TEXTURE_2D, GL_DEPTH24_STENCIL8, GL_UNSIGNED_INT_24_8, 8, 1, 1);
+    dsGPUWrite(tex, GL_TEXTURE_2D, 0, 0, 8);
+    glFinish();
+
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 6);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 2);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 4, 4, 4, 4, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, (void *)0);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    dsDraw(&s, GL_TEXTURE_2D, tex, 0, 0, 0, 0, 8);
+    dsDraw(&s, GL_TEXTURE_2D, tex, 1, 0, 0, 8, 8);
+
+    px = mgl_read_rgba8(&s.t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        dsCheckQuarter(px, &s.t, 0, 8, 0, "from the unpack buffer");
+        dsCheckQuarter(px, &s.t, 8, 8, 1, "from the unpack buffer");
+        CHECK_MSG(dsRed(px, &s.t, 4, 4) > 250, "the quarter's first texel reads %d/255, want 1.0",
+                  dsRed(px, &s.t, 4, 4));
+        free(px);
+    }
+
+    glDeleteBuffers(1, &pbo);
+    glDeleteTextures(1, &tex);
+    dsSceneFree(&s);
+}
+
+GPU_TEST(packed_formats, a_depth_stencil_sub_image_does_not_make_the_texture_again)
+{
+    GLubyte quarter[4 * 4];
+    DsScene s;
+    GLuint tex, before = 0, after = 0;
+
+    if (!dsSceneMake(&s, 0)) { CHECK(0); return; }
+
+    for (int i = 0; i < 4; i++)
+        dsTexel(GL_UNSIGNED_INT_24_8, quarter + i * 4);
+    tex = dsTexture(GL_TEXTURE_2D, GL_DEPTH24_STENCIL8, GL_UNSIGNED_INT_24_8, 8, 1, 1);
+    dsGPUWrite(tex, GL_TEXTURE_2D, 0, 0, 8);
+    dsDraw(&s, GL_TEXTURE_2D, tex, 0, 0, 0, 0, 8);
+
+    MGLget(NULL, MGL_STAT_TEXTURE_REFILLS, &before);
+    for (int i = 0; i < 4; i++)
+    {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, i * 2, 0, 2, 2, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, quarter);
+        dsDraw(&s, GL_TEXTURE_2D, tex, 0, 0, 0, 8, 8);
+    }
+    glFinish();
+    MGLget(NULL, MGL_STAT_TEXTURE_REFILLS, &after);
+    CHECK_EQ_UINT(after - before, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteTextures(1, &tex);
+    dsSceneFree(&s);
 }

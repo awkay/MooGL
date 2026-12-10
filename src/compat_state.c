@@ -2018,7 +2018,10 @@ void mglCompatInit(GLMContext ctx)
     if (ctx->compat == NULL)
         return;
 
+    static GLuint next_id;
+
     C->next = ctx->dispatch;
+    C->id = __atomic_add_fetch(&next_id, 1, __ATOMIC_RELAXED);
 
     setDefaults(ctx);
     installState(ctx);

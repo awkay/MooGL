@@ -139,6 +139,118 @@ static void cgl(void)
     CGLDestroyPixelFormat(pix);
 }
 
+// A single-buffered context: glDrawBuffers(1, {GL_BACK}) is allowed and
+// writes the left (front) buffer (GL 4.6 17.4.1); GL_DRAW_BUFFER says BACK
+static void singleBuffered(void)
+{
+    CGLPixelFormatAttribute attrs[] = {
+        kCGLPFAAccelerated, kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_Legacy,
+        (CGLPixelFormatAttribute)0
+    };
+    CGLPixelFormatObj pix = NULL;
+    CGLContextObj ctx = NULL;
+    GLint npix = 0, db = 0;
+    GLboolean dbl = GL_TRUE;
+    const GLenum back = GL_BACK;
+    GLubyte px[4] = { 0 };
+
+    printf("CGL single-buffered\n");
+    check(CGLChoosePixelFormat(attrs, &pix, &npix) == kCGLNoError && pix, "a single-buffered format");
+    check(CGLCreateContext(pix, NULL, &ctx) == kCGLNoError && ctx, "makes a context");
+    CGLSetCurrentContext(ctx);
+    glGetBooleanv(GL_DOUBLEBUFFER, &dbl);
+    check(dbl == GL_FALSE && glGetError() == GL_NO_ERROR, "GL_DOUBLEBUFFER is false");
+
+    glDrawBuffers(1, &back);
+    check(glGetError() == GL_NO_ERROR, "glDrawBuffers(1, {GL_BACK}) is allowed");
+    glGetIntegerv(GL_DRAW_BUFFER, &db);
+    check(db == GL_BACK, "GL_DRAW_BUFFER reads GL_BACK");
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glReadBuffer(GL_FRONT);
+    glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    check(near(px[0], 255) && near(px[1], 0) && glGetError() == GL_NO_ERROR, "and the clear lands in the front buffer");
+    glDrawBuffer(GL_BACK);
+    check(glGetError() == GL_INVALID_OPERATION, "glDrawBuffer(GL_BACK) is still refused");
+
+    CGLSetCurrentContext(NULL);
+    CGLDestroyContext(ctx);
+    CGLDestroyPixelFormat(pix);
+}
+
+// CGLFlushDrawable into CGLSetOffScreen memory copies the frame the swap
+// shows, whatever read and pack state the application has, and leaves that
+// state as it was, with no GL error
+static void offscreen(void)
+{
+    CGLPixelFormatAttribute attrs[] = {
+        kCGLPFADoubleBuffer, kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_Legacy,
+        (CGLPixelFormatAttribute)0
+    };
+    enum { W = 16, H = 8 };
+    static GLubyte mem[W * H * 4], pattern[64];
+    CGLPixelFormatObj pix = NULL;
+    CGLContextObj ctx = NULL;
+    GLint npix = 0, v = 0, ok = 1;
+    GLuint pbo = 0;
+    GLubyte back[64];
+
+    printf("CGL offscreen\n");
+    CGLChoosePixelFormat(attrs, &pix, &npix);
+    check(CGLCreateContext(pix, NULL, &ctx) == kCGLNoError && ctx, "a double-buffered context");
+    CGLSetCurrentContext(ctx);
+    check(CGLSetOffScreen(ctx, W, H, W * 4, mem) == kCGLNoError, "CGLSetOffScreen");
+
+    glViewport(0, 0, W, H);
+    glDrawBuffer(GL_FRONT);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawBuffer(GL_BACK);
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // state an application may well have at a flush
+    memset(pattern, 0x5A, sizeof pattern);
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_PACK_BUFFER, sizeof pattern, pattern, GL_STATIC_READ);
+    glPixelStorei(GL_PACK_ALIGNMENT, 8);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 3);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 1);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 2);
+    glReadBuffer(GL_FRONT);
+    while (glGetError() != GL_NO_ERROR)
+        ;
+
+    check(CGLFlushDrawable(ctx) == kCGLNoError, "CGLFlushDrawable");
+    check(glGetError() == GL_NO_ERROR, "raises no GL error");
+    for (int i = 0; i < W * H && ok; i++)
+        ok = mem[i * 4 + 1] > 250 && mem[i * 4 + 2] < 5;     // BGRA: green, no red
+    check(ok, "the memory holds the back buffer's frame, every pixel");
+
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &v);
+    check(v == (GLint)pbo, "the pack buffer stays bound");
+    glGetIntegerv(GL_PACK_ALIGNMENT, &v);
+    ok = v == 8;
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &v);
+    ok = ok && v == 3;
+    glGetIntegerv(GL_PACK_SKIP_PIXELS, &v);
+    ok = ok && v == 1;
+    glGetIntegerv(GL_PACK_SKIP_ROWS, &v);
+    ok = ok && v == 2;
+    check(ok, "the pack parameters are as they were");
+    glGetIntegerv(GL_READ_BUFFER, &v);
+    check(v == GL_FRONT, "the read buffer is as it was");
+    glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, sizeof back, back);
+    check(memcmp(back, pattern, sizeof back) == 0, "the pack buffer was not written");
+
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glDeleteBuffers(1, &pbo);
+    CGLSetCurrentContext(NULL);
+    CGLDestroyContext(ctx);
+    CGLDestroyPixelFormat(pix);
+}
+
 static void agl(void)
 {
     const GLint attribs[] = { AGL_RGBA, AGL_DOUBLEBUFFER, AGL_DEPTH_SIZE, 16, AGL_NONE };
@@ -177,6 +289,8 @@ static void agl(void)
 int main(void)
 {
     cgl();
+    singleBuffered();
+    offscreen();
     agl();
     printf("%s\n", fails ? "FAILED" : "passed");
     return fails ? 1 : 0;

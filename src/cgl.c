@@ -52,6 +52,10 @@ void mglSetReportedVersion(GLMContext ctx, int major, int minor);
 void *CppCreateMGLRendererHeadless(void *glm_ctx);
 void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels);
 void glFinish(void);
+void glGetIntegerv(GLenum pname, GLint *data);
+void glBindBuffer(GLenum target, GLuint buffer);
+void glPixelStorei(GLenum pname, GLint param);
+void glReadBuffer(GLenum mode);
 
 void mglCGLWatchViews(void);
 bool mglCGLAttachWindow(GLMContext glm, int window_number, void **view);
@@ -61,6 +65,24 @@ void mglCGLDeviceInfo(uint64_t *registry_id, uint64_t *memory);
 
 #define MGL_BGRA                        0x80E1
 #define MGL_UNSIGNED_INT_8_8_8_8_REV    0x8367
+#define MGL_FRONT                       0x0404
+#define MGL_BACK                        0x0405
+#define MGL_READ_BUFFER                 0x0C02
+#define MGL_PACK_SWAP_BYTES             0x0D00
+#define MGL_PACK_LSB_FIRST              0x0D01
+#define MGL_PACK_ROW_LENGTH             0x0D02
+#define MGL_PACK_SKIP_ROWS              0x0D03
+#define MGL_PACK_SKIP_PIXELS            0x0D04
+#define MGL_PACK_ALIGNMENT              0x0D05
+#define MGL_PACK_SKIP_IMAGES            0x806B
+#define MGL_PACK_IMAGE_HEIGHT           0x806C
+#define MGL_PIXEL_PACK_BUFFER           0x88EB
+#define MGL_PIXEL_PACK_BUFFER_BINDING   0x88ED
+#define MGL_READ_FRAMEBUFFER            0x8CA8
+#define MGL_READ_FRAMEBUFFER_BINDING    0x8CAA
+
+void glBindFramebuffer(GLenum target, GLuint framebuffer);
+#define mglBindFramebuffer glBindFramebuffer
 #define MGL_DEPTH_COMPONENT             0x1902
 #define MGL_FLOAT                       0x1406
 #define MGL_STENCIL_INDEX8              0x8D48
@@ -365,17 +387,60 @@ CGLContextObj CGLGetCurrentContext(void)
     return current;
 }
 
+// The frame a swap shows -- BACK, or the one buffer of a single-buffered
+// context -- into the CGLSetOffScreen memory. The read goes by the window and
+// neutral pack state, and every piece of the application's state it touches
+// is put back; nothing it does raises a GL error.
+static void copyOffScreen(CGLContextObj ctx)
+{
+    static const GLenum pack[] = {
+        MGL_PACK_SWAP_BYTES, MGL_PACK_LSB_FIRST, MGL_PACK_ROW_LENGTH, MGL_PACK_SKIP_ROWS,
+        MGL_PACK_SKIP_PIXELS, MGL_PACK_IMAGE_HEIGHT, MGL_PACK_SKIP_IMAGES
+    };
+    GLint saved[sizeof pack / sizeof pack[0]], align = 4, read_fbo = 0, pbo = 0, read_buffer = 0;
+    GLsizei w = ctx->off_width, h = ctx->off_height;
+
+    if (w <= 0 || h <= 0)
+        return;
+
+    glGetIntegerv(MGL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+    glGetIntegerv(MGL_PIXEL_PACK_BUFFER_BINDING, &pbo);
+    glGetIntegerv(MGL_PACK_ALIGNMENT, &align);
+    for (unsigned i = 0; i < sizeof pack / sizeof pack[0]; i++)
+        glGetIntegerv(pack[i], &saved[i]);
+
+    mglBindFramebuffer(MGL_READ_FRAMEBUFFER, 0);
+    glGetIntegerv(MGL_READ_BUFFER, &read_buffer);
+    glBindBuffer(MGL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(MGL_PACK_ALIGNMENT, 4);
+    for (unsigned i = 0; i < sizeof pack / sizeof pack[0]; i++)
+        glPixelStorei(pack[i], 0);
+    glReadBuffer(ctx->pix && ctx->pix->double_buffer ? MGL_BACK : MGL_FRONT);
+
+    for (GLsizei y = 0; y < h; y++)
+        glReadPixels(0, h - 1 - y, w, 1, MGL_BGRA, MGL_UNSIGNED_INT_8_8_8_8_REV,
+                     (char *)ctx->off_base + (size_t)y * ctx->off_rowbytes);
+
+    glReadBuffer((GLenum)read_buffer);
+    for (unsigned i = 0; i < sizeof pack / sizeof pack[0]; i++)
+        glPixelStorei(pack[i], saved[i]);
+    glPixelStorei(MGL_PACK_ALIGNMENT, align);
+    glBindBuffer(MGL_PIXEL_PACK_BUFFER, (GLuint)pbo);
+    mglBindFramebuffer(MGL_READ_FRAMEBUFFER, (GLuint)read_fbo);
+}
+
 CGLError CGLFlushDrawable(CGLContextObj ctx)
 {
     if (ctx == NULL)
         return kCGLBadContext;
 
-    // offscreen, the frame goes to the application's memory, bottom row last
+    // offscreen, the frame goes to the application's memory, bottom row last,
+    // and on a double-buffered context the flush is a swap
     if (ctx->off_base && ctx->glm == MGLgetCurrentContext())
     {
-        for (GLsizei y = 0; y < ctx->off_height; y++)
-            glReadPixels(0, ctx->off_height - 1 - y, ctx->off_width, 1, MGL_BGRA, MGL_UNSIGNED_INT_8_8_8_8_REV,
-                         (char *)ctx->off_base + (size_t)y * ctx->off_rowbytes);
+        copyOffScreen(ctx);
+        if (ctx->pix && ctx->pix->double_buffer)
+            MGLswapBuffers(ctx->glm);
         return kCGLNoError;
     }
 

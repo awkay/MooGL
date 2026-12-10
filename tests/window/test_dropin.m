@@ -152,6 +152,10 @@ int main(void)
             [ctx3 makeCurrentContext];
             glClearColor(0, 0, 1, 1);
             glClear(GL_COLOR_BUFFER_BIT);
+            // a pass that writes no colour leaves the one buffer the one shown
+            glDrawBuffer(GL_NONE);
+            glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+            glDrawBuffer(GL_FRONT);
             glFlush();
 
             // a first run may spend seconds building shaders, so this counts from the last frame

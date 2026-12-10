@@ -27,6 +27,7 @@
 
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 
 /* ---------- helpers ---------- */
 
@@ -782,5 +783,849 @@ GPU_TEST(ssbo, size_one_inner_array_is_not_unsized)
     glGetProgramResourceiv(prog, GL_BUFFER_VARIABLE,
                            glGetProgramResourceIndex(prog, GL_BUFFER_VARIABLE, "d[0]"), 1, &prop, 1, NULL, &size);
     CHECK_EQ_INT(size, 0);
+    glDeleteProgram(prog);
+}
+
+/* ---------- streamed writes beside storage ranges ---------- */
+
+// Storage blocks count as GPU writes, since whether a shader writes one is
+// not known: a CPU read of their bytes waits for the work, a read or write
+// of the bytes beside them does not.
+
+#define SW 32
+#define SH 32
+
+static GLuint busyStat(GLenum which)
+{
+    GLuint v = 0;
+
+    MGLget(NULL, which, &v);
+    return v;
+}
+
+static void busyPixel(const MGLTestTarget *t, int x, int y, unsigned char out[4])
+{
+    unsigned char *px = mgl_read_rgba8(t);
+
+    memset(out, 0, 4);
+    if (px)
+        mgl_pixel_at(px, t, x, y, out);
+    free(px);
+}
+
+// The first write after a draw starts the buffer's busy ranges with the
+// whole buffer busy until that draw is done; after glFinish they are exact.
+static void primeTracking(GLenum target)
+{
+    static const unsigned char junk[16] = { 0 };
+    GLuint staged = busyStat(MGL_STAT_STAGED_BUFFER_WRITES);
+
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBufferSubData(target, (1 << 20) - 16, 16, junk);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_STAGED_BUFFER_WRITES), staged + 1);
+    glFinish();
+}
+
+static const char *BUSY_VS =
+    "#version 460 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+
+// writes [lo, lo + size) and checks it was staged or written directly
+#define BUSY_WRITE(target, lo, size, data, want_staged, want_direct)                        \
+    do {                                                                                    \
+        GLuint s0 = busyStat(MGL_STAT_STAGED_BUFFER_WRITES);                               \
+        GLuint d0 = busyStat(MGL_STAT_DIRECT_BUFFER_WRITES);                               \
+        glBufferSubData(target, lo, size, data);                                            \
+        CHECK_MSG(busyStat(MGL_STAT_STAGED_BUFFER_WRITES) - s0 == (want_staged) &&          \
+                  busyStat(MGL_STAT_DIRECT_BUFFER_WRITES) - d0 == (want_direct),            \
+                  "write [%d, %d): staged +%u direct +%u, want +%d +%d", (int)(lo),        \
+                  (int)((lo) + (size)), busyStat(MGL_STAT_STAGED_BUFFER_WRITES) - s0,       \
+                  busyStat(MGL_STAT_DIRECT_BUFFER_WRITES) - d0, (want_staged), (want_direct)); \
+    } while (0)
+
+static const char *BUSY_FS_SSBO =
+    "#version 460 core\n"
+    "layout(std430, binding = 0) readonly buffer B { vec4 colour; };\n"
+    "layout(location = 0) out vec4 frag;\n"
+    "void main() { frag = colour; }\n";
+
+static const char *BUSY_CS_WRITE4 =
+    "#version 460 core\n"
+    "layout(local_size_x = 1) in;\n"
+    "layout(std430, binding = 0) buffer B { uint v[4]; };\n"
+    "void main() { for (uint i = 0u; i < 4u; i++) v[i] = 0x44332211u + i * 0x01010101u; }\n";
+
+#define SSBO_IS(c, r, g, b) ((c)[0] / 128 == (r) && (c)[1] / 128 == (g) && (c)[2] / 128 == (b))
+
+// a storage offset that is a multiple of the binding alignment
+static GLintptr storageOffset(void)
+{
+    GLint align = 16;
+
+    glGetIntegerv(GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &align);
+    if (align < 16)
+        align = 16;
+    return ((4096 + align - 1) / align) * align;
+}
+
+// a 1 MiB storage buffer, a draw target, and a quad to prime the tracking with
+typedef struct {
+    MGLTestTarget t;
+    GLuint vao, vbo, buf, draw;
+} BusySetup;
+
+static int busySetup(BusySetup *b, const char *fs)
+{
+    char log[1024];
+
+    memset(b, 0, sizeof *b);
+    if (!mgl_target_create(&b->t, SW, SH, GL_RGBA8, 0))
+        return 0;
+    b->draw = mgl_build_program(BUSY_VS, fs, log, sizeof log);
+    CHECK_MSG(b->draw, "%s", log);
+    b->vao = mgl_fullscreen_quad(&b->vbo);
+    glGenBuffers(1, &b->buf);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, b->buf);
+    glBufferStorage(GL_SHADER_STORAGE_BUFFER, 1 << 20, NULL, GL_DYNAMIC_STORAGE_BIT);
+    mgl_target_bind(&b->t);
+    glBindVertexArray(b->vao);
+    glUseProgram(b->draw);
+    return b->draw != 0;
+}
+
+static void busyTeardown(BusySetup *b)
+{
+    glDeleteProgram(b->draw);
+    glDeleteBuffers(1, &b->buf);
+    glDeleteVertexArrays(1, &b->vao);
+    glDeleteBuffers(1, &b->vbo);
+    mgl_target_destroy(&b->t);
+}
+
+GPU_TEST(ssbo, a_storage_range_a_draw_still_reads_is_written_after_it)
+{
+    static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 0 }, one = 1.0f;
+    static const float junk[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+    BusySetup b;
+    GLintptr R = storageOffset();
+    unsigned char c[4];
+    float back[4];
+
+    if (!busySetup(&b, BUSY_FS_SSBO)) SKIP("no target");
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, R, sizeof red, red);
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, b.buf, R, 16);
+    primeTracking(GL_SHADER_STORAGE_BUFFER);
+
+    GLuint waits = busyStat(MGL_STAT_GPU_WAITS);
+
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glViewport(0, 0, SW / 2, SH);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    BUSY_WRITE(GL_SHADER_STORAGE_BUFFER, R, 16, green, 1, 0);
+    BUSY_WRITE(GL_SHADER_STORAGE_BUFFER, R + 16, 16, junk, 0, 1);
+    BUSY_WRITE(GL_SHADER_STORAGE_BUFFER, R - 16, 16, junk, 0, 1);
+    BUSY_WRITE(GL_SHADER_STORAGE_BUFFER, R + 12, 4, &one, 1, 0);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - waits, 0);
+
+    glViewport(SW / 2, 0, SW / 2, SH);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    // the storage range is a pending GPU write; the bytes after it are not
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, R + 16, sizeof back, back);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - waits, 0);
+    CHECK(memcmp(back, junk, sizeof back) == 0);
+
+    busyPixel(&b.t, SW / 4, SH / 2, c);
+    CHECK_MSG(SSBO_IS(c, 1, 0, 0), "first draw gave %d,%d,%d, want red", c[0], c[1], c[2]);
+    busyPixel(&b.t, 3 * SW / 4, SH / 2, c);
+    CHECK_MSG(SSBO_IS(c, 0, 1, 0) && c[3] > 250, "second draw gave %d,%d,%d,%d, want green", c[0], c[1], c[2], c[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    busyTeardown(&b);
+}
+
+GPU_TEST(ssbo, a_read_of_bytes_a_dispatch_writes_waits_for_it)
+{
+    unsigned char old[32];
+    GLuint got[4], want[4];
+    unsigned char after[16];
+    char log[2048] = "";
+    BusySetup b;
+    GLintptr R = storageOffset();
+    GLuint cs;
+
+    if (!busySetup(&b, BUSY_FS_SSBO)) SKIP("no target");
+    cs = mgl_build_compute_program(BUSY_CS_WRITE4, log, sizeof log);
+    CHECK_MSG(cs, "%s", log);
+    for (int i = 0; i < 32; i++)
+        old[i] = (unsigned char)(0xA0 + i);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, R, sizeof old, old);
+    // read by the priming draw, so the buffer has its Metal storage
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, b.buf, R, 16);
+    primeTracking(GL_SHADER_STORAGE_BUFFER);
+
+    glUseProgram(cs);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+
+    GLuint waits = busyStat(MGL_STAT_GPU_WAITS);
+
+    // the bytes after the dispatch's range: no wait, the old bytes
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, R + 16, sizeof after, after);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - waits, 0);
+    CHECK(memcmp(after, old + 16, sizeof after) == 0);
+
+    // the dispatch's bytes: waits, and reads what it wrote
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, R, sizeof got, got);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - waits, 1);
+    for (int i = 0; i < 4; i++)
+        want[i] = 0x44332211u + (GLuint)i * 0x01010101u;
+    CHECK_MSG(memcmp(got, want, sizeof got) == 0, "read %08x %08x %08x %08x", got[0], got[1], got[2], got[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(cs);
+    busyTeardown(&b);
+}
+
+GPU_TEST(ssbo, an_unaligned_write_next_to_a_dispatch_write_waits)
+{
+    static const unsigned char mine[2] = { 0xC1, 0xC2 };
+    unsigned char back[4];
+    char log[2048] = "";
+    BusySetup b;
+    GLintptr R = storageOffset();
+    GLuint cs;
+
+    if (!busySetup(&b, BUSY_FS_SSBO)) SKIP("no target");
+    cs = mgl_build_compute_program(BUSY_CS_WRITE4, log, sizeof log);
+    CHECK_MSG(cs, "%s", log);
+    // read by the priming draw, so the buffer has its Metal storage
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, b.buf, R, 16);
+    primeTracking(GL_SHADER_STORAGE_BUFFER);
+
+    glUseProgram(cs);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+
+    // its word's other bytes are the dispatch's, not yet known to the CPU
+    GLuint waits = busyStat(MGL_STAT_GPU_WAITS);
+
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, R + 1, sizeof mine, mine);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - waits, 1);
+
+    glFinish();
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, R, sizeof back, back);
+    CHECK_MSG(back[0] == 0x11 && back[1] == 0xC1 && back[2] == 0xC2 && back[3] == 0x44,
+              "word reads %02x %02x %02x %02x, want 11 c1 c2 44", back[0], back[1], back[2], back[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(cs);
+    busyTeardown(&b);
+}
+
+// GPU writes recorded before the busy ranges began were not recorded, so a
+// buffer the GPU may have written counts as written whole until then.
+GPU_TEST(ssbo, a_read_of_bytes_written_before_tracking_began_waits)
+{
+    static const unsigned char junk[16] = { 0 };
+    unsigned char old[16];
+    GLuint got[4], want[4];
+    char log[2048] = "";
+    BusySetup b;
+    GLintptr R = storageOffset();
+    GLuint cs;
+
+    if (!busySetup(&b, BUSY_FS_SSBO)) SKIP("no target");
+    cs = mgl_build_compute_program(BUSY_CS_WRITE4, log, sizeof log);
+    CHECK_MSG(cs, "%s", log);
+    memset(old, 0xEE, sizeof old);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, R, sizeof old, old);
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, b.buf, R, 16);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFinish();
+
+    glUseProgram(cs);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+
+    // starts the busy ranges while the dispatch is pending
+    GLuint staged = busyStat(MGL_STAT_STAGED_BUFFER_WRITES);
+
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, (1 << 20) - 16, sizeof junk, junk);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_STAGED_BUFFER_WRITES) - staged, 1);
+
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, R, sizeof got, got);
+    for (int i = 0; i < 4; i++)
+        want[i] = 0x44332211u + (GLuint)i * 0x01010101u;
+    CHECK_MSG(memcmp(got, want, sizeof got) == 0, "read %08x %08x %08x %08x", got[0], got[1], got[2], got[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(cs);
+    busyTeardown(&b);
+}
+
+// Shader writes other than storage ranges are recorded too: a read of the
+// bytes a pending dispatch or draw writes through an atomic counter, an
+// image unit or transform feedback waits for it and sees what it wrote.
+// Each lands well away from the storage range bound at R, so only its own
+// record can cover it.
+static void dispatchThenRead(BusySetup *b, GLuint cs, GLintptr at, GLuint want, const char *what)
+{
+    GLuint got = 0, waits;
+
+    glUseProgram(cs);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    waits = busyStat(MGL_STAT_GPU_WAITS);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, at, sizeof got, &got);
+    CHECK_MSG(busyStat(MGL_STAT_GPU_WAITS) - waits == 1, "%s: the read did not wait", what);
+    CHECK_MSG(got == want, "%s: read %08x, want %08x", what, got, want);
+    (void)b;
+}
+
+GPU_TEST(ssbo, reads_of_bytes_an_atomic_counter_or_image_unit_writes_wait)
+{
+    static const char *CS_ATOMIC =
+        "#version 460 core\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(binding = 0, offset = 0) uniform atomic_uint c;\n"
+        "void main() { atomicCounterIncrement(c); }\n";
+    static const char *CS_IMAGE =
+        "#version 460 core\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(binding = 0, r32ui) writeonly uniform uimageBuffer img;\n"
+        "void main() { imageStore(img, 0, uvec4(0xABCD1234u)); }\n";
+    char log[2048] = "";
+    BusySetup b;
+    GLintptr R = storageOffset(), A = R + 1024, I = R + 4096;
+    GLuint ca, ci, tex, five = 5, zero = 0;
+    GLint tbo_align = 16;
+
+    if (!busySetup(&b, BUSY_FS_SSBO)) SKIP("no target");
+    ca = mgl_build_compute_program(CS_ATOMIC, log, sizeof log);
+    CHECK_MSG(ca, "%s", log);
+    ci = mgl_build_compute_program(CS_IMAGE, log, sizeof log);
+    CHECK_MSG(ci, "%s", log);
+    glGetIntegerv(GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT, &tbo_align);
+    CHECK(I % tbo_align == 0);
+
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, A, sizeof five, &five);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, I, sizeof zero, &zero);
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, b.buf, R, 16);
+    glBindBufferRange(GL_ATOMIC_COUNTER_BUFFER, 0, b.buf, A, 4);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glTexBufferRange(GL_TEXTURE_BUFFER, GL_R32UI, b.buf, I, 16);
+    glBindTexture(GL_TEXTURE_BUFFER, 0);
+    glBindImageTexture(0, tex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32UI);
+    primeTracking(GL_SHADER_STORAGE_BUFFER);
+
+    dispatchThenRead(&b, ca, A, 6, "atomic counter");
+    dispatchThenRead(&b, ci, I, 0xABCD1234u, "image unit");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32UI);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(ca);
+    glDeleteProgram(ci);
+    busyTeardown(&b);
+}
+
+GPU_TEST(ssbo, a_read_of_bytes_transform_feedback_writes_waits)
+{
+    static const char *VS_TF =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "out vec4 rec;\n"
+        "void main() { rec = vec4(float(gl_VertexID) + 1.0); gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char *const varyings[1] = { "rec" };
+    char log[2048] = "";
+    BusySetup b;
+    GLintptr R = storageOffset(), T = R + 2048;
+    GLuint vs, fs, tf, waits;
+    GLint ok = 0;
+    float got[4];
+
+    if (!busySetup(&b, BUSY_FS_SSBO)) SKIP("no target");
+    vs = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(vs, 1, &VS_TF, NULL);
+    glCompileShader(vs);
+    fs = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(fs, 1, &BUSY_FS_SSBO, NULL);
+    glCompileShader(fs);
+    tf = glCreateProgram();
+    glAttachShader(tf, vs);
+    glAttachShader(tf, fs);
+    glTransformFeedbackVaryings(tf, 1, varyings, GL_INTERLEAVED_ATTRIBS);
+    glLinkProgram(tf);
+    glGetProgramiv(tf, GL_LINK_STATUS, &ok);
+    glGetProgramInfoLog(tf, sizeof log, NULL, log);
+    CHECK_MSG(ok, "%s", log);
+
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, b.buf, R, 16);
+    primeTracking(GL_SHADER_STORAGE_BUFFER);
+
+    glUseProgram(tf);
+    glBindBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, b.buf, T, 6 * 16);
+    glBeginTransformFeedback(GL_TRIANGLES);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glEndTransformFeedback();
+
+    waits = busyStat(MGL_STAT_GPU_WAITS);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, T + 16, sizeof got, got);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - waits, 1);
+    CHECK_MSG(got[0] == 2.0f && got[3] == 2.0f, "vertex 1 recorded %g %g, want 2 2", got[0], got[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+    glDeleteProgram(tf);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    busyTeardown(&b);
+}
+
+// The command of an indirect dispatch is read when the dispatch runs: a
+// write into it before then is ordered after the dispatch.
+GPU_TEST(ssbo, a_dispatch_command_is_written_after_the_dispatch_reads_it)
+{
+    static const char *CS_COUNT =
+        "#version 460 core\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(std430, binding = 0) buffer B { uint n; };\n"
+        "void main() { atomicAdd(n, 1u); }\n";
+    static const GLuint one[3] = { 1, 1, 1 }, four[3] = { 4, 1, 1 }, zero[4] = { 0 };
+    char log[2048] = "";
+    BusySetup b;
+    GLintptr R = storageOffset(), D = R + 1024;
+    GLuint cs, n = 0;
+
+    if (!busySetup(&b, BUSY_FS_SSBO)) SKIP("no target");
+    cs = mgl_build_compute_program(CS_COUNT, log, sizeof log);
+    CHECK_MSG(cs, "%s", log);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, R, sizeof zero, zero);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, D, sizeof one, one);
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, b.buf, R, 16);
+    glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, b.buf);
+    primeTracking(GL_SHADER_STORAGE_BUFFER);
+
+    glUseProgram(cs);
+    glDispatchComputeIndirect(D);
+    BUSY_WRITE(GL_DISPATCH_INDIRECT_BUFFER, D, sizeof four, four, 1, 0);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, R, sizeof n, &n);
+    CHECK_MSG(n == 1, "the dispatch ran %u groups, want 1", n);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, 0);
+    glDeleteProgram(cs);
+    busyTeardown(&b);
+}
+
+// glBufferData(NULL) on a buffer that stays bound as storage gives it a new
+// data store, but the dispatches after it still write that store: a read
+// after the barrier sees what each one wrote (§7.13.2).
+GPU_TEST(ssbo, a_read_after_an_orphan_of_a_bound_buffer_sees_the_dispatch)
+{
+    static const char *CS_FILL =
+        "#version 460 core\n"
+        "layout(local_size_x = 64) in;\n"
+        "layout(std430, binding = 0) buffer B { uint v[]; };\n"
+        "uniform uint frame;\n"
+        "void main() { v[gl_GlobalInvocationID.x] = frame * 1000u + gl_GlobalInvocationID.x; }\n";
+    enum { N = 256 };
+    char log[2048] = "";
+    GLuint cs = mgl_build_compute_program(CS_FILL, log, sizeof log), buf = 0;
+    GLuint got[N];
+    GLint loc;
+
+    CHECK_MSG(cs, "%s", log);
+    if (!cs)
+        return;
+    loc = glGetUniformLocation(cs, "frame");
+
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    glUseProgram(cs);
+    for (GLuint frame = 1; frame <= 4; frame++)
+    {
+        glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof got, NULL, GL_DYNAMIC_READ);
+        glUniform1ui(loc, frame);
+        glDispatchCompute(N / 64, 1, 1);
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+        memset(got, 0, sizeof got);
+        glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof got, got);
+        CHECK_MSG(got[0] == frame * 1000u && got[N - 1] == frame * 1000u + N - 1,
+                  "frame %u read %u .. %u", frame, got[0], got[N - 1]);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(cs);
+}
+
+// The block's binding changed between draws in one pass with nothing else
+// changed: each draw reads the buffer at the binding point the block has then
+// (§7.6.2 / §7.8: the binding is program state used by the next draw). Both
+// buffers are drawn from, and their uploads consumed, before the switches, so
+// no pending upload can make the binder run: the remap alone must. A
+// storage buffer is always bound as a Metal buffer; both sizes are run anyway.
+GPU_TEST(ssbo, a_block_binding_change_between_draws_reaches_the_next_draw)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "layout(std430, binding = 0) buffer Colour { vec4 colour; };\n"
+        "layout(location = 0) out vec4 o;\n"
+        "void main() { o = colour; }\n";
+    static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 };
+    static const GLsizeiptr sizes[2] = { 16, 65536 };
+    // binding point of each column's draw: green, red, green
+    static const GLuint col_binding[3] = { 1, 0, 1 };
+    char log[1024];
+    MGLTestTarget t;
+    GLuint prog, vao, vbo, bufs[2], blk;
+    unsigned char *px, c[4];
+
+    if (!mgl_target_create(&t, 24, 16, GL_RGBA8, 0)) { CHECK(0); return; }
+    prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(prog, "%s", log);
+    if (!prog) { mgl_target_destroy(&t); return; }
+    blk = glGetProgramResourceIndex(prog, GL_SHADER_STORAGE_BLOCK, "Colour");
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(prog);
+
+    // per size: all three draws in one pass, then with a glFlush before the last
+    for (int run = 0; run < 4; run++)
+    {
+        GLsizeiptr size = sizes[run >> 1];
+        int flush = run & 1;
+
+        glGenBuffers(2, bufs);
+        for (int i = 0; i < 2; i++)
+        {
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, bufs[i]);
+            glBufferData(GL_SHADER_STORAGE_BUFFER, size, NULL, GL_STATIC_DRAW);
+            glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16, i ? green : red);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, (GLuint)i, bufs[i]);
+        }
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        // read both buffers once, so neither has an upload left to send
+        glViewport(0, 0, 24, 16);
+        glShaderStorageBlockBinding(prog, blk, 0);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glShaderStorageBlockBinding(prog, blk, 1);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glFinish();
+
+        for (int col = 0; col < 3; col++)
+        {
+            glShaderStorageBlockBinding(prog, blk, col_binding[col]);
+            if (flush && col == 2)
+                glFlush();
+            glViewport(col * 8, 0, 8, 16);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        }
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+        px = mgl_read_rgba8(&t);
+        CHECK(px != NULL);
+        for (int col = 0; px && col < 3; col++)
+        {
+            int want_green = col_binding[col] == 1;
+
+            mgl_pixel_at(px, &t, col * 8 + 4, 8, c);
+            CHECK_MSG(want_green ? (c[1] > 250 && c[0] < 5) : (c[0] > 250 && c[1] < 5),
+                      "%ld bytes, flush %d: draw %d read %d,%d,%d, want %s (binding %u)",
+                      (long)size, flush, col, c[0], c[1], c[2], want_green ? "green" : "red",
+                      col_binding[col]);
+        }
+        free(px);
+
+        for (int i = 0; i < 2; i++)
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, (GLuint)i, 0);
+        glDeleteBuffers(2, bufs);
+    }
+
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+/* glBufferSubData and glCopyBufferSubData into a storage buffer after a
+   dispatch that wrote it, or a draw, a clear or a fence, with the encoder
+   still open: they land after that work and leave the rest of it alone. */
+GPU_TEST(ssbo, buffer_writes_after_work_left_open)
+{
+    int how = mgl_open_work_child("ssbo.buffer_writes_after_work_left_open");
+    static const GLuint mark[4] = { 0xAAAAAAAAu, 0xAAAAAAABu, 0xAAAAAAACu, 0xAAAAAAADu };
+    static const GLuint from[4] = { 100, 101, 102, 103 };
+    MGLTestTarget t;
+    GLuint got[16], src;
+    GLint ssbo = 0;
+
+    if (how < 0)
+        return;
+
+    CHECK(mgl_target_create(&t, 8, 8, GL_RGBA8, 0));
+    glGenBuffers(1, &src);
+    glBindBuffer(GL_COPY_READ_BUFFER, src);
+    glBufferData(GL_COPY_READ_BUFFER, sizeof from, from, GL_STATIC_DRAW);
+    mgl_drain_errors();
+
+    mgl_leave_open((MGLOpenWork)how);
+    glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING, 7, &ssbo);
+    CHECK(ssbo != 0);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, (GLuint)ssbo);
+    glBufferSubData(GL_COPY_WRITE_BUFFER, 16, sizeof mark, mark);
+    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 32, sizeof from);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    memset(got, 0xEE, sizeof got);
+    glGetBufferSubData(GL_COPY_WRITE_BUFFER, 0, sizeof got, got);
+    for (GLuint i = 0; i < 16; i++)
+    {
+        GLuint want = i >= 4 && i < 8 ? mark[i - 4] : i >= 8 && i < 12 ? from[i - 8]
+                    : how == MGL_OPEN_COMPUTE ? i + 1 : 0;
+
+        CHECK_MSG(got[i] == want, "after %s, element %u is 0x%x, want 0x%x",
+                  mgl_open_work_names[how], i, got[i], want);
+    }
+
+    glBindBuffer(GL_COPY_READ_BUFFER, 0);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+    glDeleteBuffers(1, &src);
+    mgl_target_destroy(&t);
+}
+
+/* ---------- a storage block with nothing (or too little) bound ---------- */
+
+// GL 4.6 §7.8: a storage block whose binding point is empty, or too small,
+// gives undefined results (§6.4), not an error, and the draw or dispatch still
+// runs. The unsized array of an empty binding has length 0 here.
+static const char *UNBOUND_SSBO_VS =
+    "#version 460 core\n"
+    "layout(location = 0) in vec2 p;\n"
+    "layout(std430, binding = 6) buffer Far { vec4 w[4096]; } far;\n"
+    "void main() { gl_Position = vec4(p, 0.0, 1.0) + 0.0 * far.w[gl_VertexID & 4095]; }\n";
+static const char *UNBOUND_SSBO_FS =
+    "#version 460 core\n"
+    "layout(std430, binding = 4) buffer Near { vec4 head; vec4 data[]; } near;\n"
+    "out vec4 o;\n"
+    "void main() {\n"
+    "    if (gl_FragCoord.x < 0.0) near.data[0] = vec4(1.0);\n"
+    "    o = vec4(0.0, near.data.length() == 0 ? 1.0 : 0.5, 0.0, 1.0) + 0.0 * near.head;\n"
+    "}\n";
+
+GPU_TEST(ssbo, a_draw_whose_storage_blocks_have_nothing_bound_still_draws)
+{
+    static const unsigned char green[4] = { 0, 255, 0, 255 };
+    char log[2048] = "", why[512];
+    GLuint prog = mgl_build_program(UNBOUND_SSBO_VS, UNBOUND_SSBO_FS, log, sizeof log);
+
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, 0);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, 0);
+    CHECK_MSG(mgl_draw_three_ways(prog, green, why, sizeof why) == 0, "unbound blocks: %s", why);
+    glDeleteProgram(prog);
+}
+
+GPU_TEST(ssbo, a_draw_whose_storage_blocks_have_too_small_buffers_still_draws)
+{
+    static const unsigned char green[4] = { 0, 255, 0, 255 };
+    char log[2048] = "", why[512];
+    GLuint prog = mgl_build_program(UNBOUND_SSBO_VS, UNBOUND_SSBO_FS, log, sizeof log);
+    GLuint b[2];
+
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    // the fragment block gets exactly its head and no array; the vertex
+    // block (64 KiB) gets 16 bytes at the end of a 128 KiB buffer
+    glGenBuffers(2, b);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, b[0]);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 16, NULL, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, b[1]);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 128 * 1024, NULL, GL_DYNAMIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, b[0]);
+    glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 6, b[1], 128 * 1024 - 256, 16);
+    CHECK_MSG(mgl_draw_three_ways(prog, green, why, sizeof why) == 0, "small buffers: %s", why);
+    glDeleteBuffers(2, b);
+    glDeleteProgram(prog);
+}
+
+// A block whose buffer ends before the block does (GL 4.6 6.4: reads past it
+// are undefined, writes past it discarded) is drawn with a stand-in of the
+// block's size holding the bytes there are; a write into those bytes still
+// reaches the buffer. Run under Metal validation by
+// framebuffer.framebuffer_paths_pass_metal_validation.
+static const char *SHORT_WRITE_FS =
+    "#version 460 core\n"
+    "layout(std430, binding = 3) buffer W { uint head; uint pad[3]; uint big[4096]; } w;\n"
+    "out vec4 o;\n"
+    "void main() {\n"
+    "    w.head = 42u;\n"
+    "    if (gl_FragCoord.x < 0.0) w.big[4000] = 1u;\n"
+    "    o = vec4(0.0, 1.0, 0.0, 1.0) + 0.0 * float(w.big[gl_PrimitiveID & 4095]);\n"
+    "}\n";
+
+GPU_TEST(ssbo, a_draw_writing_a_storage_block_too_big_for_its_buffer_lands_the_bytes_there_are)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const GLuint fill[4] = { 9, 9, 9, 9 };
+    char log[2048] = "";
+    GLuint prog = mgl_build_program(vs, SHORT_WRITE_FS, log, sizeof log);
+    GLuint buf, vao, vbo, got[4] = { 0 };
+    MGLTestTarget t;
+    unsigned char *px, c[4];
+
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    if (!prog || !mgl_target_create(&t, 8, 8, GL_RGBA8, 0)) return;
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof fill, fill, GL_DYNAMIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, buf);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glViewport(0, 0, 8, 8);
+    glUseProgram(prog);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    px = mgl_read_rgba8(&t);
+    mgl_pixel_at(px, &t, 4, 4, c);
+    free(px);
+    CHECK_MSG(c[1] > 250 && c[0] < 5, "drew %d %d %d", c[0], c[1], c[2]);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof got, got);
+    CHECK_MSG(got[0] == 42, "the in-range write read back %u, want 42", got[0]);
+    CHECK_MSG(got[1] == 9 && got[3] == 9, "the bytes it did not write read %u %u, want 9", got[1], got[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+GPU_TEST(ssbo, a_dispatch_whose_storage_block_is_too_big_for_its_buffer_runs_and_lands_the_bytes_there_are)
+{
+    static const char *cs =
+        "#version 460 core\n"
+        "layout(local_size_x = 4) in;\n"
+        "layout(std430, binding = 0) buffer Out { uint got[]; };\n"
+        "layout(std430, binding = 5) buffer Short { uint head; uint pad[3]; uint big[4096]; } s;\n"
+        "void main() {\n"
+        "    uint i = gl_GlobalInvocationID.x;\n"
+        "    if (i == 0u) s.head = 42u;\n"
+        "    if (i == 1000u) s.big[4000] = 1u;\n"
+        "    got[i] = 7u + 0u * s.big[i * 1000u];\n"
+        "}\n";
+    static const GLuint fill[4] = { 9, 9, 9, 9 };
+    char log[2048] = "";
+    GLuint prog = mgl_build_compute_program(cs, log, sizeof log);
+    GLuint b[2], zero[4] = { 0 }, got[4] = { 0 }, back[4] = { 0 };
+
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    glGenBuffers(2, b);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, b[0]);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof zero, zero, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, b[1]);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof fill, fill, GL_DYNAMIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, b[0]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, b[1]);
+    run_compute(prog, 1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, b[0]);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof got, got);
+    for (int i = 0; i < 4; i++)
+        CHECK_MSG(got[i] == 7, "invocation %d wrote %u, want 7", i, got[i]);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, b[1]);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof back, back);
+    CHECK_MSG(back[0] == 42, "the in-range write read back %u, want 42", back[0]);
+    CHECK_MSG(back[1] == 9 && back[3] == 9, "the bytes it did not write read %u %u, want 9", back[1], back[3]);
+    glDeleteBuffers(2, b);
+    glDeleteProgram(prog);
+}
+
+GPU_TEST(ssbo, a_draw_whose_uniform_block_is_too_big_for_its_buffer_still_draws)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "layout(std140, binding = 7) uniform Far { vec4 head; vec4 w[1000]; } far;\n"
+        "out vec4 vc;\n"
+        "void main() { vc = far.head + 0.0 * far.w[gl_VertexID % 1000]; gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "in vec4 vc;\n"
+        "out vec4 o;\n"
+        "void main() { o = vc; }\n";
+    static const unsigned char green[4] = { 0, 255, 0, 255 };
+    static const float head[4] = { 0, 1, 0, 1 };
+    char log[2048] = "", why[512];
+    GLuint prog = mgl_build_program(vs, fs, log, sizeof log);
+    GLuint buf;
+    GLint align = 256;
+
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &align);
+    // the block's head is the last 16 bytes of the buffer
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_UNIFORM_BUFFER, buf);
+    glBufferData(GL_UNIFORM_BUFFER, 4 * align, NULL, GL_DYNAMIC_DRAW);
+    glBufferSubData(GL_UNIFORM_BUFFER, 3 * align, sizeof head, head);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 7, buf, 3 * align, 16);
+    CHECK_MSG(mgl_draw_three_ways(prog, green, why, sizeof why) == 0, "small uniform buffer: %s", why);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+}
+
+GPU_TEST(ssbo, a_dispatch_with_an_unbound_storage_block_still_runs)
+{
+    static const char *cs =
+        "#version 460 core\n"
+        "layout(local_size_x = 4) in;\n"
+        "layout(std430, binding = 0) buffer Out { uint got[]; };\n"
+        "layout(std430, binding = 5) buffer Missing { uint head; uint rest[]; } missing;\n"
+        "layout(std140, binding = 9) uniform AlsoMissing { uvec4 u; } also;\n"
+        "void main() {\n"
+        "    uint i = gl_GlobalInvocationID.x;\n"
+        "    if (i == 1000u) missing.rest[0] = 1u;\n"
+        "    got[i] = 7u + uint(missing.rest.length()) + 0u * (missing.head + also.u.x);\n"
+        "}\n";
+    char log[2048] = "";
+    GLuint prog = mgl_build_compute_program(cs, log, sizeof log);
+    GLuint out = 0, zero[4] = { 0 }, got[4] = { 0 };
+
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    glGenBuffers(1, &out);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, out);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof zero, zero, GL_DYNAMIC_DRAW);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, out);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, 0);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 9, 0);
+    run_compute(prog, 1, 1, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, out);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof got, got);
+    for (int i = 0; i < 4; i++)
+        CHECK_MSG(got[i] == 7, "invocation %d wrote %u, want 7", i, got[i]);
+    glDeleteBuffers(1, &out);
     glDeleteProgram(prog);
 }

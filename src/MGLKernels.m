@@ -195,6 +195,32 @@ static inline NSUInteger clampThreads(NSUInteger count, NSUInteger max)
     return true;
 }
 
+- (bool) encodeDownsampleDepth: (id<MTLComputeCommandEncoder>) enc
+                          from: (id<MTLTexture>) src
+                         width: (NSUInteger) srcWidth
+                        height: (NSUInteger) srcHeight
+                            to: (id<MTLBuffer>) dst
+                         width: (NSUInteger) width
+                        height: (NSUInteger) height
+                        layers: (NSUInteger) layers
+                       unorm16: (bool) unorm16
+{
+    id<MTLComputePipelineState> pso = [self pipelineNamed: unorm16 ? "downsampleDepth16" : "downsampleDepth"];
+    uint32_t dims[4] = { (uint32_t)width, (uint32_t)height, (uint32_t)srcWidth, (uint32_t)srcHeight };
+
+    if (pso == nil)
+        return false;
+
+    [enc setComputePipelineState: pso];
+    [enc setTexture: src atIndex: 0];
+    [enc setBuffer: dst offset: 0 atIndex: 0];
+    [enc setBytes: dims length: sizeof dims atIndex: 1];
+    [enc dispatchThreads: MTLSizeMake(width, height, layers)
+  threadsPerThreadgroup: MTLSizeMake(clampThreads(width, 8), clampThreads(height, 8), 1)];
+
+    return true;
+}
+
 - (bool) encodeRemapRestartIndex: (id<MTLComputeCommandEncoder>) enc
                           buffer: (id<MTLBuffer>) buf
                           offset: (NSUInteger) offset

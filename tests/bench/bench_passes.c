@@ -1,0 +1,866 @@
+/*
+ * Copyright (C) The MooGL Project
+ *
+ * bench_passes.c
+ * MGL
+ *
+ * Framebuffer switching, compatibility-profile client-array draws with the
+ * fixed-function alpha test, and glMultiDrawElementsIndirect.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "bench.h"
+#include "MGLContext.h"
+
+#define GRID_COLS 40
+#define GRID_ROWS 38
+
+static int check_px(const BenchTarget *t, const BenchGrid *g, int tile, const unsigned char e[4], int tol,
+                    const char *what, char *msg, size_t n)
+{
+    unsigned char got[4];
+    int x, y;
+
+    bench_tile_centre(g, tile, t->w, t->h, &x, &y);
+    bench_read(t, x, y, got);
+    if (!bench_near(got, e, tol))
+    {
+        snprintf(msg, n, "%s: tile %d at (%d,%d) of a %dx%d target is %d,%d,%d,%d, expected %d,%d,%d,%d",
+                 what, tile, x, y, t->w, t->h, got[0], got[1], got[2], got[3], e[0], e[1], e[2], e[3]);
+        return 0;
+    }
+    return 1;
+}
+
+/* =====================================================================
+ * pass_switch: 42 FBO switches per frame over 36 FBOs, a clear on every
+ * third, 10 draws each.
+ * ===================================================================== */
+
+#define PS_FBOS 36
+#define PS_PASSES 42
+#define PS_DRAWS_PER_PASS 10
+
+typedef struct {
+    BenchTarget fbo[PS_FBOS];
+    BenchGrid g;
+    GLuint prog, white;
+    int seq[PS_PASSES];
+    int last_frame;
+} PassSwitch;
+
+// 4 at the game's 1920x1200, then 1024, 512 and 256 square, all colour + depth
+static void ps_size(int i, int *w, int *h)
+{
+    if (i < 4)       { *w = 1920; *h = 1200; }
+    else if (i < 12) { *w = *h = 1024; }
+    else if (i < 24) { *w = *h = 512; }
+    else             { *w = *h = 256; }
+}
+
+// passes 0..35 visit every FBO once, 36..41 go back to six of them
+static void ps_sequence(int seq[PS_PASSES])
+{
+    static const int back[6] = { 6, 12, 18, 24, 30, 0 };
+
+    for (int p = 0; p < PS_PASSES; p++)
+        seq[p] = p < PS_FBOS ? p : back[p - PS_FBOS];
+}
+
+static void *ps_setup(const void *param)
+{
+    PassSwitch *s = calloc(1, sizeof *s);
+    static const unsigned char w[4] = { 255, 255, 255, 255 };
+
+    (void)param;
+    for (int i = 0; i < PS_FBOS; i++)
+    {
+        int fw, fh;
+
+        ps_size(i, &fw, &fh);
+        if (!bench_target(&s->fbo[i], fw, fh, 1)) goto fail;
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    }
+    if (!bench_grid(&s->g, GRID_COLS, GRID_ROWS, 42, 0)) goto fail;
+    if (!(s->prog = bench_program(BENCH_VS, BENCH_FS_TEX_COL, "tex_col"))) goto fail;
+    s->white = bench_solid_texture(16, w);
+    ps_sequence(s->seq);
+
+    glUseProgram(s->prog);
+    glUniform1i(glGetUniformLocation(s->prog, "t0"), 0);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    return s;
+
+fail:
+    free(s);
+    return NULL;
+}
+
+static void ps_frame(void *st, int frame)
+{
+    PassSwitch *s = st;
+
+    s->last_frame = frame;
+    glUseProgram(s->prog);
+    glBindVertexArray(s->g.vao);
+    bench_bind_tex(0, s->white, 0);
+
+    for (int p = 0; p < PS_PASSES; p++)
+    {
+        bench_bind_target(&s->fbo[s->seq[p]]);
+        if (p % 3 == 0)
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        for (int d = 0; d < PS_DRAWS_PER_PASS; d++)
+        {
+            // the tiles move every frame, so a pass that is never cleared still
+            // shows whether this frame's draws landed
+            int tile = (p * PS_DRAWS_PER_PASS + d + frame * 7) % s->g.tiles;
+
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(tile));
+        }
+    }
+}
+
+static int ps_verify(void *st, char *msg, size_t n)
+{
+    PassSwitch *s = st;
+    // the last pass (FBO 0, not cleared then), a cleared small one, an uncleared big one
+    static const int passes[] = { PS_PASSES - 1, 33, 1 };
+
+    glFinish();
+    for (int i = 0; i < 3; i++)
+    {
+        int p = passes[i];
+        int tile = (p * PS_DRAWS_PER_PASS + PS_DRAWS_PER_PASS - 1 + s->last_frame * 7) % s->g.tiles;
+        char what[64];
+
+        snprintf(what, sizeof what, "pass %d (fbo %d)", p, s->seq[p]);
+        if (!check_px(&s->fbo[s->seq[p]], &s->g, tile, s->g.rgba[tile], 1, what, msg, n))
+            return 0;
+    }
+    return 1;
+}
+
+static void ps_teardown(void *st)
+{
+    PassSwitch *s = st;
+
+    bench_grid_free(&s->g);
+    free(s);
+}
+
+const BenchScenario bench_pass_switch = {
+    "pass_switch",
+    "42 FBO switches over 36 colour+depth FBOs (4 at 1920x1200), clear on every third, 10 draws each",
+    ps_setup, ps_frame, ps_verify, ps_teardown, NULL
+};
+
+/* =====================================================================
+ * client_arrays_*: compatibility-profile draws from VAO 0, fixed-function
+ * texturing (GL_MODULATE) and alpha test, half from client memory and half
+ * from a VBO, pointers respecified per draw as a sprite batcher does.
+ * ===================================================================== */
+
+#define CA_DRAWS 100
+#define CA_QUADS_PER_DRAW 8
+#define CA_TEX_POOL 32
+
+typedef struct {
+    int range;
+    BenchTarget t;
+    BenchGrid g;
+    BenchTexPool pool;
+    int pick[CA_DRAWS];
+} ClientArrays;
+
+static void *ca_setup(const void *param)
+{
+    ClientArrays *s = calloc(1, sizeof *s);
+    uint32_t r = 31;
+
+    s->range = param != NULL;
+    if (!bench_target(&s->t, 1920, 1200, 1)) goto fail;
+    // a quarter of the tiles get alpha 64, which the alpha test discards
+    if (!bench_grid(&s->g, GRID_COLS, GRID_ROWS, 77, 4)) goto fail;
+    bench_tex_pool(&s->pool, CA_TEX_POOL, 64, 9);
+    for (int d = 0; d < CA_DRAWS; d++)
+        s->pick[d] = bench_randi(&r, CA_TEX_POOL);
+
+    // the grid's VAO is not used: these draws come from VAO 0
+    glBindVertexArray(0);
+    glUseProgram(0);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glActiveTexture(GL_TEXTURE0);
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, 0.5f);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    glEnableClientState(GL_COLOR_ARRAY);
+    glClearColor(16 / 255.0f, 32 / 255.0f, 48 / 255.0f, 1.0f);
+    return s;
+
+fail:
+    free(s);
+    return NULL;
+}
+
+static void ca_frame(void *st, int frame)
+{
+    ClientArrays *s = st;
+    const size_t stride = sizeof(BenchVertex);
+
+    (void)frame;
+    bench_bind_target(&s->t);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glBindVertexArray(0);
+    glUseProgram(0);
+
+    for (int d = 0; d < CA_DRAWS; d++)
+    {
+        int first = d * CA_QUADS_PER_DRAW;
+        GLsizei count = CA_QUADS_PER_DRAW * 6;
+        GLuint lo = (GLuint)first * 4, hi = (GLuint)(first + CA_QUADS_PER_DRAW) * 4 - 1;
+
+        bench_bind_tex(0, s->pool.tex[s->pick[d]], 2);
+
+        if (d & 1)
+        {
+            // VBO-backed: offsets into the grid's buffers
+            glBindBuffer(GL_ARRAY_BUFFER, s->g.vbo);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->g.ibo);
+            glVertexPointer(2, GL_FLOAT, (GLsizei)stride, (const void *)offsetof(BenchVertex, x));
+            glTexCoordPointer(2, GL_FLOAT, (GLsizei)stride, (const void *)offsetof(BenchVertex, u));
+            glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)stride, (const void *)offsetof(BenchVertex, c));
+            if (s->range)
+                glDrawRangeElements(GL_TRIANGLES, lo, hi, count, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(first));
+            else
+                glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(first));
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        }
+        else
+        {
+            // true client pointers, client-memory indices
+            const BenchVertex *v = s->g.verts;
+
+            glVertexPointer(2, GL_FLOAT, (GLsizei)stride, &v->x);
+            glTexCoordPointer(2, GL_FLOAT, (GLsizei)stride, &v->u);
+            glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)stride, v->c);
+            if (s->range)
+                glDrawRangeElements(GL_TRIANGLES, lo, hi, count, GL_UNSIGNED_SHORT, s->g.idx + first * 6);
+            else
+                glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, s->g.idx + first * 6);
+        }
+    }
+}
+
+static int ca_verify(void *st, char *msg, size_t n)
+{
+    ClientArrays *s = st;
+    static const unsigned char clear[4] = { 16, 32, 48, 255 };
+    int seen_kept[2] = { 0, 0 }, seen_dropped[2] = { 0, 0 };
+
+    glFinish();
+
+    // the first kept and first discarded tile of a client-pointer draw (0) and a VBO draw (1),
+    // from the last draws of the frame
+    for (int d = CA_DRAWS - 1; d >= 0; d--)
+    {
+        int kind = d & 1;
+        const unsigned char *tc = s->pool.rgba[s->pick[d]];
+
+        for (int q = 0; q < CA_QUADS_PER_DRAW; q++)
+        {
+            int tile = d * CA_QUADS_PER_DRAW + q;
+            const unsigned char *vc = s->g.rgba[tile];
+            unsigned char e[4];
+            char what[64];
+
+            snprintf(what, sizeof what, "%s draw %d", kind ? "VBO" : "client-pointer", d);
+
+            if (vc[3] < 128 && !seen_dropped[kind])
+            {
+                if (!check_px(&s->t, &s->g, tile, clear, 1, what, msg, n)) return 0;
+                seen_dropped[kind] = 1;
+            }
+            else if (vc[3] >= 128 && !seen_kept[kind])
+            {
+                e[0] = bench_mul8(tc[0], vc[0]);
+                e[1] = bench_mul8(tc[1], vc[1]);
+                e[2] = bench_mul8(tc[2], vc[2]);
+                e[3] = 255;
+                if (!check_px(&s->t, &s->g, tile, e, 2, what, msg, n)) return 0;
+                seen_kept[kind] = 1;
+            }
+        }
+    }
+    if (!seen_kept[0] || !seen_kept[1] || !seen_dropped[0] || !seen_dropped[1])
+    {
+        snprintf(msg, n, "grid did not give both kept and discarded tiles to check");
+        return 0;
+    }
+    return 1;
+}
+
+static void ca_teardown(void *st)
+{
+    ClientArrays *s = st;
+
+    bench_grid_free(&s->g);
+    bench_tex_pool_free(&s->pool);
+    free(s);
+}
+
+static const int RANGE = 1;
+
+const BenchScenario bench_client_arrays_alpha_test = {
+    "client_arrays_alpha_test",
+    "100 VAO-0 glDrawElements of 8 quads, client pointers / VBO alternately, fixed-function texture + alpha test",
+    ca_setup, ca_frame, ca_verify, ca_teardown, NULL
+};
+
+const BenchScenario bench_client_arrays_range_elements = {
+    "client_arrays_range_elements",
+    "client_arrays_alpha_test drawn with glDrawRangeElements",
+    ca_setup, ca_frame, ca_verify, ca_teardown, &RANGE
+};
+
+/* =====================================================================
+ * multi_draw_indirect: one glMultiDrawElementsIndirect of 500 sub-draws
+ * (baseVertex per quad); the variant rewrites the indirect buffer with
+ * glBufferSubData every frame, alternating between two orders.
+ * ===================================================================== */
+
+#define MDI_SUB 500
+
+typedef struct {
+    GLuint count, instanceCount, firstIndex;
+    GLint baseVertex;
+    GLuint baseInstance;
+} DrawElementsCmd;
+
+typedef struct {
+    int rewrite;
+    BenchTarget t;
+    BenchGrid g;
+    GLuint prog, white, indirect;
+    DrawElementsCmd cmds[2][MDI_SUB];
+} Mdi;
+
+static void *mdi_setup(const void *param)
+{
+    Mdi *s = calloc(1, sizeof *s);
+    static const unsigned char w[4] = { 255, 255, 255, 255 };
+
+    s->rewrite = param != NULL;
+    if (!bench_target(&s->t, 1920, 1200, 1)) goto fail;
+    if (!bench_grid(&s->g, GRID_COLS, GRID_ROWS, 42, 0)) goto fail;
+    if (!(s->prog = bench_program(BENCH_VS, BENCH_FS_TEX_COL, "tex_col"))) goto fail;
+    s->white = bench_solid_texture(16, w);
+
+    for (int i = 0; i < MDI_SUB; i++)
+    {
+        int rev = MDI_SUB - 1 - i;
+
+        s->cmds[0][i] = (DrawElementsCmd){ 6, 1, 0, i * 4, 0 };
+        s->cmds[1][i] = (DrawElementsCmd){ 6, 1, 0, rev * 4, 0 };
+    }
+
+    glGenBuffers(1, &s->indirect);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, s->indirect);
+    glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof s->cmds[0], s->cmds[0], GL_DYNAMIC_DRAW);
+
+    glUseProgram(s->prog);
+    glUniform1i(glGetUniformLocation(s->prog, "t0"), 0);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    return s;
+
+fail:
+    free(s);
+    return NULL;
+}
+
+static void mdi_frame(void *st, int frame)
+{
+    Mdi *s = st;
+
+    bench_bind_target(&s->t);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glUseProgram(s->prog);
+    glBindVertexArray(s->g.vao);
+    bench_bind_tex(0, s->white, 0);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, s->indirect);
+    if (s->rewrite)
+        glBufferSubData(GL_DRAW_INDIRECT_BUFFER, 0, sizeof s->cmds[0], s->cmds[frame & 1]);
+    glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_SHORT, NULL, MDI_SUB, 0);
+}
+
+static int mdi_verify(void *st, char *msg, size_t n)
+{
+    Mdi *s = st;
+    static const int tiles[] = { 0, 1, 250, MDI_SUB - 1 };
+    static const unsigned char black[4] = { 0, 0, 0, 255 };
+
+    glFinish();
+    for (int i = 0; i < 4; i++)
+        if (!check_px(&s->t, &s->g, tiles[i], s->g.rgba[tiles[i]], 1, "sub-draw", msg, n))
+            return 0;
+    // nothing past the 500th sub-draw
+    return check_px(&s->t, &s->g, MDI_SUB, black, 1, "beyond the last sub-draw", msg, n);
+}
+
+static void mdi_teardown(void *st)
+{
+    Mdi *s = st;
+
+    bench_grid_free(&s->g);
+    free(s);
+}
+
+static const int REWRITE = 1;
+
+const BenchScenario bench_multi_draw_indirect = {
+    "multi_draw_indirect",
+    "one glMultiDrawElementsIndirect of 500 sub-draws (baseVertex per quad) from a static indirect buffer",
+    mdi_setup, mdi_frame, mdi_verify, mdi_teardown, NULL
+};
+
+const BenchScenario bench_multi_draw_indirect_rewrite = {
+    "multi_draw_indirect_rewrite",
+    "multi_draw_indirect with the indirect buffer rewritten by glBufferSubData each frame",
+    mdi_setup, mdi_frame, mdi_verify, mdi_teardown, &REWRITE
+};
+
+/* =====================================================================
+ * clear_mid_pass: on a 1920x1200 target, a scissored, a masked, a
+ * glClearBuffer and a whole depth clear each between runs of 50 draws, then
+ * a scissored clear of a second target with no draws after it (the game's
+ * FBO 7 "clear 500" and FBO 2).
+ * ===================================================================== */
+
+#define CMP_RUNS 5
+#define CMP_DRAWS_PER_RUN 50
+
+typedef struct {
+    BenchTarget a, b;
+    BenchGrid g;
+    GLuint prog, white;
+    int last_frame;
+} ClearMidPass;
+
+static void *cmp_setup(const void *param)
+{
+    ClearMidPass *s = calloc(1, sizeof *s);
+    static const unsigned char w[4] = { 255, 255, 255, 255 };
+
+    (void)param;
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    if (!bench_target(&s->a, 1920, 1200, 1)) goto fail;
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    if (!bench_target(&s->b, 512, 512, 1)) goto fail;
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    if (!bench_grid(&s->g, GRID_COLS, GRID_ROWS, 57, 0)) goto fail;
+    if (!(s->prog = bench_program(BENCH_VS, BENCH_FS_TEX_COL, "tex_col"))) goto fail;
+    s->white = bench_solid_texture(16, w);
+
+    glUseProgram(s->prog);
+    glUniform1i(glGetUniformLocation(s->prog, "t0"), 0);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    return s;
+
+fail:
+    free(s);
+    return NULL;
+}
+
+// the tiles move every frame, so stale content shows
+static int cmp_tile(const ClearMidPass *s, int k, int frame)
+{
+    return (k + frame * 7) % s->g.tiles;
+}
+
+static void cmp_draws(ClearMidPass *s, int run, int frame)
+{
+    for (int d = 0; d < CMP_DRAWS_PER_RUN; d++)
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT,
+                       BENCH_TILE_OFFSET(cmp_tile(s, run * CMP_DRAWS_PER_RUN + d, frame)));
+}
+
+static void cmp_frame(void *st, int frame)
+{
+    ClearMidPass *s = st;
+    static const GLfloat green[4] = { 0.0f, 0.2f, 0.0f, 1.0f };
+
+    s->last_frame = frame;
+    glUseProgram(s->prog);
+    glBindVertexArray(s->g.vao);
+    bench_bind_tex(0, s->white, 0);
+
+    bench_bind_target(&s->a);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    cmp_draws(s, 0, frame);
+
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 960, 600);
+    glClearColor(0.2f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    cmp_draws(s, 1, frame);
+
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    cmp_draws(s, 2, frame);
+
+    glClearBufferfv(GL_COLOR, 0, green);
+    cmp_draws(s, 3, frame);
+
+    glClear(GL_DEPTH_BUFFER_BIT);
+    cmp_draws(s, 4, frame);
+
+    // a scissored clear with nothing drawn after it
+    bench_bind_target(&s->b);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 256, 256);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+}
+
+static int cmp_verify(void *st, char *msg, size_t n)
+{
+    ClearMidPass *s = st;
+    static const unsigned char cleared_a[4] = { 0, 51, 0, 255 };
+    static const unsigned char cleared_b[4] = { 51, 0, 0, 255 };
+    static const unsigned char black[4] = { 0, 0, 0, 255 };
+    int last = cmp_tile(s, CMP_RUNS * CMP_DRAWS_PER_RUN - 1, s->last_frame);
+    unsigned char got[4];
+
+    glFinish();
+    if (!check_px(&s->a, &s->g, last, s->g.rgba[last], 1, "A, the last draw", msg, n))
+        return 0;
+
+    // the tile nearest the top-right corner that no draw after the
+    // glClearBufferfv covered holds its colour
+    for (int t = s->g.tiles - 1; t >= 0; t--)
+    {
+        int drawn = 0;
+
+        for (int k = 3 * CMP_DRAWS_PER_RUN; k < CMP_RUNS * CMP_DRAWS_PER_RUN; k++)
+            drawn |= cmp_tile(s, k, s->last_frame) == t;
+        if (!drawn)
+        {
+            if (!check_px(&s->a, &s->g, t, cleared_a, 1, "A, under the glClearBufferfv", msg, n))
+                return 0;
+            break;
+        }
+    }
+
+    bench_read(&s->b, 100, 100, got);
+    if (!bench_near(got, cleared_b, 1))
+    {
+        snprintf(msg, n, "B (100,100), inside the scissored clear, is %d,%d,%d,%d, expected 51,0,0,255",
+                 got[0], got[1], got[2], got[3]);
+        return 0;
+    }
+    bench_read(&s->b, 400, 400, got);
+    if (!bench_near(got, black, 1))
+    {
+        snprintf(msg, n, "B (400,400), outside the scissored clear, is %d,%d,%d,%d, expected 0,0,0,255",
+                 got[0], got[1], got[2], got[3]);
+        return 0;
+    }
+    return 1;
+}
+
+static void cmp_teardown(void *st)
+{
+    ClearMidPass *s = st;
+
+    bench_grid_free(&s->g);
+    free(s);
+}
+
+const BenchScenario bench_clear_mid_pass = {
+    "clear_mid_pass",
+    "mid-pass scissored, masked, glClearBuffer and depth clears on a 1920x1200 target, then a scissored clear with no draws",
+    cmp_setup, cmp_frame, cmp_verify, cmp_teardown, NULL
+};
+
+/* =====================================================================
+ * pass_restart_flush: one RGBA8 + depth FBO, one program; every frame
+ * 50 x (glFlush + 30 same-state draws), so each glFlush ends the pass and
+ * the next draw opens a new one on the same target.
+ * ===================================================================== */
+
+#define PRF_PASSES 50
+#define PRF_DRAWS_PER_PASS 30
+
+typedef struct {
+    BenchTarget t;
+    BenchGrid g;
+    GLuint prog, white;
+    int last_frame;
+} PassRestartFlush;
+
+static void *prf_setup(const void *param)
+{
+    PassRestartFlush *s = calloc(1, sizeof *s);
+    static const unsigned char w[4] = { 255, 255, 255, 255 };
+
+    (void)param;
+    if (!bench_target(&s->t, 1024, 1024, 1)) goto fail;
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    if (!bench_grid(&s->g, GRID_COLS, GRID_ROWS, 50, 0)) goto fail;
+    if (!(s->prog = bench_program(BENCH_VS, BENCH_FS_TEX_COL, "tex_col"))) goto fail;
+    s->white = bench_solid_texture(16, w);
+
+    glUseProgram(s->prog);
+    glUniform1i(glGetUniformLocation(s->prog, "t0"), 0);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    return s;
+
+fail:
+    free(s);
+    return NULL;
+}
+
+static void prf_frame(void *st, int frame)
+{
+    PassRestartFlush *s = st;
+
+    s->last_frame = frame;
+    glUseProgram(s->prog);
+    glBindVertexArray(s->g.vao);
+    bench_bind_tex(0, s->white, 0);
+    bench_bind_target(&s->t);
+
+    for (int p = 0; p < PRF_PASSES; p++)
+    {
+        glFlush();
+
+        for (int d = 0; d < PRF_DRAWS_PER_PASS; d++)
+        {
+            int tile = (p * PRF_DRAWS_PER_PASS + d + frame * 7) % s->g.tiles;
+
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(tile));
+        }
+    }
+}
+
+static int prf_verify(void *st, char *msg, size_t n)
+{
+    PassRestartFlush *s = st;
+    GLuint p0 = 0, p1 = 0;
+    int frame = s->last_frame + 1;
+    int tile = ((PRF_PASSES - 1) * PRF_DRAWS_PER_PASS + PRF_DRAWS_PER_PASS - 1 + frame * 7) % s->g.tiles;
+
+    // one more frame, counted: every glFlush has to end the pass
+    glFinish();
+    MGLget(NULL, MGL_STAT_RENDER_PASSES, &p0);
+    prf_frame(s, frame);
+    glFinish();
+    MGLget(NULL, MGL_STAT_RENDER_PASSES, &p1);
+    if (p1 - p0 != PRF_PASSES)
+    {
+        snprintf(msg, n, "%u render passes in a frame, expected %d: glFlush did not end the pass",
+                 p1 - p0, PRF_PASSES);
+        return 0;
+    }
+
+    return check_px(&s->t, &s->g, tile, s->g.rgba[tile], 1, "last draw", msg, n);
+}
+
+static void prf_teardown(void *st)
+{
+    PassRestartFlush *s = st;
+
+    bench_grid_free(&s->g);
+    free(s);
+}
+
+const BenchScenario bench_pass_restart_flush = {
+    "pass_restart_flush",
+    "50 x (glFlush + 30 same-state draws) into one 1024x1024 RGBA8+depth FBO, one program",
+    prf_setup, prf_frame, prf_verify, prf_teardown, NULL
+};
+
+/* =====================================================================
+ * present_vsync: a 640x400 window at swap interval 1, 300 full-window
+ * draws with a deliberately slow fragment shader so that the GPU needs
+ * several ms a frame. What counts is how many frames reach the screen and
+ * how long the swap call blocks. Opens a window, so it only runs when
+ * --filter names it. MGL_BENCH_PRESENT_ITERS sets the shader's loop count,
+ * MGL_BENCH_PRESENT_INTERVAL the swap interval (1 when unset).
+ * ===================================================================== */
+
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+#include <time.h>
+
+#define PV_W     640
+#define PV_H     400
+#define PV_DRAWS 300
+
+typedef struct {
+    GLFWwindow *win;
+    GLuint prog, vao;
+    GLint tint, iters;
+    int n, w, h;
+} PvState;
+
+static const char *pv_vs =
+    "#version 330 core\n"
+    "void main() {\n"
+    "    vec2 p = vec2((gl_VertexID & 1) * 4.0 - 1.0, (gl_VertexID & 2) * 2.0 - 1.0);\n"
+    "    gl_Position = vec4(p, 0.0, 1.0);\n"
+    "}\n";
+
+// the loop result is scaled to nothing, but the compiler cannot know that
+static const char *pv_fs =
+    "#version 330 core\n"
+    "uniform vec4 tint;\n"
+    "uniform int iters;\n"
+    "out vec4 color;\n"
+    "void main() {\n"
+    "    vec2 p = gl_FragCoord.xy * 0.013;\n"
+    "    float a = 0.0;\n"
+    "    for (int i = 0; i < iters; i++)\n"
+    "        a += sin(p.x + a) * cos(p.y - a * 0.5);\n"
+    "    color = tint + vec4(a * 1e-9);\n"
+    "}\n";
+
+static void pv_frame(void *vst, int frame)
+{
+    PvState *st = vst;
+
+    (void)frame;
+    glViewport(0, 0, st->w, st->h);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(st->prog);
+    glBindVertexArray(st->vao);
+    glUniform1i(st->iters, st->n);
+    for (int i = 0; i < PV_DRAWS; i++)
+    {
+        // the last draw is green
+        float k = (float)(PV_DRAWS - 1 - i) / PV_DRAWS;
+        glUniform4f(st->tint, k, 1.0f - k, 0.0f, 1.0f);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+}
+
+static void pv_present(void *vst)
+{
+    glfwSwapBuffers(((PvState *)vst)->win);
+    glfwPollEvents();
+}
+
+static void *pv_setup(const void *param)
+{
+    PvState *st = calloc(1, sizeof *st);
+    const char *it = getenv("MGL_BENCH_PRESENT_ITERS");
+    (void)param;
+    st->n = it ? atoi(it) : 3;
+
+    if (!glfwInit())
+    {
+        bench_fail("glfwInit failed");
+        free(st);
+        return NULL;
+    }
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
+    st->win = glfwCreateWindow(PV_W, PV_H, "mgl_bench present_vsync", NULL, NULL);
+    if (!st->win)
+    {
+        bench_fail("no window");
+        glfwTerminate();
+        free(st);
+        return NULL;
+    }
+    glfwMakeContextCurrent(st->win);
+    const char *iv = getenv("MGL_BENCH_PRESENT_INTERVAL");
+
+    glfwSwapInterval(iv ? atoi(iv) : 1);
+    glfwGetFramebufferSize(st->win, &st->w, &st->h);
+
+    st->prog = bench_program(pv_vs, pv_fs, "present_vsync");
+    if (!st->prog)
+    {
+        glfwDestroyWindow(st->win);
+        glfwTerminate();
+        free(st);
+        return NULL;
+    }
+    st->tint = glGetUniformLocation(st->prog, "tint");
+    st->iters = glGetUniformLocation(st->prog, "iters");
+    glGenVertexArrays(1, &st->vao);
+
+    // what the GPU spends on one frame, with nothing else in flight
+    {
+        struct timespec a, b;
+
+        pv_frame(st, 0);
+        glFinish();
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        pv_frame(st, 0);
+        glFinish();
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        fprintf(stderr, "present_vsync: framebuffer %dx%d, %d iterations, one frame drawn and finished in %.2f ms\n",
+                st->w, st->h, st->n, (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) * 1e-6);
+    }
+    return st;
+}
+
+static int pv_verify(void *vst, char *msg, size_t n)
+{
+    unsigned char got[4];
+    const unsigned char e[4] = { 0, 255, 0, 255 };
+
+    PvState *st = vst;
+
+    memset(got, 0, sizeof got);
+    glReadPixels(st->w / 2, st->h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    if (!bench_near(got, e, 2))
+    {
+        snprintf(msg, n, "window centre is %d,%d,%d,%d, expected 0,255,0,255", got[0], got[1], got[2], got[3]);
+        return 0;
+    }
+    return 1;
+}
+
+static void pv_teardown(void *vst)
+{
+    PvState *st = vst;
+
+    glfwDestroyWindow(st->win);
+    glfwTerminate();
+    free(st);
+}
+
+const BenchScenario bench_present_vsync = {
+    "present_vsync",
+    "640x400 window, swap interval 1, 300 full-window draws of a slow fragment shader (only with --filter)",
+    pv_setup, pv_frame, pv_verify, pv_teardown, NULL, pv_present
+};

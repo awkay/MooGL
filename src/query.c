@@ -216,7 +216,10 @@ void mglDeleteQueries(GLMContext ctx, GLsizei n, const GLuint *ids)
         for (int t = 0; t < _MAX_QUERY_TARGETS; t++)
             for (int s = 0; s < MAX_QUERY_STREAMS; s++)
                 if (ctx->state.active_query[t][s] == q)
+                {
                     ctx->state.active_query[t][s] = NULL;
+                    ctx->state.active_query_count--;
+                }
 
         if (q->visibility_offset >= 0 && ctx->mtl_funcs.mtlQueryResult)
             ctx->mtl_funcs.mtlQueryResult(ctx, q);
@@ -271,6 +274,7 @@ void mglBeginQueryIndexed(GLMContext ctx, GLenum target, GLuint index, GLuint id
     q->start_time = hostTimeNS();
 
     ctx->state.active_query[t][index] = q;
+    ctx->state.active_query_count++;
 
     // a render encoder may already be open, in which case counting starts now
     if (isOcclusionTarget(target) && ctx->mtl_funcs.mtlQueryBegin)
@@ -296,6 +300,7 @@ void mglEndQueryIndexed(GLMContext ctx, GLenum target, GLuint index)
     q->have_result = GL_TRUE;
 
     ctx->state.active_query[t][index] = NULL;
+    ctx->state.active_query_count--;
 
     // the renderer keeps counting for any other fragment query still running
     if (isOcclusionTarget(target) && ctx->mtl_funcs.mtlQueryEnd)
@@ -491,7 +496,9 @@ static void queryIntoBuffer(GLMContext ctx, GLuint id, GLuint buffer, GLenum pna
     ERROR_CHECK_RETURN(buf->data.buffer_data, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN((GLuint64)offset + value_size <= (GLuint64)buf->size, GL_INVALID_OPERATION);
 
-    memcpy((char *)buf->data.buffer_data + offset, &value, value_size);
+    // GPU work recorded earlier may read these bytes, and a staged write
+    // recorded earlier may still land on them: order this write after both
+    mglBufferWriteBytes(ctx, buf, (size_t)offset, value_size, &value);
 }
 
 void mglGetQueryBufferObjectiv(GLMContext ctx, GLuint id, GLuint buffer, GLenum pname, GLintptr offset)

@@ -209,3 +209,57 @@ GPU_TEST(occlusion_query, primitives_generated_counts_primitives)
     glDeleteBuffers(1, &vbo);
     mgl_target_destroy(&t);
 }
+
+// Clears are not rendering: a scissored glClear, a masked glClear and a masked
+// glClearBuffer*, each drawn rather than a load action, add no samples
+GPU_TEST(occlusion_query, a_clear_inside_a_query_adds_no_samples)
+{
+    static const GLfloat grey[4] = { 0.5f, 0.5f, 0.5f, 1 };
+    static const GLfloat full[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };
+    MGLTestTarget t;
+    GLuint prog, vao, vbo, q;
+    GLuint result = 0xdeadbeef;
+    char log[1024];
+
+    prog = mgl_build_program(VS, FS, log, sizeof log);
+    CHECK_MSG(prog != 0, "program did not link: %s", log);
+    if (!prog || !mgl_target_create(&t, 32, 32, GL_RGBA8, 0))
+    {
+        CHECK(0);
+        return;
+    }
+
+    mgl_target_bind(&t);
+    glUseProgram(prog);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof full, full, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+
+    glGenQueries(1, &q);
+    glBeginQuery(GL_SAMPLES_PASSED, q);
+    glViewport(0, 0, 4, 4);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 16, 32);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_FALSE, GL_TRUE, GL_TRUE);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glClearBufferfv(GL_COLOR, 0, grey);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glEndQuery(GL_SAMPLES_PASSED);
+
+    glGetQueryObjectuiv(q, GL_QUERY_RESULT, &result);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_MSG(result == 16, "the 4x4 draw covers 16 fragments, counted %u", result);
+
+    glUseProgram(0);
+    glDeleteQueries(1, &q);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}

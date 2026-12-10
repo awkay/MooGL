@@ -347,3 +347,107 @@ GPU_TEST(clear_texture, a_clear_ignores_the_unpack_state)
     glDeleteBuffers(1, &pbo);
     glDeleteTextures(1, &tex);
 }
+
+// A texture being sampled, cleared between two draws in one pass by
+// glClearTexImage on a format the GPU clear does not take (packed depth and
+// stencil, cleared in the CPU copy): the second draw samples the cleared value.
+GPU_TEST(clear_texture, a_clear_between_draws_reaches_the_next_draw)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "uniform sampler2D d;\n"
+        "layout(location = 0) out vec4 o;\n"
+        "void main() { o = vec4(texelFetch(d, ivec2(0), 0).r, 0.0, 0.0, 1.0); }\n";
+    GLuint quarter[16], one = 0xFFFFFF00u | 0x07u;
+    MGLTestTarget t;
+    GLuint prog, vao, vbo, tex;
+    char log[1024];
+    unsigned char *px, c[4];
+
+    for (int i = 0; i < 16; i++)
+        quarter[i] = (0x400000u << 8) | 0x01u;      // depth 0.25, stencil 1
+
+    if (!mgl_target_create(&t, 16, 16, GL_RGBA8, 0)) { CHECK(0); return; }
+    prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(prog, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+    glGenTextures(1, &tex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, 4, 4, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, quarter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "d"), 0);
+
+    glViewport(0, 0, 8, 16);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glClearTexImage(tex, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, &one);
+    glViewport(8, 0, 8, 16);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    px = mgl_read_rgba8(&t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 4, 8, c);
+        CHECK_MSG(c[0] > 55 && c[0] < 75, "first draw sampled %d, want 0.25 (64)", c[0]);
+        mgl_pixel_at(px, &t, 12, 8, c);
+        CHECK_MSG(c[0] > 250, "second draw sampled %d, want the cleared 1.0", c[0]);
+        free(px);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteTextures(1, &tex);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+/* glClearTexSubImage of the image a dispatch, a draw, a clear or a fence was
+   working on, with its encoder still open: the white 2x2 at 6,6 lands on top
+   of that work. */
+GPU_TEST(clear_texture, clears_after_work_left_open)
+{
+    int how = mgl_open_work_child("clear_texture.clears_after_work_left_open");
+    static const GLubyte white[4] = { 255, 255, 255, 255 };
+    MGLTestTarget t;
+    GLubyte got[8 * 8 * 4];
+    const char *why;
+
+    if (how < 0)
+        return;
+
+    CHECK(mgl_target_create(&t, 8, 8, GL_RGBA8, 0));
+    mgl_drain_errors();
+
+    mgl_leave_open((MGLOpenWork)how);
+    glClearTexSubImage(t.color, 0, 6, 6, 0, 2, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, white);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    memset(got, 0xAB, sizeof got);
+    glBindTexture(GL_TEXTURE_2D, t.color);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    for (int y = 6; y < 8; y++)
+        for (int x = 6; x < 8; x++)
+        {
+            GLubyte *p = got + (y * 8 + x) * 4;
+
+            CHECK_MSG(p[0] == 255 && p[1] == 255 && p[2] == 255,
+                      "after %s, cleared pixel %d,%d is %d,%d,%d, want white",
+                      mgl_open_work_names[how], x, y, p[0], p[1], p[2]);
+            mgl_open_work_pixel((MGLOpenWork)how, x, y, p);
+        }
+    why = mgl_open_work_check((MGLOpenWork)how, got, 8, 8);
+    CHECK_MSG(why == NULL, "%s", why);
+
+    mgl_target_destroy(&t);
+}

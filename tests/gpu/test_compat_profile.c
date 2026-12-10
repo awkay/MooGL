@@ -2505,3 +2505,284 @@ GPU_TEST(compat_profile, polygon_mode_quads_leave_out_their_diagonals)
     CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
     closeCompat(c, &t);
 }
+
+// The alpha test's function and reference change between draws that use the
+// same fixed-function program, and each draw tests against its own.
+GPU_TEST(compat_profile, alpha_func_and_ref_change_between_draws_of_one_program)
+{
+    // half alpha on the left, opaque on the right
+    static const GLubyte px[8] = { 0, 255, 0, 128,  0, 255, 0, 255 };
+    static const struct { GLboolean on; GLenum func; GLfloat ref; int left_green, right_green; } steps[] = {
+        { GL_TRUE, GL_GREATER, 0.25f, 1, 1 },
+        { GL_TRUE, GL_GREATER, 0.75f, 0, 1 },
+        { GL_TRUE, GL_LESS, 0.75f, 1, 0 },
+        { GL_FALSE, GL_LESS, 0.75f, 1, 1 },
+        { GL_TRUE, GL_GREATER, 0.75f, 0, 1 },
+    };
+    MGLTestTarget t;
+    unsigned char left[4], right[4];
+    GLMContext c = openCompat(&t);
+    GLuint tex;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    glClearColor(1, 0, 0, 1);
+
+    for (unsigned i = 0; i < sizeof steps / sizeof steps[0]; i++)
+    {
+        glClear(GL_COLOR_BUFFER_BIT);
+        if (steps[i].on)
+            glEnable(GL_ALPHA_TEST);
+        else
+            glDisable(GL_ALPHA_TEST);
+        glAlphaFunc(steps[i].func, steps[i].ref);
+        texturedQuad();
+
+        pixel(&t, 8, 16, left);
+        pixel(&t, 24, 16, right);
+        CHECK_MSG(steps[i].left_green ? IS(left, 0, 255, 0) : IS(left, 255, 0, 0),
+                  "step %u left %d %d %d", i, left[0], left[1], left[2]);
+        CHECK_MSG(steps[i].right_green ? IS(right, 0, 255, 0) : IS(right, 255, 0, 0),
+                  "step %u right %d %d %d", i, right[0], right[1], right[2]);
+    }
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_TEXTURE_2D);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+// Two GLSL programs drawn in turn, each with a reference of its own: the
+// alpha test each draw sees is the one set for it, not the other program's.
+GPU_TEST(compat_profile, two_programs_alternate_alpha_refs)
+{
+    static const char *vs = "#version 120\nvoid main() { gl_Position = gl_Vertex; }\n";
+    static const char *fs_green = "#version 120\nvoid main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 0.5); }\n";
+    static const char *fs_blue = "#version 120\nvoid main() { gl_FragColor = vec4(0.0, 0.0, 1.0, 0.5); }\n";
+    // per round, per quarter: the program and its reference
+    static const struct { int blue; GLfloat ref; } rounds[2][4] = {
+        { { 0, 0.25f }, { 1, 0.75f }, { 0, 0.75f }, { 1, 0.25f } },
+        { { 0, 0.75f }, { 1, 0.25f }, { 0, 0.25f }, { 1, 0.75f } },
+    };
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    GLuint prog[2];
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog[0] = linkUnits(vs, &fs_green, 1);
+    prog[1] = linkUnits(vs, &fs_blue, 1);
+    CHECK(prog[0] && prog[1]);
+    if (!prog[0] || !prog[1])
+    {
+        closeCompat(c, &t);
+        return;
+    }
+
+    glClearColor(1, 0, 0, 1);
+    glEnable(GL_ALPHA_TEST);
+
+    for (int r = 0; r < 2; r++)
+    {
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        for (int q = 0; q < 4; q++)
+        {
+            glUseProgram(prog[rounds[r][q].blue]);
+            glAlphaFunc(GL_GREATER, rounds[r][q].ref);
+            glRectf(-1.0f + 0.5f * (GLfloat)q, -1.0f, -0.5f + 0.5f * (GLfloat)q, 1.0f);
+        }
+
+        for (int q = 0; q < 4; q++)
+        {
+            unsigned char p[4];
+            int kept = rounds[r][q].ref < 0.5f;
+
+            pixel(&t, 4 + 8 * q, 16, p);
+            if (!kept)
+                CHECK_MSG(IS(p, 255, 0, 0), "round %d quarter %d dropped, got %d %d %d", r, q, p[0], p[1], p[2]);
+            else if (rounds[r][q].blue)
+                CHECK_MSG(IS(p, 0, 0, 255), "round %d quarter %d blue, got %d %d %d", r, q, p[0], p[1], p[2]);
+            else
+                CHECK_MSG(IS(p, 0, 255, 0), "round %d quarter %d green, got %d %d %d", r, q, p[0], p[1], p[2]);
+        }
+    }
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glDisable(GL_ALPHA_TEST);
+    glUseProgram(0);
+    glDeleteProgram(prog[0]);
+    glDeleteProgram(prog[1]);
+    closeCompat(c, &t);
+}
+
+// A GLSL program reading the old built-in matrices: a draw that changes none
+// of them, then a matrix change, and the next draw has to see it.
+GPU_TEST(compat_profile, builtin_matrices_follow_a_change_after_an_unchanged_draw)
+{
+    static const char *vs =
+        "#version 120\n"
+        "void main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; gl_FrontColor = gl_Color; }\n";
+    static const char *fs = "#version 120\nvoid main() { gl_FragColor = gl_Color; }\n";
+    MGLTestTarget t;
+    unsigned char left[4], right[4];
+    GLMContext c = openCompat(&t);
+    GLuint prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = linkUnits(vs, &fs, 1);
+    CHECK(prog != 0);
+    if (!prog)
+    {
+        closeCompat(c, &t);
+        return;
+    }
+
+    glUseProgram(prog);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, W, 0, H, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+
+    glColor3f(0, 1, 0);
+    glRectf(0, 0, 16, 32);
+    // nothing changed for this one
+    glRectf(0, 0, 16, 32);
+
+    glTranslatef(16, 0, 0);
+    glColor3f(0, 0, 1);
+    glRectf(0, 0, 16, 32);
+
+    pixel(&t, 8, 16, left);
+    pixel(&t, 24, 16, right);
+    CHECK_MSG(IS(left, 0, 255, 0), "left %d %d %d", left[0], left[1], left[2]);
+    CHECK_MSG(IS(right, 0, 0, 255), "right, translated %d %d %d", right[0], right[1], right[2]);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    closeCompat(c, &t);
+}
+
+// gl_TextureMatrix is a built-in too: loading, multiplying and popping the
+// texture stack between draws of one program each reach the next draw.
+GPU_TEST(compat_profile, texture_matrix_changes_reach_a_glsl_program)
+{
+    static const char *vs =
+        "#version 120\n"
+        "void main() { gl_Position = gl_Vertex; gl_FrontColor = vec4(gl_TextureMatrix[0][3].xyz, 1.0); }\n";
+    static const char *fs = "#version 120\nvoid main() { gl_FragColor = gl_Color; }\n";
+    MGLTestTarget t;
+    unsigned char p[4];
+    GLMContext c = openCompat(&t);
+    GLuint prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = linkUnits(vs, &fs, 1);
+    CHECK(prog != 0);
+    if (!prog)
+    {
+        closeCompat(c, &t);
+        return;
+    }
+
+    glUseProgram(prog);
+    glMatrixMode(GL_TEXTURE);
+    glLoadIdentity();
+
+    glRectf(-1, -1, 1, 1);
+    glRectf(-1, -1, 1, 1);
+    pixel(&t, 16, 16, p);
+    CHECK_MSG(IS(p, 0, 0, 0), "identity %d %d %d", p[0], p[1], p[2]);
+
+    glTranslatef(0, 1, 0);
+    glRectf(-1, -1, 1, 1);
+    pixel(&t, 16, 16, p);
+    CHECK_MSG(IS(p, 0, 255, 0), "translated %d %d %d", p[0], p[1], p[2]);
+
+    glPushMatrix();
+    glTranslatef(1, -1, 0);
+    glRectf(-1, -1, 1, 1);
+    pixel(&t, 16, 16, p);
+    CHECK_MSG(IS(p, 255, 0, 0), "pushed and translated %d %d %d", p[0], p[1], p[2]);
+
+    glPopMatrix();
+    glRectf(-1, -1, 1, 1);
+    pixel(&t, 16, 16, p);
+    CHECK_MSG(IS(p, 0, 255, 0), "popped %d %d %d", p[0], p[1], p[2]);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    closeCompat(c, &t);
+}
+
+// glDrawPixels and glBitmap borrow unit 0 for their own texture; afterwards
+// GL_TEXTURE_BINDING_2D still names what the active unit holds (§8.1), and
+// binding the same texture again keeps it so.
+GPU_TEST(compat_profile, raster_operations_leave_the_texture_binding_queries_alone)
+{
+    static const GLubyte rgba[16] = { 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255 };
+    static const GLubyte glyph[2] = { 0xC0, 0xC0 };
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    GLuint tex[2];
+    GLint v = -1;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGenTextures(2, tex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex[0]);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, tex[1]);
+
+    glWindowPos2i(2, 2);
+    glDrawPixels(2, 2, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &v);
+    CHECK_MSG((GLuint)v == tex[1], "after glDrawPixels on unit 3 the binding reads %d, want %u", v, tex[1]);
+    glBindTexture(GL_TEXTURE_2D, tex[1]);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &v);
+    CHECK_MSG((GLuint)v == tex[1], "binding the same texture again reads %d, want %u", v, tex[1]);
+
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glBitmap(2, 2, 0, 0, 0, 0, glyph);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &v);
+    CHECK_MSG((GLuint)v == tex[1], "after glBitmap on unit 3 the binding reads %d, want %u", v, tex[1]);
+
+    glWindowPos2i(8, 8);
+    glCopyPixels(2, 2, 2, 2, GL_COLOR);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &v);
+    CHECK_MSG((GLuint)v == tex[1], "after glCopyPixels on unit 3 the binding reads %d, want %u", v, tex[1]);
+
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &v);
+    CHECK_MSG((GLuint)v == tex[0], "unit 0 reads %d, want %u", v, tex[0]);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glDeleteTextures(2, tex);
+    closeCompat(c, &t);
+}

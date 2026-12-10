@@ -615,3 +615,111 @@ GPU_TEST(frame, the_default_framebuffer_depth_tests)
     glDeleteBuffers(1, &vbo);
     glDeleteProgram(prog);
 }
+
+/* ---------- a commit between two draws that change nothing else ---------- */
+
+// glFlush and glFinish end the pass and its command buffer. The draw after
+// one changes only the viewport, and its texture, uniforms and vertex buffer
+// all reach the new encoder.
+GPU_TEST(frame, a_draw_after_a_flush_or_finish_sends_everything_again)
+{
+    FrameRig r;
+    MGLTestTarget src, dst;
+    unsigned char *px;
+
+    memset(&r, 0, sizeof r);
+    if (!rig_build(&r) || !mgl_target_create(&src, 8, 8, GL_RGBA8, 0) || !mgl_target_create(&dst, 8, 8, GL_RGBA8, 0))
+    {
+        CHECK_MSG(0, "setup failed");
+        rig_destroy(&r);
+        return;
+    }
+
+    mgl_target_bind(&src);
+    glViewport(0, 0, 8, 8);
+    draw_flat(&r, 1.0f, 0.0f, 0.0f);       // red, swizzled to green
+
+    mgl_target_bind(&dst);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(r.prog_swizzle);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, src.color);
+    glBindVertexArray(r.vao);
+    for (int i = 0; i < 4; i++)
+    {
+        glViewport(i * 2, 0, 2, 8);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        if (i & 1) glFinish(); else glFlush();
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&dst);
+    CHECK(px != NULL);
+    for (int x = 0; px && x < 8; x++)
+    {
+        unsigned char c[4];
+
+        mgl_pixel_at(px, &dst, x, 4, c);
+        if (c[0] > 60 || c[1] < 200 || c[2] > 60)
+        {
+            CHECK_MSG(0, "column %d is %u,%u,%u, want green", x, c[0], c[1], c[2]);
+            break;
+        }
+    }
+    free(px);
+
+    glUseProgram(0);
+    mgl_target_destroy(&src);
+    mgl_target_destroy(&dst);
+    rig_destroy(&r);
+}
+
+/* ---------- an upload after a whole clear that is still waiting ---------- */
+
+// A whole glClear waits for the next pass on its framebuffer. An upload into
+// the cleared texture comes after it, whether or not anything else is open,
+// and whichever command buffer the upload is made in.
+GPU_TEST(frame, an_upload_after_a_waiting_clear_is_kept)
+{
+    MGLTestTarget t;
+    unsigned char texels[8 * 8 * 4], *px;
+    unsigned char c[4] = { 0 };
+
+    if (!mgl_target_create(&t, 8, 8, GL_RGBA8, 0))
+    {
+        CHECK_MSG(0, "no target");
+        return;
+    }
+    for (int i = 0; i < 8 * 8; i++)
+    {
+        texels[i * 4 + 0] = 0;
+        texels[i * 4 + 1] = 255;
+        texels[i * 4 + 2] = 0;
+        texels[i * 4 + 3] = 255;
+    }
+    glFinish();
+
+    for (int big = 0; big < 2; big++)
+    {
+        mgl_target_bind(&t);
+        glClearColor(1, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindTexture(GL_TEXTURE_2D, t.color);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, big ? 8 : 2, big ? 8 : 2, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+        px = mgl_read_rgba8(&t);
+        CHECK(px != NULL);
+        if (px)
+        {
+            mgl_pixel_at(px, &t, 1, 1, c);
+            free(px);
+        }
+        CHECK_MSG(c[0] == 0 && c[1] == 255, "%s upload came back %u,%u,%u: the clear went over it",
+                  big ? "a whole" : "a partial", c[0], c[1], c[2]);
+    }
+    mgl_target_destroy(&t);
+}

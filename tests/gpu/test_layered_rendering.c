@@ -412,6 +412,100 @@ GPU_TEST(layered_rendering, gl_viewport_index_selects_the_viewport)
     mgl_target_destroy(&t);
 }
 
+// A program that does not pick a viewport is sent viewport 0 alone; one that
+// does, drawn next in the same pass, still gets every viewport.
+GPU_TEST(layered_rendering, a_viewport_index_program_after_a_single_viewport_program_gets_every_viewport)
+{
+    static const GLfloat tri[6] = { -1,-1, 3,-1, -1,3 };
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *gs =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "void main() {\n"
+        "    for (int i = 0; i < 3; i++) {\n"
+        "        gl_Position = gl_in[i].gl_Position;\n"
+        "        gl_ViewportIndex = 1;\n"
+        "        EmitVertex();\n"
+        "    }\n"
+        "}\n";
+    static const char *fs_green =
+        "#version 460 core\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(0,1,0,1); }\n";
+    static const char *fs_blue =
+        "#version 460 core\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(0,0,1,1); }\n";
+    MGLTestTarget t;
+    GLuint prog, plain, vao, vbo;
+    char log[2048];
+    unsigned char *px, left[4] = { 0 }, right[4] = { 0 };
+
+    prog = linkVGF(vs, gs, fs_green, log, sizeof log);
+    CHECK_MSG(prog != 0, "program did not link: %s", log);
+    plain = mgl_build_program(vs, fs_blue, log, sizeof log);
+    CHECK_MSG(plain != 0, "program did not link: %s", log);
+    if (!prog || !plain)
+        return;
+
+    if (!mgl_target_create(&t, 64, 64, GL_RGBA8, 0))
+    {
+        CHECK(0);
+        glDeleteProgram(prog);
+        glDeleteProgram(plain);
+        return;
+    }
+
+    mgl_target_bind(&t);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glViewportIndexedf(0, 0, 0, 32, 64);
+    glViewportIndexedf(1, 32, 0, 32, 64);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof tri, tri, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+
+    // viewport 0 only: the left half turns blue
+    glUseProgram(plain);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    // same pass, viewport 1: the right half turns green
+    glUseProgram(prog);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 10, 32, left);
+        mgl_pixel_at(px, &t, 50, 32, right);
+        free(px);
+    }
+
+    CHECK_MSG(left[2] == 255 && left[0] == 0 && left[1] == 0, "left half should be blue, got %d,%d,%d",
+              left[0], left[1], left[2]);
+    CHECK_MSG(right[1] == 255 && right[0] == 0, "right half should be green, got %d,%d,%d",
+              right[0], right[1], right[2]);
+
+    glViewport(0, 0, 64, 64);
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    glDeleteProgram(plain);
+    mgl_target_destroy(&t);
+}
+
 // glViewport, glScissor and glDepthRange set every index; the scissor test
 // is enabled per index.
 GPU_TEST(layered_rendering, whole_array_setters_and_indexed_scissor_enable)
@@ -986,4 +1080,243 @@ GPU_TEST(layered_rendering, each_stage_picks_a_3d_texture_slice)
                       "stage %d, layer in %d: slice %d drawn", stage, layer, hit);
 
     CHECK_MSG(layerPipeline(1, 0, 1, 0, &hit), "one slice through tessellation: slice %d drawn", hit);
+}
+
+// A program that picks its viewport from the vertex shader, used right after
+// one that does not, in the same pass: its primitives reach viewport 1 (GL 4.6
+// 13.6.1), so viewport 1 has to be on the encoder for that draw. With the
+// scissor test on, scissor 1 has to be there too (14.9.2); a program pipeline
+// whose vertex stage picks the viewport is the same switch.
+enum { VPI_PROGRAM, VPI_SCISSOR, VPI_PIPELINE };
+
+static void viewportIndexSwitch(int mode)
+{
+    static const char *vs_plain =
+        "#version 450 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *vs_index =
+        "#version 450 core\n"
+        "#extension GL_ARB_shader_viewport_layer_array : require\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); gl_ViewportIndex = 1; }\n";
+    static const char *fs_red =
+        "#version 450 core\nout vec4 o;\nvoid main() { o = vec4(1, 0, 0, 1); }\n";
+    static const char *fs_green =
+        "#version 450 core\nout vec4 o;\nvoid main() { o = vec4(0, 1, 0, 1); }\n";
+    static const char *const what[] = { "program", "scissor array", "program pipeline" };
+    MGLTestTarget t;
+    GLuint a, b = 0, vs = 0, fs = 0, pp = 0, vao, vbo;
+    char log[2048];
+    unsigned char *px, c[4];
+    GLfloat was[4];
+    GLint was_sc[4];
+
+    a = mgl_build_program(vs_plain, fs_red, log, sizeof log);
+    CHECK_MSG(a != 0, "%s", log);
+    if (mode == VPI_PIPELINE)
+    {
+        vs = glCreateShaderProgramv(GL_VERTEX_SHADER, 1, &vs_index);
+        fs = glCreateShaderProgramv(GL_FRAGMENT_SHADER, 1, &fs_green);
+        CHECK_MSG(vs && fs, "separable programs did not build");
+        glGenProgramPipelines(1, &pp);
+        glUseProgramStages(pp, GL_VERTEX_SHADER_BIT, vs);
+        glUseProgramStages(pp, GL_FRAGMENT_SHADER_BIT, fs);
+    }
+    else
+    {
+        b = mgl_build_program(vs_index, fs_green, log, sizeof log);
+        CHECK_MSG(b != 0, "%s", log);
+    }
+    if (!a || !(b || pp) || !mgl_target_create(&t, 64, 64, GL_RGBA8, 0))
+        return;
+
+    mgl_target_bind(&t);
+    vao = mgl_fullscreen_quad(&vbo);
+    glGetFloati_v(GL_VIEWPORT, 1, was);
+    glGetIntegeri_v(GL_SCISSOR_BOX, 1, was_sc);
+    glViewport(0, 0, 64, 64);
+    glViewportIndexedf(1, 32, 32, 32, 32);
+    if (mode == VPI_SCISSOR)
+    {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, 0, 64, 64);
+        glScissorIndexed(1, 40, 40, 8, 8);
+    }
+    glUseProgram(a);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    if (mode == VPI_PIPELINE)
+    {
+        glUseProgram(0);
+        glBindProgramPipeline(pp);
+    }
+    else
+        glUseProgram(b);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    px = mgl_read_rgba8(&t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        int in = mode == VPI_SCISSOR ? 44 : 48;
+
+        mgl_pixel_at(px, &t, in, in, c);
+        CHECK_MSG(c[1] > 250 && c[0] < 5, "%s: viewport 1 (%d,%d) is %d,%d,%d, want green", what[mode], in, in,
+                  c[0], c[1], c[2]);
+        mgl_pixel_at(px, &t, 16, 16, c);
+        CHECK_MSG(c[0] > 250 && c[1] < 5, "%s: outside viewport 1 (16,16) is %d,%d,%d, want red", what[mode],
+                  c[0], c[1], c[2]);
+        if (mode == VPI_SCISSOR)
+        {
+            mgl_pixel_at(px, &t, 36, 36, c);
+            CHECK_MSG(c[0] > 250 && c[1] < 5, "%s: outside scissor 1 (36,36) is %d,%d,%d, want red", what[mode],
+                      c[0], c[1], c[2]);
+        }
+        free(px);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glViewportIndexedfv(1, was);
+    glScissorIndexedv(1, was_sc);
+    glDisable(GL_SCISSOR_TEST);
+    glBindProgramPipeline(0);
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(a);
+    if (b) glDeleteProgram(b);
+    if (vs) glDeleteProgram(vs);
+    if (fs) glDeleteProgram(fs);
+    if (pp) glDeleteProgramPipelines(1, &pp);
+    mgl_target_destroy(&t);
+}
+
+GPU_TEST(layered_rendering, switching_to_a_viewport_index_program_uses_the_viewport_array)
+{
+    viewportIndexSwitch(VPI_PROGRAM);
+    viewportIndexSwitch(VPI_SCISSOR);
+    viewportIndexSwitch(VPI_PIPELINE);
+}
+
+/* ---------- gl_Layer on a framebuffer that is not layered ---------- */
+
+// GL 4.6 9.8: a framebuffer is layered only if all its attachments are; on
+// one that is not, the layer a geometry shader writes is ignored and the
+// draw lands in the one image attached -- a 2D texture, a single layer of
+// an array, or the window
+static void layerReadInto(GLuint fb, GLuint tex, int layer, MGLTestTarget *t)
+{
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+    if (tex)
+        glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, tex, 0, layer);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
+    glBlitFramebuffer(0, 0, 32, 32, 0, 0, 32, 32, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+}
+
+GPU_TEST(layered_rendering, gl_layer_is_ignored_on_a_framebuffer_that_is_not_layered)
+{
+    static const GLfloat tri[6] = { -1,-1, 3,-1, -1,3 };
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *gs =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "void main() {\n"
+        "    for (int i = 0; i < 3; i++) {\n"
+        "        gl_Position = gl_in[i].gl_Position;\n"
+        "        gl_Layer = 2;\n"
+        "        EmitVertex();\n"
+        "    }\n"
+        "    EndPrimitive();\n"
+        "}\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(0,1,0,1); }\n";
+    MGLTestTarget t;
+    GLuint prog, vao, vbo, tex2d, arr, fb2d, fbl;
+    char log[2048];
+    int n;
+
+    prog = linkVGF(vs, gs, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "geometry program did not link: %s", log);
+    if (!prog || !mgl_target_create(&t, 32, 32, GL_RGBA8, 0))
+        return;
+
+    glGenTextures(1, &tex2d);
+    glBindTexture(GL_TEXTURE_2D, tex2d);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 32, 32);
+    glGenFramebuffers(1, &fb2d);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb2d);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex2d, 0);
+
+    glGenTextures(1, &arr);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, arr);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA8, 32, 32, 4);
+    glGenFramebuffers(1, &fbl);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbl);
+    for (int l = 0; l < 4; l++)
+    {
+        glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, arr, 0, l);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, arr, 0, 1);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof tri, tri, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+    glUseProgram(prog);
+    glViewport(0, 0, 32, 32);
+
+    GLuint targets[3] = { fb2d, fbl, 0 };
+    for (int i = 0; i < 3; i++)
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, targets[i]);
+        if (i == 2)
+            glDrawBuffer(GL_BACK);
+        if (i != 1)
+        {
+            glClearColor(0, 0, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    layerReadInto(fb2d, 0, 0, &t);
+    n = count_green(&t);
+    CHECK_MSG(n == 32 * 32, "a 2D texture took %d green pixels, want 1024", n);
+
+    for (int l = 0; l < 4; l++)
+    {
+        layerReadInto(fbl, arr, l, &t);
+        n = count_green(&t);
+        CHECK_MSG(n == (l == 1 ? 32 * 32 : 0), "array layer %d (layer 1 attached) took %d green pixels, want %d",
+                  l, n, l == 1 ? 1024 : 0);
+    }
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glReadBuffer(GL_BACK);
+    layerReadInto(0, 0, 0, &t);
+    n = count_green(&t);
+    CHECK_MSG(n == 32 * 32, "the window took %d green pixels, want 1024", n);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    GLuint fbs[2] = { fb2d, fbl }, texs[2] = { tex2d, arr };
+    glDeleteFramebuffers(2, fbs);
+    glDeleteTextures(2, texs);
+    mgl_target_destroy(&t);
 }

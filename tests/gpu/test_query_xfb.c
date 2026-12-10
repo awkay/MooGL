@@ -7,8 +7,12 @@
  */
 
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 
 /* GL 4.6 section 13.2.2: BeginTransformFeedback needs an active program that
    records varyings and a buffer bound for them to go into. These tests are
@@ -351,4 +355,174 @@ GPU_TEST(query_xfb, query_result_lands_in_the_bound_query_buffer)
     glBindBuffer(GL_QUERY_BUFFER, 0);
     glDeleteBuffers(1, &buf);
     glDeleteQueries(1, &q);
+}
+
+/* ---------- query results written into a buffer the GPU still uses ---------- */
+
+// A query result written into a buffer is a CPU write like glBufferSubData: a
+// draw recorded before it reads the old bytes, a staged write recorded before
+// it does not land on top of it, and the next draw sees it.
+
+#define QB_W 32
+#define QB_H 32
+
+typedef struct {
+    MGLTestTarget t;
+    GLuint prog, vao, vbo, buf, q;
+} QueryBufferScene;
+
+static GLuint qbStat(GLenum which)
+{
+    GLuint v = 0;
+
+    MGLget(NULL, which, &v);
+    return v;
+}
+
+// a draw that is green where the uniform block's first word is want, else red
+static int qbSceneMake(QueryBufferScene *s, GLuint want, GLsizeiptr size)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    char fs[512], log[1024];
+    void *zeros = calloc(1, (size_t)size);
+
+    snprintf(fs, sizeof fs,
+             "#version 460 core\n"
+             "layout(std140, binding = 0) uniform B { uvec4 w; };\n"
+             "layout(location = 0) out vec4 frag;\n"
+             "void main() { frag = w.x == %uu ? vec4(0, 1, 0, 1) : vec4(1, 0, 0, 1); }\n", want);
+
+    memset(s, 0, sizeof *s);
+    if (!mgl_target_create(&s->t, QB_W, QB_H, GL_RGBA8, 0))
+    {
+        free(zeros);
+        return 0;
+    }
+
+    s->prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(s->prog, "%s", log);
+    s->vao = mgl_fullscreen_quad(&s->vbo);
+
+    glGenBuffers(1, &s->buf);
+    glBindBuffer(GL_UNIFORM_BUFFER, s->buf);
+    glBufferData(GL_UNIFORM_BUFFER, size, zeros, GL_DYNAMIC_DRAW);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 0, s->buf, 0, 16);
+    free(zeros);
+
+    glGenQueries(1, &s->q);
+    glBeginQuery(GL_TIME_ELAPSED, s->q);
+    glEndQuery(GL_TIME_ELAPSED);
+
+    mgl_target_bind(&s->t);
+    glBindVertexArray(s->vao);
+    glUseProgram(s->prog);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    return 1;
+}
+
+static void qbDraw(int right)
+{
+    glViewport(right ? QB_W / 2 : 0, 0, QB_W / 2, QB_H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+// 1 green, 0 red, -1 anything else
+static int qbHalf(const QueryBufferScene *s, int right)
+{
+    unsigned char *px = mgl_read_rgba8(&s->t), c[4] = { 0, 0, 0, 0 };
+
+    if (px)
+        mgl_pixel_at(px, &s->t, right ? 3 * QB_W / 4 : QB_W / 4, QB_H / 2, c);
+    free(px);
+
+    if (c[0] < 64 && c[1] > 192)
+        return 1;
+    if (c[0] > 192 && c[1] < 64)
+        return 0;
+    return -1;
+}
+
+static void qbSceneFree(QueryBufferScene *s)
+{
+    glBindBuffer(GL_QUERY_BUFFER, 0);
+    glDeleteQueries(1, &s->q);
+    glDeleteBuffers(1, &s->buf);
+    glDeleteProgram(s->prog);
+    glDeleteVertexArrays(1, &s->vao);
+    glDeleteBuffers(1, &s->vbo);
+    mgl_target_destroy(&s->t);
+}
+
+GPU_TEST(query_xfb, a_query_result_written_into_a_buffer_lands_after_draws_that_read_it)
+{
+    QueryBufferScene s;
+
+    if (!qbSceneMake(&s, 1, 1 << 20)) SKIP("no target");
+
+    qbDraw(0);
+
+    GLuint staged = qbStat(MGL_STAT_STAGED_BUFFER_WRITES), waits = qbStat(MGL_STAT_GPU_WAITS);
+
+    glBindBuffer(GL_QUERY_BUFFER, s.buf);
+    glGetQueryObjectuiv(s.q, GL_QUERY_RESULT_AVAILABLE, (GLuint *)0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    qbDraw(1);
+
+    CHECK_EQ_UINT(qbStat(MGL_STAT_STAGED_BUFFER_WRITES) - staged, 1);
+    CHECK_EQ_UINT(qbStat(MGL_STAT_GPU_WAITS) - waits, 0);
+    CHECK_MSG(qbHalf(&s, 0) == 0, "the draw before the query read the result, want the old zero (red)");
+    CHECK_MSG(qbHalf(&s, 1) == 1, "the draw after the query did not read the result (want green)");
+
+    qbSceneFree(&s);
+}
+
+GPU_TEST(query_xfb, a_query_result_survives_a_pending_staged_write)
+{
+    static const GLuint fill[4] = { 0xEEEEEEEEu, 0xEEEEEEEEu, 0xEEEEEEEEu, 0xEEEEEEEEu };
+    QueryBufferScene s;
+    GLuint got[4] = { 0, 0, 0, 0 };
+
+    if (!qbSceneMake(&s, 1, 1 << 20)) SKIP("no target");
+
+    qbDraw(0);
+
+    GLuint staged = qbStat(MGL_STAT_STAGED_BUFFER_WRITES);
+
+    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof fill, fill);
+    CHECK_EQ_UINT(qbStat(MGL_STAT_STAGED_BUFFER_WRITES) - staged, 1);
+
+    glBindBuffer(GL_QUERY_BUFFER, s.buf);
+    glGetQueryObjectuiv(s.q, GL_QUERY_RESULT_AVAILABLE, (GLuint *)(uintptr_t)4);
+    glGetBufferSubData(GL_QUERY_BUFFER, 0, sizeof got, got);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    CHECK_EQ_UINT(got[1], GL_TRUE);
+    CHECK_EQ_UINT(got[0], 0xEEEEEEEEu);
+    CHECK_EQ_UINT(got[2], 0xEEEEEEEEu);
+
+    qbSceneFree(&s);
+}
+
+GPU_TEST(query_xfb, a_query_result_in_a_small_uniform_buffer_reaches_the_next_draw)
+{
+    QueryBufferScene s;
+
+    if (!qbSceneMake(&s, 1, 16)) SKIP("no target");
+
+    // a read of the pixels here would end the render pass and forget what
+    // the encoder was sent, so the second draw is checked alone
+    qbDraw(1);
+
+    glBindBuffer(GL_QUERY_BUFFER, s.buf);
+    glGetQueryObjectuiv(s.q, GL_QUERY_RESULT_AVAILABLE, (GLuint *)0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    qbDraw(1);
+
+    CHECK_MSG(qbHalf(&s, 1) == 1, "the draw after the query did not read the result (want green)");
+
+    qbSceneFree(&s);
 }

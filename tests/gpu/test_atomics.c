@@ -579,3 +579,26 @@ GPU_TEST(atomics, atomic_uint_is_not_a_parameter_name)
     if (prog)
         glDeleteProgram(prog);
 }
+
+// GL 4.6 §7.7: an atomic counter buffer binding with nothing bound gives
+// undefined counter values (§6.4), not an error; the draw still happens
+GPU_TEST(atomics, a_draw_whose_counter_binding_is_empty_still_draws)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "layout(binding = 2, offset = 4) uniform atomic_uint hits;\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(0.0, 1.0, 0.0, 1.0) + 0.0 * float(atomicCounterIncrement(hits)); }\n";
+    static const unsigned char green[4] = { 0, 255, 0, 255 };
+    char log[2048] = "", why[512];
+    GLuint prog = mgl_build_program(vs, fs, log, sizeof log);
+
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    glBindBufferBase(GL_ATOMIC_COUNTER_BUFFER, 2, 0);
+    CHECK_MSG(mgl_draw_three_ways(prog, green, why, sizeof why) == 0, "unbound counters: %s", why);
+    glDeleteProgram(prog);
+}

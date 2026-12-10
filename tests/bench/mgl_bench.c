@@ -1,0 +1,859 @@
+/*
+ * Copyright (C) The MooGL Project
+ *
+ * mgl_bench.c
+ * MGL
+ *
+ * Headless frame benchmark for MooGL. Each scenario gets a fresh
+ * compatibility-profile context with a headless renderer (no window, no
+ * present, no vsync), an untimed setup, warm-up frames, then timed frames.
+ *
+ * Per timed frame:
+ *   cpu_ms        wall time from the frame's first GL call until glFlush returns
+ *   thread_cpu_ms the same span in CLOCK_THREAD_CPUTIME_ID (work, not waiting)
+ *   frame_ms      wall time from the first GL call until a glFinish after the
+ *                 flush returns, so GPU-side cost shows up
+ *   stat_*        delta of every MGL_STAT_* counter over the cpu_ms span (the
+ *                 glFinish that ends frame_ms is not counted, so gpu_waits is
+ *                 only the waits the frame's own calls caused)
+ *
+ * Usage: mgl_bench [--list] [--filter a,b] [--frames N] [--warmup N]
+ *                  [--seconds S] [--save FILE] [--compare FILE]
+ */
+
+#include <math.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/qos.h>
+#include <sys/sysctl.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "bench.h"
+#include "MGLContext.h"
+
+extern void *CppCreateMGLRendererHeadless(void *glm_ctx);
+
+/* ---------- the scenarios ---------- */
+
+extern const BenchScenario bench_draws_texture_switch;
+extern const BenchScenario bench_draws_same_state;
+extern const BenchScenario bench_draws_uniforms;
+extern const BenchScenario bench_draws_uniform_table;
+extern const BenchScenario bench_vao_switch_same_program;
+extern const BenchScenario bench_program_switch_30;
+extern const BenchScenario bench_program_switch_every;
+extern const BenchScenario bench_pass_switch;
+extern const BenchScenario bench_pass_restart_flush;
+extern const BenchScenario bench_client_arrays_alpha_test;
+extern const BenchScenario bench_client_arrays_range_elements;
+extern const BenchScenario bench_multi_draw_indirect;
+extern const BenchScenario bench_multi_draw_indirect_rewrite;
+extern const BenchScenario bench_stream_buffer_64;
+extern const BenchScenario bench_stream_buffer_4k;
+extern const BenchScenario bench_stream_buffer_unaligned;
+extern const BenchScenario bench_stream_buffer_nowrite;
+extern const BenchScenario bench_stream_submit;
+extern const BenchScenario bench_stream_submit_wrap;
+extern const BenchScenario bench_pbo_readback_fence;
+extern const BenchScenario bench_tex_sub_image;
+extern const BenchScenario bench_sprite_batch_ring;
+extern const BenchScenario bench_redundant_state;
+extern const BenchScenario bench_uniform_location_lookup;
+extern const BenchScenario bench_clear_mid_pass;
+extern const BenchScenario bench_game_frame;
+extern const BenchScenario bench_game_frame_ranged;
+extern const BenchScenario bench_present_vsync;
+
+static const BenchScenario *const kScenarios[] = {
+    &bench_draws_texture_switch,
+    &bench_draws_same_state,
+    &bench_draws_uniforms,
+    &bench_draws_uniform_table,
+    &bench_vao_switch_same_program,
+    &bench_program_switch_30,
+    &bench_program_switch_every,
+    &bench_pass_switch,
+    &bench_pass_restart_flush,
+    &bench_client_arrays_alpha_test,
+    &bench_client_arrays_range_elements,
+    &bench_multi_draw_indirect,
+    &bench_multi_draw_indirect_rewrite,
+    &bench_stream_buffer_64,
+    &bench_stream_buffer_4k,
+    &bench_stream_buffer_unaligned,
+    &bench_stream_buffer_nowrite,
+    &bench_stream_submit,
+    &bench_stream_submit_wrap,
+    &bench_pbo_readback_fence,
+    &bench_tex_sub_image,
+    &bench_sprite_batch_ring,
+    &bench_redundant_state,
+    &bench_uniform_location_lookup,
+    &bench_clear_mid_pass,
+    &bench_game_frame,
+    &bench_game_frame_ranged,
+    &bench_present_vsync,
+    NULL
+};
+
+/* ---------- counters ---------- */
+
+#define NSTATS 23
+
+static const struct { GLenum id; const char *name; } kStats[NSTATS] = {
+    { MGL_STAT_PIPELINES_BUILT,    "pipelines_built" },
+    { MGL_STAT_PIPELINE_LOOKUPS,   "pipeline_lookups" },
+    { MGL_STAT_GPU_WAITS,          "gpu_waits" },
+    { MGL_STAT_RENDER_PASSES,      "render_passes" },
+    { MGL_STAT_BUFFER_REBINDS,     "buffer_rebinds" },
+    { MGL_STAT_CPU_EXPANSIONS,     "cpu_expansions" },
+    { MGL_STAT_PROGRAM_REBUILDS,   "program_rebuilds" },
+    { MGL_STAT_ATTRIB_CONVERSIONS, "attrib_conversions" },
+    { MGL_STAT_FRAMES_PRESENTED,   "frames_presented" },
+    { MGL_STAT_SAMPLERS_BUILT,     "samplers_built" },
+    { MGL_STAT_BUFFERS_MADE,       "buffers_made" },
+    { MGL_STAT_STAGED_BUFFER_WRITES, "staged_buffer_writes" },
+    { MGL_STAT_DIRECT_BUFFER_WRITES, "direct_buffer_writes" },
+    { MGL_STAT_COMMITS,            "commits" },
+    { MGL_STAT_CLEAR_PASSES,       "clear_passes" },
+    { MGL_STAT_BUFFER_SETS,        "buffer_sets" },
+    { MGL_STAT_BUFFER_OFFSET_SETS, "buffer_offset_sets" },
+    { MGL_STAT_UNIFORM_REMAPS,     "uniform_remaps" },
+    { MGL_STAT_UNIFORM_CHUNKS,     "uniform_chunks" },
+    { MGL_STAT_TEXTURE_SETS,       "texture_sets" },
+    { MGL_STAT_PIPELINE_REUSES,    "pipeline_reuses" },
+    { MGL_STAT_ENCODER_STATE_SETS, "encoder_state_sets" },
+    { MGL_STAT_BACK_BUFFER_RESTORES, "back_buffer_restores" },
+    { MGL_STAT_DRAW_BUFFERS_MADE, "draw_buffers_made" },
+    { MGL_STAT_TEXTURE_REFILLS, "texture_refills" },
+};
+
+static void read_stats(GLuint out[NSTATS])
+{
+    for (int i = 0; i < NSTATS; i++)
+    {
+        out[i] = 0;
+        MGLget(NULL, kStats[i].id, &out[i]);
+    }
+}
+
+/* ---------- clocks ---------- */
+
+static inline uint64_t wall_ns(void)   { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static inline uint64_t thread_ns(void) { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }
+
+/* ---------- results ---------- */
+
+typedef struct {
+    const BenchScenario *sc;
+    int ran;
+    int ok;
+    char problem[1024];
+    int nframes;
+    double cpu[3], thr[3], frame[3];        // p10, median, p90
+    double stat_med[NSTATS];
+    double swap[3], fps, drain;             // windowed scenarios only
+} Result;
+
+static int cmp_double(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+
+    return (x > y) - (x < y);
+}
+
+// p10/median/p90 by nearest rank on a sorted copy
+static void quantiles(const double *v, int n, double out[3])
+{
+    double *s = malloc((size_t)n * sizeof *s);
+
+    memcpy(s, v, (size_t)n * sizeof *s);
+    qsort(s, (size_t)n, sizeof *s, cmp_double);
+    out[0] = s[(int)lround(0.10 * (n - 1))];
+    out[1] = (n % 2) ? s[n / 2] : 0.5 * (s[n / 2 - 1] + s[n / 2]);
+    out[2] = s[(int)lround(0.90 * (n - 1))];
+    free(s);
+}
+
+static void append_problem(Result *r, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+static void append_problem(Result *r, const char *fmt, ...)
+{
+    size_t len = strlen(r->problem);
+    va_list ap;
+
+    if (len && len + 3 < sizeof r->problem)
+    {
+        strcat(r->problem, "; ");
+        len += 2;
+    }
+    va_start(ap, fmt);
+    vsnprintf(r->problem + len, sizeof r->problem - len, fmt, ap);
+    va_end(ap);
+}
+
+// glGetError until clean; returns how many and the first
+static int drain_errors(GLenum *first)
+{
+    GLenum e;
+    int n = 0;
+
+    *first = GL_NO_ERROR;
+    while ((e = glGetError()) != GL_NO_ERROR && n < 64)
+    {
+        if (n == 0) *first = e;
+        n++;
+    }
+    return n;
+}
+
+static void loud(const char *scenario, const char *what)
+{
+    fprintf(stderr, "\n!!!!!!!! %s: %s\n\n", scenario, what);
+    fprintf(stdout, "!!!!!!!! %s: %s\n", scenario, what);
+    fflush(stdout);
+}
+
+/* ---------- clock keeper ---------- */
+
+// Short frames finish inside the glFinish wait of the frame before, so the
+// core idles every frame and the clock it runs the next one at drifts from run
+// to run. A thread spinning on another core of the same cluster holds the
+// cluster's clock up while a scenario runs. On by default; --no-spin turns it off.
+static volatile int g_spin_run = 0;
+static pthread_t g_spin_thread;
+
+static void *spin_main(void *arg)
+{
+    volatile uint64_t n = 0;
+
+    (void)arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    while (g_spin_run)
+        n++;
+    return NULL;
+}
+
+static void spin_start(void)
+{
+    g_spin_run = 1;
+    pthread_create(&g_spin_thread, NULL, spin_main, NULL);
+}
+
+static void spin_stop(void)
+{
+    if (!g_spin_run)
+        return;
+    g_spin_run = 0;
+    pthread_join(g_spin_thread, NULL);
+}
+
+/* ---------- running one scenario ---------- */
+
+static int g_frames = 200, g_warmup = 30, g_spin = 1;
+static double g_seconds = 0.0;
+
+// A scenario with a window of its own: setup makes the window and its context,
+// and every frame ends in a swap instead of glFlush + glFinish, so the GPU and
+// the display pace it the way they pace a game. Per timed frame:
+//   cpu_ms    the frame's GL calls, up to the swap
+//   swap_ms   time spent in the swap call
+//   frame_ms  swap return to swap return
+// fps is frames over the timed seconds (--seconds, default 3) plus the glFinish
+// after the last swap, and drain_ms that glFinish: work queued ahead of the GPU.
+static void run_windowed(const BenchScenario *sc, Result *r)
+{
+    GLMContext was = MGLgetCurrentContext();
+    void *st;
+    GLenum err;
+    int nerr, cap = 4096, n = 0, frame = 0;
+    double *cpu, *thr, *sw, *fr, *stv[NSTATS], seconds = g_seconds > 0 ? g_seconds : 3.0;
+    uint64_t loop_start, prev;
+
+    memset(r, 0, sizeof *r);
+    r->sc = sc;
+    r->ran = 1;
+
+    st = sc->setup(sc->param);
+    if (!st)
+    {
+        append_problem(r, "setup failed: %s", bench_fail_message());
+        loud(sc->name, r->problem);
+        MGLsetCurrentContext(was);
+        return;
+    }
+    drain_errors(&err);
+
+    for (int i = 0; i < g_warmup; i++, frame++)
+    {
+        sc->frame(st, frame);
+        sc->present(st);
+    }
+
+    if ((nerr = drain_errors(&err)) != 0)
+        append_problem(r, "GL error 0x%04x (%d total) during warm-up frames", err, nerr);
+
+    cpu = malloc((size_t)cap * sizeof *cpu);
+    thr = malloc((size_t)cap * sizeof *thr);
+    sw = malloc((size_t)cap * sizeof *sw);
+    fr = malloc((size_t)cap * sizeof *fr);
+    for (int s = 0; s < NSTATS; s++)
+        stv[s] = malloc((size_t)cap * sizeof *stv[s]);
+
+    loop_start = prev = wall_ns();
+
+    while (n < cap && (double)(wall_ns() - loop_start) * 1e-9 < seconds)
+    {
+        GLuint s0[NSTATS], s1[NSTATS];
+        uint64_t w0, t0, w1, t1, w2;
+
+        read_stats(s0);
+        w0 = wall_ns();
+        t0 = thread_ns();
+
+        sc->frame(st, frame);
+
+        w1 = wall_ns();
+        sc->present(st);
+        w2 = wall_ns();
+        t1 = thread_ns();
+        read_stats(s1);
+
+        cpu[n] = (double)(w1 - w0) * 1e-6;
+        thr[n] = (double)(t1 - t0) * 1e-6;
+        sw[n] = (double)(w2 - w1) * 1e-6;
+        fr[n] = (double)(w2 - prev) * 1e-6;
+        prev = w2;
+        for (int s = 0; s < NSTATS; s++)
+            stv[s][n] = (double)(s1[s] - s0[s]);
+
+        n++;
+        frame++;
+    }
+    // a GPU-bound window queues frames ahead of the screen; they count only
+    // once the GPU has drawn them
+    glFinish();
+    r->drain = (double)(wall_ns() - prev) * 1e-6;
+    r->fps = n / ((double)(wall_ns() - loop_start) * 1e-9);
+
+    if ((nerr = drain_errors(&err)) != 0)
+        append_problem(r, "GL error 0x%04x (%d total) during the timed frames", err, nerr);
+
+    {
+        char msg[512] = "";
+
+        if (!sc->verify(st, msg, sizeof msg))
+            append_problem(r, "verification failed: %s", msg[0] ? msg : "(no detail)");
+    }
+
+    r->nframes = n;
+    quantiles(cpu, n, r->cpu);
+    quantiles(thr, n, r->thr);
+    quantiles(sw, n, r->swap);
+    quantiles(fr, n, r->frame);
+    for (int s = 0; s < NSTATS; s++)
+    {
+        double q[3];
+
+        quantiles(stv[s], n, q);
+        r->stat_med[s] = q[1];
+        free(stv[s]);
+    }
+    free(cpu);
+    free(thr);
+    free(sw);
+    free(fr);
+
+    r->ok = r->problem[0] == 0;
+    if (!r->ok)
+        loud(sc->name, r->problem);
+
+    if (sc->teardown)
+        sc->teardown(st);
+
+    MGLsetCurrentContext(was);
+}
+
+static void run_one(const BenchScenario *sc, Result *r)
+{
+    GLMContext ctx, was = MGLgetCurrentContext();
+    void *st;
+    GLenum err;
+    int nerr, cap, n = 0, frame = 0;
+    double *cpu, *thr, *fr, *stv[NSTATS];
+    uint64_t loop_start;
+
+    if (sc->present)
+    {
+        run_windowed(sc, r);
+        return;
+    }
+
+    memset(r, 0, sizeof *r);
+    r->sc = sc;
+    r->ran = 1;
+
+    ctx = createGLMContextProfile(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT, GL_FLOAT,
+                                  GL_STENCIL_INDEX8, GL_UNSIGNED_BYTE, NULL, GL_CONTEXT_COMPATIBILITY_PROFILE_BIT);
+    if (!ctx)
+    {
+        append_problem(r, "could not create a compatibility-profile context");
+        loud(sc->name, r->problem);
+        return;
+    }
+
+    MGLsetCurrentContext(ctx);
+    if (!CppCreateMGLRendererHeadless(ctx))
+    {
+        append_problem(r, "headless renderer failed");
+        loud(sc->name, r->problem);
+        MGLsetCurrentContext(was);
+        destroyGLMContext(ctx);
+        return;
+    }
+
+    drain_errors(&err);
+    st = sc->setup(sc->param);
+    if (!st)
+    {
+        append_problem(r, "setup failed: %s", bench_fail_message());
+        loud(sc->name, r->problem);
+        MGLsetCurrentContext(was);
+        destroyGLMContext(ctx);
+        return;
+    }
+    glFinish();
+
+    if ((nerr = drain_errors(&err)) != 0)
+        append_problem(r, "GL error 0x%04x (%d total) during setup", err, nerr);
+
+    for (int i = 0; i < g_warmup; i++, frame++)
+    {
+        sc->frame(st, frame);
+        glFlush();
+        glFinish();
+    }
+
+    if ((nerr = drain_errors(&err)) != 0)
+        append_problem(r, "GL error 0x%04x (%d total) during warm-up frames", err, nerr);
+
+    cap = g_seconds > 0 ? 4096 : g_frames;
+    cpu = malloc((size_t)cap * sizeof *cpu);
+    thr = malloc((size_t)cap * sizeof *thr);
+    fr = malloc((size_t)cap * sizeof *fr);
+    for (int s = 0; s < NSTATS; s++)
+        stv[s] = malloc((size_t)cap * sizeof *stv[s]);
+
+    loop_start = wall_ns();
+
+    for (;;)
+    {
+        GLuint s0[NSTATS], s1[NSTATS];
+        uint64_t w0, t0, w1, t1, w2;
+
+        if (g_seconds > 0)
+        {
+            if ((double)(wall_ns() - loop_start) * 1e-9 >= g_seconds)
+                break;
+        }
+        else if (n >= g_frames)
+            break;
+
+        if (n == cap)
+        {
+            cap *= 2;
+            cpu = realloc(cpu, (size_t)cap * sizeof *cpu);
+            thr = realloc(thr, (size_t)cap * sizeof *thr);
+            fr = realloc(fr, (size_t)cap * sizeof *fr);
+            for (int s = 0; s < NSTATS; s++)
+                stv[s] = realloc(stv[s], (size_t)cap * sizeof *stv[s]);
+        }
+
+        read_stats(s0);
+        w0 = wall_ns();
+        t0 = thread_ns();
+
+        sc->frame(st, frame);
+        glFlush();
+
+        t1 = thread_ns();
+        w1 = wall_ns();
+        read_stats(s1);
+
+        glFinish();
+        w2 = wall_ns();
+
+        cpu[n] = (double)(w1 - w0) * 1e-6;
+        thr[n] = (double)(t1 - t0) * 1e-6;
+        fr[n] = (double)(w2 - w0) * 1e-6;
+        for (int s = 0; s < NSTATS; s++)
+            stv[s][n] = (double)(s1[s] - s0[s]);
+
+        n++;
+        frame++;
+    }
+
+    if ((nerr = drain_errors(&err)) != 0)
+        append_problem(r, "GL error 0x%04x (%d total) during the timed frames", err, nerr);
+
+    {
+        char msg[512] = "";
+
+        if (!sc->verify(st, msg, sizeof msg))
+            append_problem(r, "verification failed: %s", msg[0] ? msg : "(no detail)");
+    }
+
+    if ((nerr = drain_errors(&err)) != 0)
+        append_problem(r, "GL error 0x%04x (%d total) during verification readback", err, nerr);
+
+    r->nframes = n;
+    quantiles(cpu, n, r->cpu);
+    quantiles(thr, n, r->thr);
+    quantiles(fr, n, r->frame);
+    for (int s = 0; s < NSTATS; s++)
+    {
+        double q[3];
+
+        quantiles(stv[s], n, q);
+        r->stat_med[s] = q[1];
+        free(stv[s]);
+    }
+    free(cpu);
+    free(thr);
+    free(fr);
+
+    r->ok = r->problem[0] == 0;
+    if (!r->ok)
+        loud(sc->name, r->problem);
+
+    if (sc->teardown)
+        sc->teardown(st);
+
+    MGLsetCurrentContext(was);
+    destroyGLMContext(ctx);
+}
+
+/* ---------- output ---------- */
+
+typedef struct { char scenario[64]; char metric[64]; double value; } Metric;
+
+typedef struct { Metric *m; int n, cap; } MetricList;
+
+static void metric_add(MetricList *l, const char *sc, const char *metric, double v)
+{
+    if (l->n == l->cap)
+    {
+        l->cap = l->cap ? l->cap * 2 : 256;
+        l->m = realloc(l->m, (size_t)l->cap * sizeof *l->m);
+    }
+    snprintf(l->m[l->n].scenario, sizeof l->m[l->n].scenario, "%s", sc);
+    snprintf(l->m[l->n].metric, sizeof l->m[l->n].metric, "%s", metric);
+    l->m[l->n].value = v;
+    l->n++;
+}
+
+static const Metric *metric_find(const MetricList *l, const char *sc, const char *metric)
+{
+    for (int i = 0; i < l->n; i++)
+        if (!strcmp(l->m[i].scenario, sc) && !strcmp(l->m[i].metric, metric))
+            return &l->m[i];
+    return NULL;
+}
+
+static void collect(const Result *res, int nres, MetricList *l)
+{
+    for (int i = 0; i < nres; i++)
+    {
+        const Result *r = &res[i];
+        const char *nm = r->sc->name;
+
+        if (!r->ran)
+            continue;
+
+        metric_add(l, nm, "ok", r->ok ? 1 : 0);
+        if (r->nframes == 0)
+            continue;
+
+        metric_add(l, nm, "cpu_ms", r->cpu[1]);
+        metric_add(l, nm, "cpu_ms_p10", r->cpu[0]);
+        metric_add(l, nm, "cpu_ms_p90", r->cpu[2]);
+        metric_add(l, nm, "thread_cpu_ms", r->thr[1]);
+        metric_add(l, nm, "thread_cpu_ms_p10", r->thr[0]);
+        metric_add(l, nm, "thread_cpu_ms_p90", r->thr[2]);
+        metric_add(l, nm, "frame_ms", r->frame[1]);
+        metric_add(l, nm, "frame_ms_p10", r->frame[0]);
+        metric_add(l, nm, "frame_ms_p90", r->frame[2]);
+        if (r->sc->present)
+        {
+            metric_add(l, nm, "fps", r->fps);
+            metric_add(l, nm, "drain_ms", r->drain);
+            metric_add(l, nm, "swap_ms", r->swap[1]);
+            metric_add(l, nm, "swap_ms_p10", r->swap[0]);
+            metric_add(l, nm, "swap_ms_p90", r->swap[2]);
+        }
+
+        for (int s = 0; s < NSTATS; s++)
+            if (r->stat_med[s] != 0.0)
+            {
+                char name[64];
+
+                snprintf(name, sizeof name, "stat_%s", kStats[s].name);
+                metric_add(l, nm, name, r->stat_med[s]);
+            }
+    }
+}
+
+static void print_table(const Result *res, int nres)
+{
+    printf("\n%-34s %8s %17s %8s %8s %17s %6s %5s  %s\n",
+           "scenario", "cpu_ms", "[p10 .. p90]", "thr_ms", "frame_ms", "[p10 .. p90]",
+           "passes", "waits", "status");
+
+    for (int i = 0; i < nres; i++)
+    {
+        const Result *r = &res[i];
+        char counters[512] = "";
+        size_t len = 0;
+
+        if (!r->ran)
+            continue;
+
+        if (r->nframes == 0)
+        {
+            printf("%-34s %8s %17s %8s %8s %17s %6s %5s  FAILED\n", r->sc->name, "-", "-", "-", "-", "-", "-", "-");
+            continue;
+        }
+
+        printf("%-34s %8.3f [%6.3f .. %6.3f] %8.3f %8.3f [%6.3f .. %6.3f] %6.0f %5.0f  %s\n",
+               r->sc->name, r->cpu[1], r->cpu[0], r->cpu[2], r->thr[1],
+               r->frame[1], r->frame[0], r->frame[2],
+               r->stat_med[3], r->stat_med[2], r->ok ? "ok" : "FAILED");
+
+        for (int s = 0; s < NSTATS; s++)
+        {
+            if (s == 2 || s == 3 || r->stat_med[s] == 0.0)
+                continue;
+            len += (size_t)snprintf(counters + len, sizeof counters - len, "%s%s=%.0f",
+                                    len ? " " : "", kStats[s].name, r->stat_med[s]);
+        }
+        if (len)
+            printf("%-34s   per-frame median: %s\n", "", counters);
+        if (r->sc->present)
+            printf("%-34s   drawn %.1f fps, swap blocked %.3f ms [%.3f .. %.3f], %.1f ms queued at the end\n", "",
+                   r->fps, r->swap[1], r->swap[0], r->swap[2], r->drain);
+    }
+}
+
+static void print_bench_lines(FILE *f, const MetricList *l)
+{
+    for (int i = 0; i < l->n; i++)
+        fprintf(f, "BENCH %s %s %.6g\n", l->m[i].scenario, l->m[i].metric, l->m[i].value);
+}
+
+static int load_metrics(const char *path, MetricList *l)
+{
+    FILE *f = fopen(path, "r");
+    char line[512];
+
+    if (!f)
+        return 0;
+
+    while (fgets(line, sizeof line, f))
+    {
+        char sc[64], metric[64];
+        double v;
+
+        if (sscanf(line, "BENCH %63s %63s %lf", sc, metric, &v) == 3)
+            metric_add(l, sc, metric, v);
+    }
+    fclose(f);
+    return 1;
+}
+
+static void print_compare(const MetricList *now, const MetricList *old, const char *path)
+{
+    printf("\ncompared with %s (change = new vs old; negative is faster/fewer)\n", path);
+    printf("%-34s %-26s %12s %12s %9s\n", "scenario", "metric", "old", "new", "change");
+
+    for (int i = 0; i < now->n; i++)
+    {
+        const Metric *m = &now->m[i];
+        const Metric *o = metric_find(old, m->scenario, m->metric);
+
+        if (!o)
+            printf("%-34s %-26s %12s %12.4f %9s\n", m->scenario, m->metric, "-", m->value, "new");
+        else if (o->value == 0.0)
+            printf("%-34s %-26s %12.4f %12.4f %9s\n", m->scenario, m->metric, o->value, m->value,
+                   m->value == 0.0 ? "+0.0%" : "inf");
+        else
+            printf("%-34s %-26s %12.4f %12.4f %+8.1f%%\n", m->scenario, m->metric, o->value, m->value,
+                   100.0 * (m->value - o->value) / o->value);
+    }
+
+    // counters that went to zero, for scenarios that ran this time
+    for (int i = 0; i < old->n; i++)
+    {
+        const Metric *o = &old->m[i];
+
+        if (strncmp(o->metric, "stat_", 5) || metric_find(now, o->scenario, o->metric))
+            continue;
+        if (metric_find(now, o->scenario, "cpu_ms"))
+            printf("%-34s %-26s %12.4f %12.4f %+8.1f%%\n", o->scenario, o->metric, o->value, 0.0, -100.0);
+    }
+}
+
+/* ---------- main ---------- */
+
+static int matches(const char *name, const char *filter)
+{
+    char buf[512];
+    char *tok, *save = NULL;
+
+    if (!filter || !*filter)
+        return 1;
+
+    snprintf(buf, sizeof buf, "%s", filter);
+    for (tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save))
+        if (strstr(name, tok))
+            return 1;
+    return 0;
+}
+
+static void usage(void)
+{
+    printf("usage: mgl_bench [options]\n"
+           "  --list             list scenarios and exit\n"
+           "  --filter a[,b...]  run scenarios whose name contains any substring\n"
+           "  --frames N         timed frames per scenario (default 200)\n"
+           "  --warmup N         untimed warm-up frames (default 30)\n"
+           "  --seconds S        time frames for S seconds instead of a count (for sampling)\n"
+           "  --no-spin          do not run the clock-keeping spinner thread\n"
+           "  --save FILE        write the BENCH lines to FILE\n"
+           "  --compare FILE     print each metric's change against a saved run\n");
+}
+
+int main(int argc, char **argv)
+{
+    const char *filter = NULL, *save = NULL, *compare = NULL;
+    int list = 0, count = 0, nres = 0, failed = 0;
+    Result *res;
+    MetricList now = { 0 };
+
+    for (int i = 1; i < argc; i++)
+    {
+        const char *a = argv[i];
+        const char *v = i + 1 < argc ? argv[i + 1] : NULL;
+
+        if (!strcmp(a, "--list")) list = 1;
+        else if (!strcmp(a, "--filter") && v) { filter = v; i++; }
+        else if (!strcmp(a, "--frames") && v) { g_frames = atoi(v); i++; }
+        else if (!strcmp(a, "--warmup") && v) { g_warmup = atoi(v); i++; }
+        else if (!strcmp(a, "--seconds") && v) { g_seconds = atof(v); i++; }
+        else if (!strcmp(a, "--no-spin")) g_spin = 0;
+        else if (!strcmp(a, "--save") && v) { save = v; i++; }
+        else if (!strcmp(a, "--compare") && v) { compare = v; i++; }
+        else if (!strcmp(a, "--help") || !strcmp(a, "-h")) { usage(); return 0; }
+        else { fprintf(stderr, "unknown or incomplete option: %s\n", a); usage(); return 2; }
+    }
+
+    if (g_frames < 1) g_frames = 1;
+    if (g_warmup < 0) g_warmup = 0;
+
+    if (list)
+    {
+        for (int i = 0; kScenarios[i]; i++)
+            printf("%-34s %s\n", kScenarios[i]->name, kScenarios[i]->desc);
+        return 0;
+    }
+
+    // scenarios raise no errors on purpose; keep MooGL's logging out of the timing
+    if (!getenv("MGL_LOG_LEVEL"))
+        setenv("MGL_LOG_LEVEL", "0", 1);
+
+    // the render thread of a game is interactive work; keep the scheduler from
+    // putting this one on efficiency cores or letting it drift between them
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
+    {
+        char model[128] = "?", os[64] = "?";
+        size_t len = sizeof model;
+
+        sysctlbyname("hw.model", model, &len, NULL, 0);
+        len = sizeof os;
+        sysctlbyname("kern.osproductversion", os, &len, NULL, 0);
+        printf("mgl_bench pid %d  machine %s  macOS %s  frames %d  warmup %d  spinner %s%s\n",
+               (int)getpid(), model, os, g_frames, g_warmup, g_spin ? "on" : "off",
+               g_seconds > 0 ? "  (timed by --seconds)" : "");
+        fflush(stdout);
+    }
+
+    if (g_spin)
+        spin_start();
+
+    for (int i = 0; kScenarios[i]; i++)
+        count++;
+    res = calloc((size_t)count, sizeof *res);
+
+    for (int i = 0; kScenarios[i]; i++)
+    {
+        if (!matches(kScenarios[i]->name, filter))
+            continue;
+
+        // a window on the display only when asked for by name
+        if (kScenarios[i]->present && (!filter || !strstr(filter, kScenarios[i]->name)))
+            continue;
+
+        fprintf(stderr, "running %s ...\n", kScenarios[i]->name);
+        run_one(kScenarios[i], &res[nres]);
+        if (!res[nres].ok)
+            failed++;
+        nres++;
+    }
+
+    spin_stop();
+
+    if (nres == 0)
+    {
+        fprintf(stderr, "no scenario matches %s\n", filter ? filter : "");
+        return 2;
+    }
+
+    print_table(res, nres);
+    collect(res, nres, &now);
+    printf("\n");
+    print_bench_lines(stdout, &now);
+
+    if (save)
+    {
+        FILE *f = fopen(save, "w");
+
+        if (!f)
+            fprintf(stderr, "cannot write %s\n", save);
+        else
+        {
+            fprintf(f, "# mgl_bench frames %d warmup %d\n", g_frames, g_warmup);
+            print_bench_lines(f, &now);
+            fclose(f);
+            printf("\nsaved %s\n", save);
+        }
+    }
+
+    if (compare)
+    {
+        MetricList old = { 0 };
+
+        if (!load_metrics(compare, &old))
+            fprintf(stderr, "cannot read %s\n", compare);
+        else
+            print_compare(&now, &old, compare);
+    }
+
+    if (failed)
+        printf("\n%d scenario(s) FAILED: their numbers do not measure what they claim\n", failed);
+
+    return failed ? 1 : 0;
+}

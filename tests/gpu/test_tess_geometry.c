@@ -1312,3 +1312,298 @@ GPU_TEST(tess_geometry, same_location_names_pass_through_every_stage)
     glDeleteProgram(prog);
     mgl_target_destroy(&target);
 }
+
+// GLSL 4.60 section 7.1.1: each stage may redeclare gl_PerVertex, on its input
+// side, its output side or both, with only the members it uses.
+GPU_TEST(tess_geometry, redeclared_per_vertex_blocks_link_at_every_stage)
+{
+    static const char *vs_body =
+        "out vec4 vs_tcs;\n"
+        "out gl_PerVertex { vec4 gl_Position; };\n"
+        "void main() { vs_tcs = vec4(0.0, 1.0, 0.0, 1.0); gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n";
+    static const char *tcs_body =
+        "layout(vertices = 1) out;\n"
+        "in vec4 vs_tcs[];\n"
+        "out vec4 tcs_tes[];\n"
+        "in gl_PerVertex { vec4 gl_Position; } gl_in[gl_MaxPatchVertices];\n"
+        "out gl_PerVertex { vec4 gl_Position; } gl_out[];\n"
+        "uniform float segments;\n"
+        "void main() {\n"
+        "    tcs_tes[gl_InvocationID] = vs_tcs[0];\n"
+        "    gl_out[gl_InvocationID].gl_Position = gl_in[0].gl_Position;\n"
+        "    gl_TessLevelOuter[0] = 1.0;\n"
+        "    gl_TessLevelOuter[1] = segments;\n"
+        "    gl_TessLevelOuter[2] = 1.0;\n"
+        "    gl_TessLevelOuter[3] = 1.0;\n"
+        "    gl_TessLevelInner[0] = 1.0;\n"
+        "    gl_TessLevelInner[1] = 1.0;\n"
+        "}\n";
+    static const char *tes_body =
+        "layout(isolines, point_mode) in;\n"
+        "in vec4 tcs_tes[];\n"
+        "out vec4 tes_gs;\n"
+        "in gl_PerVertex { vec4 gl_Position; } gl_in[];\n"
+        "out gl_PerVertex { vec4 gl_Position; };\n"
+        "void main() {\n"
+        "    tes_gs = tcs_tes[0];\n"
+        "    gl_Position = vec4(gl_TessCoord.x * 1.6 - 0.8 + gl_in[0].gl_Position.x, 0.0, 0.0, 1.0);\n"
+        "}\n";
+    static const char *gs_body =
+        "layout(points) in;\n"
+        "layout(triangle_strip, max_vertices = 4) out;\n"
+        "in vec4 tes_gs[];\n"
+        "out vec4 gs_fs;\n"
+        "in gl_PerVertex { vec4 gl_Position; } gl_in[];\n"
+        "out gl_PerVertex { vec4 gl_Position; };\n"
+        "void main() {\n"
+        "    vec4 c = gl_in[0].gl_Position;\n"
+        "    for (int i = 0; i < 4; i++) {\n"
+        "        vec2 d = vec2((i & 1) != 0 ? 0.1 : -0.1, (i & 2) != 0 ? 0.1 : -0.1);\n"
+        "        gs_fs = tes_gs[0];\n"
+        "        gl_Position = vec4(c.xy + d, 0.0, 1.0);\n"
+        "        EmitVertex();\n"
+        "    }\n"
+        "    EndPrimitive();\n"
+        "}\n";
+    static const char *versions[2] = { "#version 430 core\n", "#version 460 core\n" };
+    const char *bodies[5] = { vs_body, tcs_body, tes_body, gs_body, NULL };
+    const GLenum stages[5] = { GL_VERTEX_SHADER, GL_TESS_CONTROL_SHADER, GL_TESS_EVALUATION_SHADER,
+                               GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER };
+
+    for (int ver = 0; ver < 2; ver++)
+        for (int with_gs = 0; with_gs < 2; with_gs++)
+        {
+            char srcs[5][2048], log[4096] = "";
+            GLuint prog = glCreateProgram();
+            GLint ok = 1;
+            MGLTestTarget t;
+
+            for (int i = 0; i < 4; i++)
+                snprintf(srcs[i], sizeof srcs[i], "%s%s", versions[ver], bodies[i]);
+            // without a geometry stage the evaluation stage's point is drawn
+            snprintf(srcs[4], sizeof srcs[4], "%s%s", versions[ver],
+                     with_gs ? "in vec4 gs_fs;\nout vec4 o;\nvoid main() { o = gs_fs; }\n"
+                             : "in vec4 tes_gs;\nout vec4 o;\nvoid main() { o = tes_gs; }\n");
+
+            for (int i = 0; i < 5 && ok; i++)
+            {
+                if (i == 3 && !with_gs)
+                    continue;
+
+                const char *src = srcs[i];
+                GLuint sh = glCreateShader(stages[i]);
+
+                glShaderSource(sh, 1, &src, NULL);
+                glCompileShader(sh);
+                glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+                if (!ok)
+                    glGetShaderInfoLog(sh, sizeof log, NULL, log);
+                glAttachShader(prog, sh);
+                glDeleteShader(sh);
+            }
+
+            if (ok)
+            {
+                glLinkProgram(prog);
+                glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+                if (!ok)
+                    glGetProgramInfoLog(prog, sizeof log, NULL, log);
+            }
+
+            CHECK_MSG(ok, "%.17s%s: %s", versions[ver], with_gs ? " with a geometry stage" : "", log);
+            if (!ok)
+            {
+                glDeleteProgram(prog);
+                continue;
+            }
+
+            if (with_gs)
+            {
+                CHECK(mgl_target_create(&t, 64, 16, GL_RGBA8, 0));
+                glUseProgram(prog);
+                glUniform1f(glGetUniformLocation(prog, "segments"), 2.0f);
+                drawPatch(prog, &t);
+                checkSquares(&t, (const float[]){ -0.8f, 0.0f, 0.8f }, 3);
+                mgl_target_destroy(&t);
+            }
+
+            glUseProgram(0);
+            glDeleteProgram(prog);
+        }
+}
+
+// The evaluation stage lays out its own capture with xfb_buffer, xfb_offset
+// and xfb_stride, with no geometry shader after it: the stage MGL puts there
+// has to record what the qualifiers say.
+GPU_TEST(tess_geometry, evaluation_stage_records_its_own_layout)
+{
+    static const char *tes_points =
+        "#version 460 core\n"
+        "layout(isolines, point_mode) in;\n"
+        "layout(xfb_buffer = 0, xfb_offset = 0) out float u;\n"
+        "layout(xfb_buffer = 1, xfb_stride = 12, xfb_offset = 4) out vec2 w;\n"
+        "void main() {\n"
+        "    u = gl_TessCoord.x;\n"
+        "    w = vec2(gl_TessCoord.x + 10.0, 7.0);\n"
+        "    gl_Position = vec4(gl_TessCoord.x, 0.0, 0.0, 1.0);\n"
+        "}\n";
+    static const char *tes_tris =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(xfb_buffer = 0, xfb_offset = 0) out float u;\n"
+        "layout(xfb_buffer = 1, xfb_stride = 12, xfb_offset = 4) out vec2 w;\n"
+        "void main() {\n"
+        "    u = 1.0;\n"
+        "    w = vec2(2.0, 7.0);\n"
+        "    gl_Position = vec4(gl_TessCoord.xy, 0.0, 1.0);\n"
+        "}\n";
+    static const char *vs =
+        "#version 460 core\n"
+        "void main() { gl_Position = vec4(0.0); }\n";
+    // gl_Position recorded through the built-in block, and a block of its own
+    static const char *tes_blocks =
+        "#version 460 core\n"
+        "layout(isolines, point_mode) in;\n"
+        "out gl_PerVertex { layout(xfb_buffer = 0, xfb_offset = 4) vec4 gl_Position; };\n"
+        "layout(xfb_buffer = 0, xfb_offset = 0) out float u;\n"
+        "layout(xfb_buffer = 1, xfb_stride = 12) out Blk { layout(xfb_offset = 4) vec2 w; } blk;\n"
+        "void main() {\n"
+        "    u = gl_TessCoord.x;\n"
+        "    blk.w = vec2(gl_TessCoord.x + 10.0, 7.0);\n"
+        "    gl_Position = vec4(gl_TessCoord.x, 3.0, 4.0, 5.0);\n"
+        "}\n";
+    static const char *fs_blocks =
+        "#version 460 core\n"
+        "in float u;\n"
+        "in Blk { vec2 w; } blk;\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(u, blk.w, 1.0); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "in float u;\n"
+        "in vec2 w;\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(u, w, 1.0); }\n";
+
+    for (int kind = 0; kind < 3; kind++)
+    {
+        int tris = kind == 1, blocks = kind == 2;
+        const char *srcs[3] = { vs, tris ? tes_tris : blocks ? tes_blocks : tes_points, blocks ? fs_blocks : fs };
+        const GLenum stages[3] = { GL_VERTEX_SHADER, GL_TESS_EVALUATION_SHADER, GL_FRAGMENT_SHADER };
+        char log[4096] = "";
+        GLuint prog = glCreateProgram();
+        GLint ok = 0;
+
+        for (int i = 0; i < 3; i++)
+        {
+            GLuint sh = glCreateShader(stages[i]);
+
+            glShaderSource(sh, 1, &srcs[i], NULL);
+            glCompileShader(sh);
+            glAttachShader(prog, sh);
+            glDeleteShader(sh);
+        }
+
+        glLinkProgram(prog);
+        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        if (!ok)
+            glGetProgramInfoLog(prog, sizeof log, NULL, log);
+        CHECK_MSG(ok, "%s: did not link: %s", tris ? "triangles" : blocks ? "blocks" : "points", log);
+        if (!ok)
+        {
+            glDeleteProgram(prog);
+            continue;
+        }
+
+        GLfloat outer[4] = { 1.0f, 2.0f, 1.0f, 1.0f }, inner[2] = { 1.0f, 1.0f };
+        GLfloat got0[16], got1[12];
+        GLuint buf[2], vao = 0, q = 0, written = 0;
+
+        if (tris)
+            outer[1] = 1.0f;
+
+        for (int i = 0; i < 16; i++) got0[i] = -1.0f;
+        for (int i = 0; i < 12; i++) got1[i] = -1.0f;
+
+        glGenBuffers(2, buf);
+        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buf[0]);
+        glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof got0, got0, GL_DYNAMIC_READ);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buf[0]);
+        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buf[1]);
+        glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof got1, got1, GL_DYNAMIC_READ);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 1, buf[1]);
+
+        glGenQueries(1, &q);
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        glUseProgram(prog);
+        glPatchParameteri(GL_PATCH_VERTICES, 1);
+        glPatchParameterfv(GL_PATCH_DEFAULT_OUTER_LEVEL, outer);
+        glPatchParameterfv(GL_PATCH_DEFAULT_INNER_LEVEL, inner);
+        glEnable(GL_RASTERIZER_DISCARD);
+        glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, q);
+        glBeginTransformFeedback(tris ? GL_TRIANGLES : GL_POINTS);
+        glDrawArrays(GL_PATCHES, 0, 1);
+        glEndTransformFeedback();
+        glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+        glDisable(GL_RASTERIZER_DISCARD);
+        glGetQueryObjectuiv(q, GL_QUERY_RESULT, &written);
+        CHECK_EQ_UINT(GL_NO_ERROR, glGetError());
+
+        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buf[0]);
+        glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof got0, got0);
+        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buf[1]);
+        glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof got1, got1);
+
+        if (blocks)
+        {
+            // u then gl_Position, 20 bytes a point
+            CHECK_MSG(written == 3, "blocks: %u primitives recorded, want 3", written);
+            for (int v = 0; v < 3; v++)
+            {
+                const GLfloat *r = got0 + 5 * v;
+
+                CHECK_MSG(r[0] == 0.5f * (float)v && r[1] == 0.5f * (float)v && r[2] == 3.0f && r[3] == 4.0f &&
+                          r[4] == 5.0f, "blocks: point %d in buffer 0 is %g | %g %g %g %g", v, r[0], r[1], r[2],
+                          r[3], r[4]);
+            }
+            CHECK_MSG(got0[15] == -1.0f, "blocks: buffer 0 written past the third point");
+            CHECK_MSG(got1[1] == 10.0f && got1[2] == 7.0f && got1[4] == 10.5f && got1[7] == 11.0f && got1[9] == -1.0f,
+                      "blocks: buffer 1 holds %g %g %g | %g %g %g | %g %g %g | %g",
+                      got1[0], got1[1], got1[2], got1[3], got1[4], got1[5], got1[6], got1[7], got1[8], got1[9]);
+        }
+        else if (!tris)
+        {
+            // three points along the line; buffer 1 holds w at 4 of every 12 bytes
+            CHECK_MSG(written == 3, "points: %u primitives recorded, want 3", written);
+            CHECK_MSG(got0[0] == 0.0f && got0[1] == 0.5f && got0[2] == 1.0f && got0[3] == -1.0f,
+                      "points: buffer 0 holds %g %g %g %g, want 0 0.5 1 then untouched",
+                      got0[0], got0[1], got0[2], got0[3]);
+            CHECK_MSG(got1[0] == -1.0f && got1[1] == 10.0f && got1[2] == 7.0f &&
+                      got1[3] == -1.0f && got1[4] == 10.5f && got1[5] == 7.0f &&
+                      got1[6] == -1.0f && got1[7] == 11.0f && got1[8] == 7.0f && got1[9] == -1.0f,
+                      "points: buffer 1 holds %g %g %g | %g %g %g | %g %g %g | %g",
+                      got1[0], got1[1], got1[2], got1[3], got1[4], got1[5], got1[6], got1[7], got1[8], got1[9]);
+        }
+        else
+        {
+            // one triangle at the lowest levels: three vertices
+            CHECK_MSG(written == 1, "triangles: %u primitives recorded, want 1", written);
+            CHECK_MSG(got0[0] == 1.0f && got0[1] == 1.0f && got0[2] == 1.0f && got0[3] == -1.0f,
+                      "triangles: buffer 0 holds %g %g %g %g, want 1 1 1 then untouched",
+                      got0[0], got0[1], got0[2], got0[3]);
+            CHECK_MSG(got1[0] == -1.0f && got1[1] == 2.0f && got1[2] == 7.0f &&
+                      got1[4] == 2.0f && got1[5] == 7.0f && got1[7] == 2.0f && got1[8] == 7.0f && got1[9] == -1.0f,
+                      "triangles: buffer 1 holds %g %g %g | %g %g %g | %g %g %g | %g",
+                      got1[0], got1[1], got1[2], got1[3], got1[4], got1[5], got1[6], got1[7], got1[8], got1[9]);
+        }
+
+        outer[1] = 1.0f;
+        glPatchParameterfv(GL_PATCH_DEFAULT_OUTER_LEVEL, outer);
+        glUseProgram(0);
+        glDeleteProgram(prog);
+        glDeleteQueries(1, &q);
+        glDeleteBuffers(2, buf);
+        glDeleteVertexArrays(1, &vao);
+    }
+}

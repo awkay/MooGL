@@ -22,6 +22,7 @@
 #include <mach/mach_init.h>
 #include <mach/vm_map.h>
 #include <limits.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <stdint.h>
 
@@ -32,6 +33,7 @@
 #include "pixel_convert.h"
 #include "mgl_safety.h"
 #include "mgl_log.h"
+#include "primitive_expand.h"
 
 // Used to recover from a corrupted context pointer (e.g. small non-NULL values like 0x2f)
 extern void mgl_lazy_init(void);
@@ -67,6 +69,13 @@ GLuint bufferIndexFromTarget(GLMContext ctx, GLenum target)
     return 0xFFFFFFFF;
 }
 
+uint64_t mglBindSerialLast = 0;
+
+uint64_t mglNextBindSerial(void)
+{
+    return __atomic_add_fetch(&mglBindSerialLast, 1, __ATOMIC_RELAXED);
+}
+
 Buffer *newBuffer(GLMContext ctx, GLenum target, GLuint name)
 {
     Buffer *ptr;
@@ -80,6 +89,7 @@ Buffer *newBuffer(GLMContext ctx, GLenum target, GLuint name)
     }
 
     bzero(ptr, sizeof(Buffer));
+    ptr->data.bind_serial = mglNextBindSerial();
 
     ptr->name = name;
     ptr->target = target;
@@ -95,6 +105,226 @@ Buffer *newBuffer(GLMContext ctx, GLenum target, GLuint name)
     return ptr;
 }
 
+// A glReadPixels into a pixel pack buffer is the way to read pixels without
+// waiting for them: the application collects the bytes a frame or two later.
+// So the copy is only recorded, and the bytes are brought into the buffer the
+// first time something could see them -- a read, a write, a map, or the buffer
+// being used for anything but packing. Project Zomboid's Viewpoint mod reads
+// several pixels this way each frame, and every one waited for the GPU.
+typedef struct PendingRead_t {
+    struct PendingRead_t *next;
+    uint64_t    owner_id;   // busyId() of the context whose renderer recorded the read
+    void        *handle;
+    size_t      offset, bytes;
+    GLuint      pitch, pixel_size, fixups;
+    GLenum      format, type;
+    GLsizei     width, height;
+} PendingRead;
+
+#define MGL_PENDING_READS_MAX 16
+
+static uint64_t busyId(GLMContext ctx);
+
+static PendingRead *landReads(GLMContext ctx, Buffer *ptr, PendingRead *r);
+
+// a landing on this thread, which a nested one must not wait for
+static __thread int landingDepth;
+
+static void waitForLandings(Buffer *ptr)
+{
+    while (landingDepth == 0 && __atomic_load_n(&ptr->pending_landing, __ATOMIC_ACQUIRE) > 0)
+        usleep(50);
+}
+
+// Reads are deferred only while a context is alone in its group, but ones
+// left from then can be landed by two contexts on two threads at once, which
+// would take the same list and release each handle twice. So the list is
+// taken whole under the group's lock, and the buffer counted as landing; the
+// lock is let go before the bytes arrive, since that may wait for the GPU and
+// every hash lookup of another context takes the same lock. With company an
+// empty list does not mean the bytes are there: another context may be
+// landing them, and the count is what waits for it. A context alone with no
+// reads waiting skips all of it.
+void mglBufferFinishReads(GLMContext ctx, Buffer *ptr)
+{
+    MGLShareGroup *g = ctx->state.share;
+    PendingRead *r, *left;
+
+    if (g == NULL)
+    {
+        PendingRead **tail;
+
+        r = ptr->pending_reads;
+        ptr->pending_reads = NULL;
+        left = landReads(ctx, ptr, r);
+        for (tail = &left; *tail; tail = &(*tail)->next)
+            ;
+        *tail = ptr->pending_reads;
+        ptr->pending_reads = left;
+        return;
+    }
+
+    if (__atomic_load_n(&ptr->pending_reads, __ATOMIC_ACQUIRE) == NULL &&
+        __atomic_load_n(&g->context_count, __ATOMIC_ACQUIRE) < 2)
+        return;
+
+    pthread_mutex_lock(&g->lock);
+    r = ptr->pending_reads;
+    ptr->pending_reads = NULL;
+    if (r)
+        __atomic_add_fetch(&ptr->pending_landing, 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&g->lock);
+
+    if (r == NULL)
+    {
+        waitForLandings(ptr);
+        return;
+    }
+
+    landingDepth++;
+    left = landReads(ctx, ptr, r);
+    landingDepth--;
+
+    // reads another context has still to send go back first, ahead of any
+    // recorded meanwhile
+    if (left)
+    {
+        PendingRead **tail = &left;
+
+        pthread_mutex_lock(&g->lock);
+        while (*tail)
+            tail = &(*tail)->next;
+        *tail = ptr->pending_reads;
+        ptr->pending_reads = left;
+        pthread_mutex_unlock(&g->lock);
+    }
+
+    __atomic_sub_fetch(&ptr->pending_landing, 1, __ATOMIC_ACQ_REL);
+}
+
+// Lands the list r, oldest first; returns the reads from the first that
+// cannot land yet on.
+static PendingRead *landReads(GLMContext ctx, Buffer *ptr, PendingRead *r)
+{
+    bool landed = false;
+
+    while (r)
+    {
+        PendingRead *next = r->next;
+        GLubyte *base = (GLubyte *)ptr->data.buffer_data;
+        bool fits = base && r->offset <= ptr->data.buffer_size && r->bytes <= ptr->data.buffer_size - r->offset;
+        void *at = fits ? base + r->offset : NULL;
+
+        if (r->owner_id == busyId(ctx))
+            ctx->mtl_funcs.mtlReadPixelsEnd(ctx, r->handle, at, r->pitch, r->format, r->type);
+        // another context's read: until its owner sends the copy, GL does not
+        // make it visible here (GL 4.6 section 5.3), and its renderer belongs
+        // to another thread and may be gone
+        else if (!ctx->mtl_funcs.mtlReadPixelsCollect(ctx, r->handle, at, r->pitch, r->format, r->type))
+            break;
+
+        if (fits)
+            mglReadPixelsFixups(at, r->pitch, r->format, r->type, r->width, r->height, r->pixel_size, r->fixups);
+
+        free(r);
+        r = next;
+        landed = true;
+    }
+
+    if (landed)
+    {
+        ptr->data.version++;
+        ptr->data.dirty_bits |= DIRTY_BUFFER_DATA;
+        ctx->state.dirty_bits |= DIRTY_BUFFER;
+    }
+
+    return r;
+}
+
+// the storage is going away, and the reads with it
+static void dropPendingReads(GLMContext ctx, Buffer *ptr)
+{
+    MGLShareGroup *g = ctx->state.share;
+    bool company = g && __atomic_load_n(&g->context_count, __ATOMIC_ACQUIRE) >= 2;
+    PendingRead *r;
+
+    // taken whole under the same lock a landing takes its list under, so
+    // only one of them ever has it; a context alone needs no lock
+    if (company)
+        pthread_mutex_lock(&g->lock);
+    r = ptr->pending_reads;
+    ptr->pending_reads = NULL;
+    if (company)
+        pthread_mutex_unlock(&g->lock);
+
+    // a landing on another thread is still writing into the storage
+    if (company)
+        waitForLandings(ptr);
+
+    while (r)
+    {
+        PendingRead *next = r->next;
+
+        // with no destination this only lets go of the handle; it never
+        // reaches a renderer, so any context's table will do
+        ctx->mtl_funcs.mtlReadPixelsEnd(ctx, r->handle, NULL, 0, 0, 0);
+        free(r);
+        r = next;
+    }
+}
+
+// Whether a read into this pack buffer can be left for later: only while
+// nothing but a CPU read or write of the buffer can see its contents.
+bool mglBufferDefersReads(GLMContext ctx, Buffer *ptr)
+{
+    return ctx->mtl_funcs.mtlReadPixelsBegin && ctx->mtl_funcs.mtlReadPixelsEnd &&
+           !ptr->beyond_pack && !ptr->mapped && SHARED(context_count) <= 1 &&
+           !(ptr->storage_flags & (GL_CLIENT_STORAGE_BIT | GL_MAP_PERSISTENT_BIT));
+}
+
+bool mglBufferDeferRead(GLMContext ctx, Buffer *ptr, void *handle, size_t offset, size_t bytes, GLuint pitch,
+                        GLenum format, GLenum type, GLsizei width, GLsizei height, GLuint pixel_size, GLuint fixups)
+{
+    PendingRead *r = (PendingRead *)calloc(1, sizeof *r), **tail = &ptr->pending_reads;
+    int n = 0;
+
+    if (r == NULL)
+        return false;
+
+    r->owner_id = busyId(ctx);
+    r->handle = handle;
+    r->offset = offset;
+    r->bytes = bytes;
+    r->pitch = pitch;
+    r->format = format;
+    r->type = type;
+    r->width = width;
+    r->height = height;
+    r->pixel_size = pixel_size;
+    r->fixups = fixups;
+
+    // a context joining the group now could be landing this list already
+    if (ctx->state.share)
+        pthread_mutex_lock(&ctx->state.share->lock);
+    for (; *tail; tail = &(*tail)->next)
+        n++;
+    *tail = r;
+    if (ctx->state.share)
+        pthread_mutex_unlock(&ctx->state.share->lock);
+
+    // an application that never collects its reads should not keep them all
+    if (n + 1 > MGL_PENDING_READS_MAX)
+        mglBufferFinishReads(ctx, ptr);
+
+    return true;
+}
+
+static void usedBeyondPack(GLMContext ctx, Buffer *ptr)
+{
+    ptr->beyond_pack = GL_TRUE;
+    mglBufferFinishReads(ctx, ptr);
+}
+
 Buffer *getBuffer(GLMContext ctx, GLenum target, GLuint buffer)
 {
     Buffer *ptr;
@@ -107,6 +337,9 @@ Buffer *getBuffer(GLMContext ctx, GLenum target, GLuint buffer)
 
         insertHashElement(&SHARED(buffer_table), buffer, ptr);
     }
+
+    if (ptr && target != GL_PIXEL_PACK_BUFFER)
+        usedBeyondPack(ctx, ptr);
 
     return ptr;
 }
@@ -141,6 +374,10 @@ Buffer *findBuffer(GLMContext ctx, GLuint buffer)
     Buffer *ptr;
 
     ptr = (Buffer *)searchHashTable(&SHARED(buffer_table), buffer);
+
+    // a buffer reached by name can be put to any use
+    if (ptr && !ptr->beyond_pack)
+        usedBeyondPack(ctx, ptr);
 
     return ptr;
 }
@@ -257,14 +494,29 @@ size_t page_size_align(size_t size)
 // Lets go of a buffer's data store. A Metal buffer, once made, owns the
 // memory: one wrapping the pages frees them itself, and one that copied them
 // freed the originals already. Before that the pages are the buffer's own.
-void mglReleaseBufferStorage(GLMContext ctx, Buffer *ptr)
+// what goes with the contents whether or not the store itself does
+static void releaseBufferDerived(GLMContext ctx, Buffer *ptr)
 {
+    dropPendingReads(ctx, ptr);
+
     for (int i = 0; i < 4; i++)
     {
         if (ptr->data.converted[i].mtl_data)
             ctx->mtl_funcs.mtlDeleteMTLObj(ctx, ptr->data.converted[i].mtl_data);
         ptr->data.converted[i].mtl_data = NULL;
     }
+}
+
+static void busyFree(GLMContext ctx, Buffer *ptr);
+
+void mglUncountCopied(GLMContext ctx, Buffer *ptr);
+
+void mglReleaseBufferStorage(GLMContext ctx, Buffer *ptr)
+{
+    mglUncountCopied(ctx, ptr);
+
+    busyFree(ctx, ptr);
+    releaseBufferDerived(ctx, ptr);
 
     if (ptr->data.mtl_data)
         ctx->mtl_funcs.mtlDeleteMTLObj(ctx, ptr->data.mtl_data);
@@ -304,6 +556,10 @@ void bufferStorage(GLMContext ctx, Buffer *ptr, GLenum target, GLuint index, GLs
 
     // glBufferData may have given it a store already
     mglReleaseBufferStorage(ctx, ptr);
+
+    // a buffer texture views the storage that goes here, as in initBufferData
+    if (ptr->data.texture_view)
+        ctx->state.dirty_bits |= DIRTY_TEX;
 
     buffer_size = page_size_align(size);
 
@@ -480,17 +736,650 @@ static bool hasConvertedCopies(Buffer *ptr)
     return false;
 }
 
+#pragma mark busy ranges
+/* A buffer written while the GPU may be using it starts keeping the byte
+   ranges recorded GPU work can read or write. A later CPU write that touches
+   none of them changes bytes no pending command can see, so it goes straight
+   into memory; one that touches them keeps the ordered paths. Only the
+   context that owns the record keeps it; a second context poisons it. */
+
+static uint64_t g_busy_ids;
+
+static uint64_t busyId(GLMContext ctx)
+{
+    if (ctx->busy_id == 0)
+        ctx->busy_id = __atomic_add_fetch(&g_busy_ids, 1, __ATOMIC_RELAXED);
+    return ctx->busy_id;
+}
+
+static inline uint64_t idleEpoch(GLMContext ctx)
+{
+    return __atomic_load_n(&ctx->idle_epoch, __ATOMIC_ACQUIRE);
+}
+
+static void busyPrune(MGLBusyRange *r, int *n, uint64_t idle)
+{
+    int k = 0;
+
+    for (int i = 0; i < *n; i++)
+        if (r[i].serial > idle)
+            r[k++] = r[i];
+    *n = k;
+}
+
+// adds [lo, hi); when the set is full the nearest range grows over the new
+// one, so the set only ever covers more than what was recorded
+static void busyAdd(MGLBusyRange *r, int *n, int cap, size_t lo, size_t hi, uint64_t serial, uint64_t idle)
+{
+    if (lo >= hi)
+        return;
+
+    busyPrune(r, n, idle);
+
+    for (bool merged = true; merged; )
+    {
+        merged = false;
+        for (int i = 0; i < *n; i++)
+        {
+            if (r[i].lo <= hi && lo <= r[i].hi)     // overlaps or touches
+            {
+                lo = r[i].lo < lo ? r[i].lo : lo;
+                hi = r[i].hi > hi ? r[i].hi : hi;
+                serial = r[i].serial > serial ? r[i].serial : serial;
+                r[i] = r[--*n];
+                merged = true;
+                break;
+            }
+        }
+    }
+
+    if (*n < cap)
+    {
+        r[(*n)++] = (MGLBusyRange){ lo, hi, serial };
+        return;
+    }
+
+    int best = 0;
+    size_t gap = SIZE_MAX;
+
+    for (int i = 0; i < *n; i++)
+    {
+        size_t g = r[i].hi < lo ? lo - r[i].hi : r[i].lo - hi;
+
+        if (g < gap)
+        {
+            gap = g;
+            best = i;
+        }
+    }
+
+    MGLBusyRange m = r[best];
+
+    r[best] = r[--*n];
+    busyAdd(r, n, cap, m.lo < lo ? m.lo : lo, m.hi > hi ? m.hi : hi,
+            m.serial > serial ? m.serial : serial, idle);
+}
+
+static bool busyHits(const MGLBusyRange *r, int n, size_t lo, size_t hi, uint64_t idle)
+{
+    for (int i = 0; i < n; i++)
+        if (r[i].serial > idle && r[i].lo < hi && lo < r[i].hi)
+            return true;
+    return false;
+}
+
+static void busyClear(MGLBufferBusy *b)
+{
+    b->nuse = b->nwrite = 0;
+    b->all_use = b->all_write = 0;
+    b->edge.valid = false;
+}
+
+// the record this context may reason with, or NULL
+static MGLBufferBusy *busyOf(GLMContext ctx, Buffer *ptr)
+{
+    MGLBufferBusy *b = ptr->data.busy;
+
+    if (b == NULL || b->poisoned)
+        return NULL;
+
+    if (b->owner != busyId(ctx) || SHARED(context_count) > 1)
+    {
+        b->poisoned = true;
+        return NULL;
+    }
+
+    // new storage (rename, orphan, reallocation): nothing recorded touches it
+    if (b->storage != ptr->data.mtl_data)
+    {
+        busyClear(b);
+        b->storage = ptr->data.mtl_data;
+    }
+
+    return b;
+}
+
+static MGLBufferBusy *busyStart(GLMContext ctx, Buffer *ptr, bool all_idle)
+{
+    MGLBufferBusy *b = (MGLBufferBusy *)calloc(1, sizeof *b);
+
+    if (b == NULL)
+        return NULL;
+
+    b->owner = busyId(ctx);
+    b->storage = ptr->data.mtl_data;
+
+    // what was recorded before now was not tracked
+    if (!all_idle)
+    {
+        b->all_use = ctx->gpu_epoch;
+        b->all_write = ptr->data.gpu_written ? ctx->gpu_epoch : 0;
+    }
+
+    ptr->data.busy = b;
+    SHARED(busy_buffers)++;
+    return b;
+}
+
+static void busyFree(GLMContext ctx, Buffer *ptr)
+{
+    if (ptr->data.busy == NULL)
+        return;
+
+    free(ptr->data.busy);
+    ptr->data.busy = NULL;
+    if (ctx->state.share)
+        SHARED(busy_buffers)--;
+}
+
+static bool busyForCPUWrite(GLMContext ctx, MGLBufferBusy *b, size_t lo, size_t hi)
+{
+    uint64_t idle = idleEpoch(ctx);
+
+    return b->all_use > idle || busyHits(b->use, b->nuse, lo, hi, idle);
+}
+
+static bool busyGPUWrites(GLMContext ctx, MGLBufferBusy *b, size_t lo, size_t hi)
+{
+    uint64_t idle = idleEpoch(ctx);
+
+    return b->all_write > idle || busyHits(b->write, b->nwrite, lo, hi, idle);
+}
+
+static bool wordIn(size_t w, size_t lo, size_t hi)
+{
+    return w < hi && lo < w + 4;
+}
+
+// records a GPU use of [lo, hi); hi == SIZE_MAX means to the end
+static void busyUse(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi, bool writes, uint64_t serial)
+{
+    MGLBufferBusy *b;
+
+    if (ptr == NULL || ptr->data.busy == NULL || (b = busyOf(ctx, ptr)) == NULL)
+        return;
+
+    if (hi > ptr->data.buffer_size)
+        hi = ptr->data.buffer_size;
+
+    if (lo >= hi)
+        return;
+
+    uint64_t idle = idleEpoch(ctx);
+
+    busyAdd(b->use, &b->nuse, MGL_BUSY_USE_RANGES, lo, hi, serial, idle);
+
+    if (writes)
+    {
+        busyAdd(b->write, &b->nwrite, MGL_BUSY_WRITE_RANGES, lo, hi, serial, idle);
+
+        // a shader write may land on the newest blit's end words after it
+        if (b->edge.valid && (wordIn(b->edge.first_off, lo, hi) || wordIn(b->edge.last_off, lo, hi)))
+            b->edge.valid = false;
+    }
+}
+
+static void busyUseAll(GLMContext ctx, Buffer *ptr, bool writes, uint64_t serial)
+{
+    busyUse(ctx, ptr, 0, SIZE_MAX, writes, serial);
+}
+
+// storage the CPU may write under pending GPU work it does not touch
+static bool busyDirectOK(Buffer *ptr)
+{
+    return !(ptr->storage_flags & (GL_CLIENT_STORAGE_BIT | GL_MAP_PERSISTENT_BIT)) && !ptr->mapped &&
+           !ptr->data.texture_copied && !ptr->data.bindless && !hasConvertedCopies(ptr);
+}
+
+// the bytes [a, b) (at most 3, inside one word) as the GPU will hold them
+// when a blit recorded now runs; false when that is not known
+static bool edgeBytes(GLMContext ctx, Buffer *ptr, MGLBufferBusy *b, size_t a, size_t e, uint8_t *out)
+{
+    if (a == e)
+        return true;
+
+    if (!busyGPUWrites(ctx, b, a, e))
+    {
+        memcpy(out, (const uint8_t *)ptr->data.buffer_data + a, e - a);
+        return true;
+    }
+
+    size_t w = a & ~(size_t)3;
+
+    // the newest staged blit writes this whole word, so its bytes are what
+    // the word holds after every GPU write recorded so far
+    if (b->edge.valid && b->edge.serial > idleEpoch(ctx))
+    {
+        if (w == b->edge.last_off)
+        {
+            memcpy(out, b->edge.last + (a - w), e - a);
+            return true;
+        }
+        if (w == b->edge.first_off)
+        {
+            memcpy(out, b->edge.first + (a - w), e - a);
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// The write done by a blit ordered after the work recorded so far, widened to
+// whole words when needed. True when the blit was recorded.
+static bool stageWrite(GLMContext ctx, Buffer *ptr, MGLBufferBusy *b, size_t lo, size_t hi, const void *data)
+{
+    if (b == NULL && ptr->data.busy == NULL && busyDirectOK(ptr) && SHARED(context_count) <= 1)
+        b = busyStart(ctx, ptr, false);
+
+    size_t alo = lo & ~(size_t)3, ahi = (hi + 3) & ~(size_t)3;
+    const uint8_t *src = (const uint8_t *)data;
+    uint8_t *wide = NULL;
+
+    if (alo != lo || ahi != hi)
+    {
+        if (b == NULL || ahi > ptr->data.buffer_size || (wide = (uint8_t *)malloc(ahi - alo)) == NULL)
+            return false;
+
+        if (!edgeBytes(ctx, ptr, b, alo, lo, wide) || !edgeBytes(ctx, ptr, b, hi, ahi, wide + (hi - alo)))
+        {
+            free(wide);
+            return false;
+        }
+
+        memcpy(wide + (lo - alo), data, hi - lo);
+        src = wide;
+    }
+
+    bool ok = ctx->mtl_funcs.mtlStageBufferWrite(ctx, ptr, alo, ahi - alo, src);
+
+    if (ok && b)
+    {
+        uint64_t serial = ctx->gpu_epoch;       // after the blit was recorded
+        uint64_t idle = idleEpoch(ctx);
+
+        busyAdd(b->use, &b->nuse, MGL_BUSY_USE_RANGES, alo, ahi, serial, idle);
+        busyAdd(b->write, &b->nwrite, MGL_BUSY_WRITE_RANGES, alo, ahi, serial, idle);
+
+        b->edge.valid = true;
+        b->edge.serial = serial;
+        b->edge.first_off = alo;
+        b->edge.last_off = ahi - 4;
+        memcpy(b->edge.first, src, 4);
+        memcpy(b->edge.last, src + (ahi - alo) - 4, 4);
+    }
+
+    free(wide);
+    return ok;
+}
+
+#pragma mark busy ranges: recording uses
+
+static void noteBase(GLMContext ctx, const BufferBaseTarget *t, bool writes, uint64_t serial)
+{
+    Buffer *buf = t->buf;
+
+    if (buf == NULL || buf->data.busy == NULL)
+        return;
+
+    if (t->whole)
+        busyUseAll(ctx, buf, writes, serial);
+    else
+        busyUse(ctx, buf, (size_t)t->offset, (size_t)t->offset + (size_t)t->size, writes, serial);
+}
+
+static void noteTexelBuffer(GLMContext ctx, Texture *tex, bool writes, uint64_t serial)
+{
+    Buffer *buf = NULL;
+    GLintptr off = 0;
+    GLsizeiptr size = 0;
+
+    if (tex == NULL || tex->target != GL_TEXTURE_BUFFER ||
+        !mglBufferTextureSource(ctx, tex, &buf, &off, &size) || buf == NULL || buf->data.busy == NULL)
+        return;
+
+    busyUse(ctx, buf, (size_t)off, (size_t)off + (size_t)size, writes, serial);
+}
+
+// uniform and storage blocks, atomic counters, buffer textures and image
+// buffers: what any shader stage can reach
+static void noteShaderBindings(GLMContext ctx, uint64_t serial, bool draw)
+{
+    for (int i = 0; i < MAX_UNIFORM_BUFFER_BINDINGS; i++)
+        noteBase(ctx, &STATE(buffer_base[_UNIFORM_BUFFER]).buffers[i], false, serial);
+    // whether a shader writes a storage block is not known here
+    for (int i = 0; i < MAX_SHADER_STORAGE_BUFFER_BINDINGS; i++)
+        noteBase(ctx, &STATE(buffer_base[_SHADER_STORAGE_BUFFER]).buffers[i], true, serial);
+    for (int i = 0; i < MAX_ATOMIC_COUNTER_BUFFER_BINDINGS; i++)
+        noteBase(ctx, &STATE(buffer_base[_ATOMIC_COUNTER_BUFFER]).buffers[i], true, serial);
+
+    for (int u = 0; u < TEXTURE_UNITS; u++)
+    {
+        noteTexelBuffer(ctx, STATE(texture_units[u].textures[_TEXTURE_BUFFER_TARGET]), false, serial);
+        noteTexelBuffer(ctx, STATE(image_units[u].tex), true, serial);
+    }
+
+    if (draw)
+    {
+        TransformFeedback *tf = STATE(transform_feedback);
+
+        if (tf && tf->active)
+        {
+            for (int i = 0; i < MAX_TF_BUFFERS; i++)
+                if (tf->buffers[i].buf && tf->buffers[i].buf->data.busy)
+                    busyUseAll(ctx, tf->buffers[i].buf, true, serial);
+            for (int i = 0; i < MAX_TRANSFORM_FEEDBACK_BUFFERS; i++)
+                noteBase(ctx, &STATE(buffer_base[_TRANSFORM_FEEDBACK_BUFFER]).buffers[i], true, serial);
+        }
+    }
+}
+
+static bool drawIsPlain(GLMContext ctx, GLenum mode)
+{
+    Program *p = STATE(program);
+    TransformFeedback *tf = STATE(transform_feedback);
+
+    if (p == NULL || mglProgramHasGeometry(p) || p->tess.active || (tf && tf->active))
+        return false;
+    if (primitive_mode_needs_expand(mode) || STATE(var.polygon_mode) != GL_FILL)
+        return false;
+
+    switch (mode)
+    {
+        case GL_POINTS: case GL_TRIANGLES: case GL_TRIANGLE_STRIP:
+            return true;
+        case GL_LINES: case GL_LINE_STRIP:
+            return STATE(var.line_width) <= 1.0f;
+    }
+    return false;
+}
+
+// bytes one element of an attribute occupies; 0 when not known
+static size_t attribBytes(const VertexAttrib *a)
+{
+    size_t comps, each;
+
+    switch (a->type)
+    {
+        case GL_INT_2_10_10_10_REV: case GL_UNSIGNED_INT_2_10_10_10_REV:
+        case GL_UNSIGNED_INT_10F_11F_11F_REV:
+            return 4;
+    }
+
+    comps = a->size == GL_BGRA ? 4 : a->size;
+    if (comps < 1 || comps > 4)
+        return 0;
+
+    switch (a->type)
+    {
+        case GL_BYTE: case GL_UNSIGNED_BYTE: each = 1; break;
+        case GL_SHORT: case GL_UNSIGNED_SHORT: case GL_HALF_FLOAT: each = 2; break;
+        case GL_INT: case GL_UNSIGNED_INT: case GL_FLOAT: case GL_FIXED: each = 4; break;
+        case GL_DOUBLE: each = 8; break;
+        default: return 0;
+    }
+    return comps * each;
+}
+
+#define MGL_BUSY_MAX_COMMANDS 4096
+
+static bool commandsOnCPU(GLMContext ctx, Buffer *ind, size_t lo, size_t hi)
+{
+    MGLBufferBusy *b;
+
+    if (ind == NULL || ind->data.buffer_data == 0 || hi > ind->data.buffer_size)
+        return false;
+    if ((b = busyOf(ctx, ind)) != NULL)
+        return !busyGPUWrites(ctx, b, lo, hi);
+    return !ind->data.gpu_written || idleEpoch(ctx) == ctx->gpu_epoch;
+}
+
+void mglBusyNoteDraw(GLMContext ctx, const MGLDrawUse *u)
+{
+    if (ctx->state.share == NULL || SHARED(busy_buffers) == 0)
+        return;
+
+    uint64_t serial = ctx->gpu_epoch;
+    VertexArray *vao = STATE(vao);
+    Buffer *ind = STATE(buffers[_DRAW_INDIRECT_BUFFER]);
+    bool plain = !u->opaque && !u->multi && drawIsPlain(ctx, u->mode);
+    size_t isz = u->index_type == GL_UNSIGNED_BYTE ? 1 : u->index_type == GL_UNSIGNED_SHORT ? 2 :
+                 u->index_type == GL_UNSIGNED_INT ? 4 : 0;
+    size_t cmd_size = u->index_type ? sizeof(DrawElementsIndirectCommand) : sizeof(DrawArraysIndirectCommand);
+    size_t step = u->stride ? (size_t)u->stride : cmd_size;
+    size_t clo = u->indirect_offset, chi = 0;
+    bool cmds = false;
+
+    // Whether the CPU holds the commands asks about GPU writes recorded by
+    // earlier work, so it is answered before this draw's own uses are noted:
+    // its storage ranges may merge over the commands, but GL reads them when
+    // the draw starts, and a write to them by the draw itself is undefined.
+    if (u->indirect && u->drawcount > 0)
+    {
+        chi = clo + (size_t)(u->drawcount - 1) * step + cmd_size;
+        cmds = plain && u->drawcount <= MGL_BUSY_MAX_COMMANDS && commandsOnCPU(ctx, ind, clo, chi);
+    }
+
+    noteShaderBindings(ctx, serial, true);
+
+    // the commands themselves
+    if (u->indirect && u->drawcount > 0)
+    {
+        if (ind && ind->data.busy)
+            busyUse(ctx, ind, clo, chi, false, serial);
+    }
+    else if (u->opaque && ind && ind->data.busy)
+        busyUseAll(ctx, ind, false, serial);
+
+    if (vao == NULL)
+        return;
+
+    // indices
+    Buffer *eb = vao->element_array.buffer;
+
+    if (eb && eb->data.busy && (u->index_type || u->opaque))
+    {
+        if (!plain || isz == 0 || (u->indirect && !cmds))
+            busyUseAll(ctx, eb, false, serial);
+        else if (!u->indirect)
+            busyUse(ctx, eb, u->indices, u->indices + (size_t)u->count * isz, false, serial);
+        else
+        {
+            size_t lo = SIZE_MAX, hi = 0;
+
+            for (GLsizei i = 0; i < u->drawcount; i++)
+            {
+                DrawElementsIndirectCommand c;
+
+                memcpy(&c, (const uint8_t *)ind->data.buffer_data + clo + (size_t)i * step, sizeof c);
+                if (c.count == 0 || c.instanceCount == 0)
+                    continue;
+                if ((size_t)c.first * isz < lo) lo = (size_t)c.first * isz;
+                if (((size_t)c.first + c.count) * isz > hi) hi = ((size_t)c.first + c.count) * isz;
+            }
+            busyUse(ctx, eb, lo, hi, false, serial);
+        }
+    }
+
+    // vertex buffers
+    for (GLuint b = 0; b < MAX_BINDABLE_BUFFERS; b++)
+    {
+        const BufferBinding *bind = &vao->bindings[b];
+        Buffer *buf = bind->buffer;
+        size_t ext = 0;
+        bool known = true, used = false;
+
+        if (buf == NULL || buf->data.busy == NULL)
+            continue;
+
+        for (int i = 0; i < MAX_ATTRIBS; i++)
+        {
+            const VertexAttrib *a = &vao->attrib[i];
+            size_t n;
+
+            if (!(vao->enabled_attribs & (1u << i)) || a->buffer_bindingindex != b)
+                continue;
+            used = true;
+            if ((n = attribBytes(a)) == 0)
+                known = false;
+            else if ((size_t)a->relativeoffset + n > ext)
+                ext = (size_t)a->relativeoffset + n;
+        }
+
+        if (!used && !u->opaque)
+            continue;                       // nothing fetches from it
+
+        size_t off = (size_t)bind->offset, stride = (size_t)bind->stride;
+        size_t d = bind->divisor;
+
+        if (!plain || !known)
+        {
+            busyUse(ctx, buf, off, SIZE_MAX, false, serial);
+            continue;
+        }
+
+        // elements [e0, e1) of this binding
+        size_t e0 = SIZE_MAX, e1 = 0;
+
+        if (d == 0 && u->index_type)
+        {
+            // the index values decide: everything from the binding on
+            busyUse(ctx, buf, off, SIZE_MAX, false, serial);
+            continue;
+        }
+        else if (!u->indirect)
+        {
+            if (d == 0)
+            {
+                if (u->count > 0) { e0 = (size_t)u->first; e1 = (size_t)u->first + (size_t)u->count; }
+            }
+            else if (u->instancecount > 0)
+            {
+                e0 = u->baseinstance / d;
+                e1 = (size_t)u->baseinstance + ((size_t)u->instancecount + d - 1) / d;
+            }
+        }
+        else if (!cmds)
+        {
+            busyUse(ctx, buf, off, SIZE_MAX, false, serial);
+            continue;
+        }
+        else
+        {
+            for (GLsizei i = 0; i < u->drawcount; i++)
+            {
+                const uint8_t *at = (const uint8_t *)ind->data.buffer_data + clo + (size_t)i * step;
+                GLuint count, ic, first, bi;
+
+                if (u->index_type)
+                {
+                    DrawElementsIndirectCommand c;
+                    memcpy(&c, at, sizeof c);
+                    count = c.count; ic = c.instanceCount; first = c.first; bi = c.baseInstance;
+                }
+                else
+                {
+                    DrawArraysIndirectCommand c;
+                    memcpy(&c, at, sizeof c);
+                    count = c.count; ic = c.instanceCount; first = c.first; bi = c.baseInstance;
+                }
+
+                if (count == 0 || ic == 0)
+                    continue;
+
+                size_t lo = d == 0 ? first : bi / d;
+                size_t hi = d == 0 ? (size_t)first + count : (size_t)bi + ((size_t)ic + d - 1) / d;
+
+                if (lo < e0) e0 = lo;
+                if (hi > e1) e1 = hi;
+            }
+        }
+
+        if (e0 < e1)
+            busyUse(ctx, buf, off + e0 * stride, off + (e1 - 1) * stride + ext, false, serial);
+    }
+}
+
+void mglBusyNoteDispatch(GLMContext ctx, bool indirect, GLintptr offset)
+{
+    if (ctx->state.share == NULL || SHARED(busy_buffers) == 0)
+        return;
+
+    uint64_t serial = ctx->gpu_epoch;
+    Buffer *ind = STATE(buffers[_DISPATCH_INDIRECT_BUFFER]);
+
+    noteShaderBindings(ctx, serial, false);
+
+    if (indirect && ind && ind->data.busy)
+        busyUse(ctx, ind, (size_t)offset, (size_t)offset + 3 * sizeof(GLuint), false, serial);
+}
+
+// an atomic max: joinShareGroup may store UINT64_MAX here from another
+// thread, and a plain read-modify-write could lower it
+static void raiseCPULag(GLMContext ctx)
+{
+    uint64_t lag = __atomic_load_n(&ctx->cpu_lag_epoch, __ATOMIC_RELAXED);
+
+    while (lag < ctx->gpu_epoch &&
+           !__atomic_compare_exchange_n(&ctx->cpu_lag_epoch, &lag, ctx->gpu_epoch, true,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
+
 // Makes a CPU write safe while the GPU may still use the buffer. Given the
 // bytes, it may do the write itself on the GPU and return true.
-static bool prepareCPUWrite(GLMContext ctx, Buffer *ptr, GLintptr offset, GLsizeiptr size, const void *data)
+// cpuWriteWouldWait mirrors its branch order for data == NULL, may_discard ==
+// true: keep the two in step
+static bool prepareCPUWriteEx(GLMContext ctx, Buffer *ptr, GLintptr offset, GLsizeiptr size, const void *data,
+                              bool may_discard)
 {
+    // reads recorded earlier land first, so this write comes after them
+    mglBufferFinishReads(ctx, ptr);
+
     ptr->data.version++;
+    mglBufferContentsChanged(ctx, ptr);
 
     if (ptr->data.mtl_data && ptr->data.write_epoch != ctx->gpu_epoch && ctx->idle_epoch != ctx->gpu_epoch)
     {
-        bool own_memory = !(ptr->storage_flags & (GL_CLIENT_STORAGE_BIT | GL_MAP_PERSISTENT_BIT)) &&
-                          !ptr->mapped && !ptr->data.texture_view;
-        bool whole = offset == 0 && size >= ptr->size;
+        // a buffer texture views the Metal buffer it was made from, so that
+        // one cannot be swapped for another, but the GPU can still write it
+        bool unshared = !(ptr->storage_flags & (GL_CLIENT_STORAGE_BIT | GL_MAP_PERSISTENT_BIT)) && !ptr->mapped;
+        bool own_memory = unshared && !ptr->data.texture_view;
+        // a whole-buffer write may drop the old contents; one that leaves
+        // gaps (pack row padding) or reads them back (uniforms) may not
+        bool whole = may_discard && offset == 0 && size >= ptr->size;
+        size_t lo = (size_t)offset, hi = (size_t)offset + (size_t)size;
+        // a mapping passes size 0 and is then written anywhere: never direct
+        MGLBufferBusy *busy = size > 0 && busyDirectOK(ptr) ? busyOf(ctx, ptr) : NULL;
+
+        // no recorded work that is still pending reads or writes these
+        // bytes, so they can change under it; the storage stays shared, so
+        // write_epoch keeps its old value
+        if (busy && !busyForCPUWrite(ctx, busy, lo, hi))
+        {
+            ctx->stats.direct_buffer_writes++;
+            return false;
+        }
 
         if (own_memory && whole)
             ctx->mtl_funcs.mtlRenameBuffer(ctx, ptr, false);
@@ -499,27 +1388,96 @@ static bool prepareCPUWrite(GLMContext ctx, Buffer *ptr, GLintptr offset, GLsize
         // buffers under 4 KB are sent with setBytes from the CPU copy, so only
         // larger ones can take the write on the GPU
         // attribute conversion reads the CPU copy, which a GPU write leaves behind
-        else if (own_memory && data && ptr->size >= 4096 && !hasConvertedCopies(ptr) &&
-                 ctx->mtl_funcs.mtlStageBufferWrite(ctx, ptr, (size_t)offset, (size_t)size, data))
+        // nor one whose texture is a copy made from the CPU's bytes
+        else if (unshared && !ptr->data.texture_copied && data && ptr->size >= 4096 && !hasConvertedCopies(ptr) &&
+                 stageWrite(ctx, ptr, busy, lo, hi, data))
         {
             // the CPU copy is behind until the GPU has done it, and write_epoch
             // stays old so later writes queue behind it too
             ptr->data.gpu_written = true;
+            raiseCPULag(ctx);
+            ctx->stats.staged_buffer_writes++;
             return true;
         }
         else
+        {
             ctx->mtl_funcs.mtlFlush(ctx, true);
+
+            // all work is done: from here on the ranges are exact
+            if (ptr->data.busy == NULL && data && size > 0 && unshared && ptr->size >= 4096 &&
+                busyDirectOK(ptr) && SHARED(context_count) <= 1)
+                busyStart(ctx, ptr, true);
+        }
     }
 
     ptr->data.write_epoch = ctx->gpu_epoch;
     return false;
 }
 
-// a CPU read of what the GPU may still be writing
+static bool prepareCPUWrite(GLMContext ctx, Buffer *ptr, GLintptr offset, GLsizeiptr size, const void *data)
+{
+    return prepareCPUWriteEx(ctx, ptr, offset, size, data, true);
+}
+
+// whether prepareCPUWrite(ctx, ptr, lo, hi - lo, NULL) would wait for the GPU:
+// it would not if the bytes are free (direct), or the buffer can be renamed
+// keep this in step with prepareCPUWriteEx
+static bool cpuWriteWouldWait(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi)
+{
+    if (!(ptr->data.mtl_data && ptr->data.write_epoch != ctx->gpu_epoch && ctx->idle_epoch != ctx->gpu_epoch))
+        return false;
+
+    bool unshared = !(ptr->storage_flags & (GL_CLIENT_STORAGE_BIT | GL_MAP_PERSISTENT_BIT)) && !ptr->mapped;
+    bool own_memory = unshared && !ptr->data.texture_view;
+    bool whole = lo == 0 && hi >= (size_t)ptr->size;
+    MGLBufferBusy *busy = hi > lo && busyDirectOK(ptr) ? busyOf(ctx, ptr) : NULL;
+
+    if (busy && !busyForCPUWrite(ctx, busy, lo, hi))
+        return false;
+
+    if (own_memory && (whole || (!ptr->data.gpu_written && ptr->data.buffer_size <= MGL_RENAME_LIMIT)))
+        return false;
+
+    return true;
+}
+
+// whether a CPU read of [lo, hi) would have to wait for a pending GPU write
+static bool cpuReadWouldWait(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi)
+{
+    if (!(ptr->data.mtl_data && ptr->data.gpu_written && ctx->idle_epoch != ctx->gpu_epoch))
+        return false;
+
+    MGLBufferBusy *busy = busyOf(ctx, ptr);
+
+    // CPU writes are in the CPU copy already, unless they were staged, and
+    // staged writes are recorded as GPU writes like shader ones
+    return !(busy && lo < hi && !busyGPUWrites(ctx, busy, lo, hi));
+}
+
+// a CPU read of [lo, hi), which the GPU may still be writing
+static void prepareCPUReadRange(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi)
+{
+    mglBufferFinishReads(ctx, ptr);
+
+    if (cpuReadWouldWait(ctx, ptr, lo, hi))
+        ctx->mtl_funcs.mtlFlush(ctx, true);
+}
+
 static void prepareCPURead(GLMContext ctx, Buffer *ptr)
 {
-    if (ptr->data.mtl_data && ptr->data.gpu_written && ctx->idle_epoch != ctx->gpu_epoch)
-        ctx->mtl_funcs.mtlFlush(ctx, true);
+    prepareCPUReadRange(ctx, ptr, 0, ptr->data.buffer_size);
+}
+
+void mglBufferCPUReadRange(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi)
+{
+    if (ptr == NULL || ptr->data.buffer_data == 0)
+        return;
+
+    if (hi > ptr->data.buffer_size)
+        hi = ptr->data.buffer_size;
+
+    if (lo < hi)
+        prepareCPUReadRange(ctx, ptr, lo, hi);
 }
 
 // the buffer's contents, safe to read on the CPU
@@ -527,6 +1485,82 @@ const void *mglBufferCPUData(GLMContext ctx, Buffer *ptr)
 {
     prepareCPURead(ctx, ptr);
     return (const void *)ptr->data.buffer_data;
+}
+
+void mglBufferWriteBytes(GLMContext ctx, Buffer *ptr, size_t offset, size_t size, const void *data)
+{
+    if (ptr == NULL || ptr->data.buffer_data == 0 || size == 0)
+        return;
+
+    if (!prepareCPUWrite(ctx, ptr, (GLintptr)offset, (GLsizeiptr)size, data))
+        memcpy((GLubyte *)ptr->data.buffer_data + offset, data, size);
+
+    ptr->data.dirty_bits |= DIRTY_BUFFER_DATA;
+    ctx->state.dirty_bits |= DIRTY_BUFFER;
+}
+
+void mglBufferPrepareCPUWrite(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi)
+{
+    if (ptr == NULL || ptr->data.buffer_data == 0)
+        return;
+
+    if (hi > ptr->data.buffer_size)
+        hi = ptr->data.buffer_size;
+
+    if (lo >= hi)
+    {
+        mglBufferFinishReads(ctx, ptr);
+        return;
+    }
+
+    prepareCPUWriteEx(ctx, ptr, (GLintptr)lo, (GLsizeiptr)(hi - lo), NULL, false);
+}
+
+void mglBufferCPUWrote(GLMContext ctx, Buffer *ptr)
+{
+    if (ptr == NULL)
+        return;
+
+    ptr->data.version++;
+    ptr->data.dirty_bits |= DIRTY_BUFFER_DATA;
+    ctx->state.dirty_bits |= DIRTY_BUFFER;
+    mglBufferContentsChanged(ctx, ptr);
+}
+
+// A buffer an RGB32 buffer texture copies, which the GPU may now write: the
+// share group counts it until the buffer goes.
+void mglNoteCopiedWritable(GLMContext ctx, Buffer *ptr)
+{
+    if (ptr && ptr->data.writable_bound && ptr->data.copy_views && !ptr->data.copy_counted &&
+        ctx->state.share)
+    {
+        ptr->data.copy_counted = GL_TRUE;
+        __atomic_add_fetch(&ctx->state.share->copied_writable, 1, __ATOMIC_RELEASE);
+    }
+}
+
+// The buffer's last RGB32 view went, or the buffer itself: a GPU write into
+// it no longer reaches any copy.
+void mglUncountCopied(GLMContext ctx, Buffer *ptr)
+{
+    if (ptr->data.copy_counted && ctx->state.share)
+    {
+        ptr->data.copy_counted = GL_FALSE;
+        __atomic_sub_fetch(&ctx->state.share->copied_writable, 1, __ATOMIC_RELEASE);
+    }
+}
+
+void mglCopiedTexturesStale(GLMContext ctx)
+{
+    ctx->state.dirty_bits |= DIRTY_TEX;
+    if (ctx->state.share)
+        __atomic_add_fetch(&ctx->state.share->copied_epoch, 1, __ATOMIC_RELEASE);
+}
+
+void mglBufferContentsChanged(GLMContext ctx, Buffer *ptr)
+{
+    if (ptr && ptr->data.texture_copied)
+        mglCopiedTexturesStale(ctx);
 }
 
 static bool clearBufferData(GLMContext ctx, Buffer *ptr, GLenum internalformat, GLintptr offset, GLsizeiptr size, GLenum format, GLenum type, const void *data)
@@ -684,12 +1718,19 @@ void mglDeleteBuffers(GLMContext ctx, GLsizei n, const GLuint *buffers)
                     STATE(buffers[t]) = NULL;
             }
 
+            // whether a binding the next draw reads lost the buffer
+            bool unbound = false;
+
             if (VAO())
             {
                 for(int a=0; a<MAX_BINDABLE_BUFFERS; a++)
                 {
                     if (VAO_STATE(bindings[a]).buffer == ptr)
+                    {
                         VAO_STATE(bindings[a]).buffer = NULL;
+                        VAO()->dirty_bits |= DIRTY_VAO_BUFFER_BASE;
+                        unbound = true;
+                    }
                 }
 
                 if (VAO()->element_array.buffer == ptr)
@@ -704,6 +1745,7 @@ void mglDeleteBuffers(GLMContext ctx, GLsizei n, const GLuint *buffers)
                     {
                         // the range goes with the buffer: START and SIZE read 0
                         bzero(&ctx->state.buffer_base[b].buffers[i], sizeof(BufferBaseTarget));
+                        unbound = true;
                     }
                 }
             }
@@ -717,12 +1759,22 @@ void mglDeleteBuffers(GLMContext ctx, GLsizei n, const GLuint *buffers)
                 &ctx->state.tess_control_buffer_map_list,
                 &ctx->state.tess_eval_buffer_map_list,
                 &ctx->state.geometry_buffer_map_list,
+                &ctx->state.task_buffer_map_list,
+                &ctx->state.mesh_buffer_map_list,
             };
 
-            for(int m=0; m<6; m++)
+            for(size_t m=0; m<sizeof maps / sizeof maps[0]; m++)
                 for(int i=0; i<maps[m]->count; i++)
                     if (maps[m]->buffers[i].buf == ptr)
+                    {
                         maps[m]->buffers[i].buf = NULL;
+                        unbound = true;
+                    }
+
+            // the binders put the stand-in where it was; they only run when
+            // something is dirty
+            if (unbound)
+                ctx->state.dirty_bits |= DIRTY_BUFFER | DIRTY_BUFFER_BASE_STATE;
 
             // another context drawing with it keeps it until it lets go
             if (!mglHoldIfUsedElsewhere(ctx, GL_BUFFER, ptr))
@@ -793,9 +1845,6 @@ void mglBindBuffer(GLMContext ctx, GLenum target, GLuint buffer)
         {
             VAO()->element_array.buffer = ptr;
             VAO()->dirty_bits |= DIRTY_VAO_BUFFER_BASE;
-
-            if (ptr)
-                ptr->data.dirty_bits |= DIRTY_BUFFER;
         }
     }
 }
@@ -856,11 +1905,15 @@ static bool feedbackBusy(GLMContext ctx, GLenum target)
 
 static void keepInFeedbackObject(GLMContext ctx, GLenum target, GLuint index);
 
-static void noteGPUWrites(Buffer *ptr, GLenum target)
+static void noteGPUWrites(GLMContext ctx, Buffer *ptr, GLenum target)
 {
     if (target == GL_SHADER_STORAGE_BUFFER || target == GL_ATOMIC_COUNTER_BUFFER ||
         target == GL_TRANSFORM_FEEDBACK_BUFFER)
-        ptr->data.gpu_written = GL_TRUE;
+    {
+        ptr->data.gpu_written = ptr->data.shader_bound = ptr->data.writable_bound = GL_TRUE;
+        __atomic_store_n(&ctx->cpu_lag_epoch, UINT64_MAX, __ATOMIC_RELAXED);
+        mglNoteCopiedWritable(ctx, ptr);
+    }
 }
 
 void mglBindBufferBase(GLMContext ctx, GLenum target, GLuint index, GLuint buffer)
@@ -891,7 +1944,7 @@ void mglBindBufferBase(GLMContext ctx, GLenum target, GLuint index, GLuint buffe
         ctx->state.buffer_base[buffer_index].buffers[index].whole = GL_TRUE;
 
         ptr->target = target;
-        noteGPUWrites(ptr, target);
+        noteGPUWrites(ctx, ptr, target);
     }
     else
     {
@@ -1015,7 +2068,7 @@ void mglBindBufferRange(GLMContext ctx, GLenum target, GLuint index, GLuint buff
     ctx->state.buffer_base[buffer_index].buffers[index].whole = GL_FALSE;
 
     ptr->target = target;
-    noteGPUWrites(ptr, target);
+    noteGPUWrites(ctx, ptr, target);
 
     // like BindBufferBase, this also takes the generic binding
     STATE(buffers[buffer_index]) = ptr;
@@ -1045,6 +2098,10 @@ kern_return_t initBufferData(GLMContext ctx, Buffer *ptr, GLsizeiptr size, const
 
                 if (data)
                 {
+                    // a recorded draw may still read the Metal storage
+                    if (ptr->data.mtl_data)
+                        prepareCPUWriteEx(ctx, ptr, 0, size, NULL, false);
+
                     memcpy((void *)ptr->data.buffer_data, data, size);
 
                     ptr->data.dirty_bits |= DIRTY_BUFFER_DATA;
@@ -1055,9 +2112,45 @@ kern_return_t initBufferData(GLMContext ctx, Buffer *ptr, GLsizeiptr size, const
         }
     }
 
+    // An orphan of a buffer that already has a Metal buffer takes pooled
+    // storage: draws recorded so far keep the old one, and nothing is
+    // allocated in the steady state. Not for memory the app or a texture
+    // views directly, nor while mapped.
+    if (!isUniformConstant && size > 0 && ptr->data.mtl_data && !ptr->mapped &&
+        !ptr->data.texture_view &&
+        !(ptr->storage_flags & (GL_CLIENT_STORAGE_BIT | GL_MAP_PERSISTENT_BIT)) &&
+        ctx->mtl_funcs.mtlOrphanBuffer)
+    {
+        releaseBufferDerived(ctx, ptr);
+
+        if (ctx->mtl_funcs.mtlOrphanBuffer(ctx, ptr, (size_t)size))
+        {
+            ptr->size = size;
+            ptr->data.version++;
+            // staged writes went to the old store; a binding that lets
+            // shaders write it may still be in place
+            ptr->data.gpu_written = ptr->data.shader_bound;
+            ptr->data.write_epoch = ctx->gpu_epoch;
+            ptr->data.dirty_bits |= DIRTY_BUFFER_ADDR;
+
+            if (data)
+            {
+                memcpy((void *)ptr->data.buffer_data, data, size);
+                ptr->data.dirty_bits |= DIRTY_BUFFER_DATA;
+            }
+
+            return 0;
+        }
+    }
+
     // a Metal buffer made with no data behind it has no pages but still owns
     // memory, so this runs whatever the pages say
     mglReleaseBufferStorage(ctx, ptr);
+
+    // a buffer texture views the storage that goes here: the next draw has
+    // it look at the new one, rebound or not
+    if (ptr->data.texture_view)
+        ctx->state.dirty_bits |= DIRTY_TEX;
 
     buffer_size = page_size_align(size);
 
@@ -1337,6 +2430,53 @@ void mglNamedBufferSubData(GLMContext ctx, GLuint buffer, GLintptr offset, GLsiz
     }
 }
 
+// storage whose bytes the CPU path must not have changed behind it by a GPU copy
+static bool gpuCopySideOK(Buffer *ptr)
+{
+    return !(ptr->storage_flags & (GL_CLIENT_STORAGE_BIT | GL_MAP_PERSISTENT_BIT)) && !ptr->mapped &&
+           !ptr->data.bindless;
+}
+
+// A copy the CPU would have to wait for, done by the GPU in command order
+// instead. True when it was recorded.
+static bool copyOnGPU(GLMContext ctx, Buffer *src, Buffer *dst, size_t r, size_t w, size_t size)
+{
+    if (ctx->mtl_funcs.mtlCopyBufferRange == NULL || ((r | w | size) & 3) || SHARED(context_count) > 1)
+        return false;
+
+    // a buffer under 4096 bytes is read from its CPU copy as draws are encoded;
+    // so is an RGB32 buffer texture's copy and a converted attribute
+    if (src->data.mtl_data == NULL || !gpuCopySideOK(src) || !gpuCopySideOK(dst) ||
+        dst->size < 4096 || dst->data.texture_copied || hasConvertedCopies(dst))
+        return false;
+
+    if (!cpuReadWouldWait(ctx, src, r, r + size) && !cpuWriteWouldWait(ctx, dst, w, w + size))
+        return false;
+
+    // what was recorded before now: whole-buffer use until it is done, as a
+    // staged write starts a record
+    if (src->data.busy == NULL && busyDirectOK(src))
+        busyStart(ctx, src, false);
+    if (dst->data.busy == NULL && busyDirectOK(dst))
+        busyStart(ctx, dst, false);
+
+    if (!ctx->mtl_funcs.mtlCopyBufferRange(ctx, src, r, dst, w, size))
+        return false;
+
+    uint64_t serial = ctx->gpu_epoch;       // after the blit was recorded
+
+    busyUse(ctx, src, r, r + size, false, serial);
+    busyUse(ctx, dst, w, w + size, true, serial);
+
+    // dst's CPU copy is behind until the GPU has done it; write_epoch stays
+    // old so later CPU writes queue behind the copy
+    dst->data.version++;
+    dst->data.gpu_written = true;
+    raiseCPULag(ctx);
+
+    return true;
+}
+
 void copyBufferSubData(GLMContext ctx, Buffer *src_buf, Buffer *dst_buf, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size)
 {
     GLuint *src_data, *dst_data;
@@ -1398,7 +2538,15 @@ void copyBufferSubData(GLMContext ctx, Buffer *src_buf, Buffer *dst_buf, GLintpt
     if (size == 0)
         return;
 
-    prepareCPURead(ctx, src_buf);
+    // deferred reads land first, so neither copy path is undone by them
+    mglBufferFinishReads(ctx, src_buf);
+    if (dst_buf != src_buf)
+        mglBufferFinishReads(ctx, dst_buf);
+
+    if (copyOnGPU(ctx, src_buf, dst_buf, (size_t)readOffset, (size_t)writeOffset, (size_t)size))
+        return;
+
+    prepareCPUReadRange(ctx, src_buf, (size_t)readOffset, (size_t)readOffset + (size_t)size);
     prepareCPUWrite(ctx, dst_buf, writeOffset, size, NULL);
 
     src_data = ctx->mtl_funcs.mtlMapUnmapBuffer(ctx, src_buf, readOffset, size, GL_READ_ONLY, true);
@@ -1410,6 +2558,10 @@ void copyBufferSubData(GLMContext ctx, Buffer *src_buf, Buffer *dst_buf, GLintpt
     memcpy(dst_data, src_data, size);
 
     ctx->mtl_funcs.mtlMapUnmapBuffer(ctx, dst_buf, writeOffset, size, GL_WRITE_ONLY, false);
+
+    // a block small enough to go inline is sent from these bytes again
+    dst_buf->data.dirty_bits |= DIRTY_BUFFER_DATA;
+    ctx->state.dirty_bits |= DIRTY_BUFFER;
 }
 
 void mglCopyBufferSubData(GLMContext ctx, GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size)
@@ -1563,6 +2715,30 @@ static void waitForGPUWrites(GLMContext ctx, Buffer *ptr)
     prepareCPURead(ctx, ptr);
 }
 
+// An unsynchronized map skips the write guard, which GL allows for bytes no
+// pending command touches. But a staged write is widened to whole words, and
+// the bytes it adds on either side are the ones the CPU held when it was
+// recorded. If the map shares such a word, the blit would put those old bytes
+// back over what the application writes now. Only a partial first or last word
+// can be shared; wait there if a pending GPU write may cover it.
+static void unsyncMapEdges(GLMContext ctx, Buffer *ptr, size_t lo, size_t hi)
+{
+    if (((lo | hi) & 3) == 0 || ptr->data.busy == NULL || ptr->data.mtl_data == NULL ||
+        !ptr->data.gpu_written || idleEpoch(ctx) == ctx->gpu_epoch)
+        return;
+
+    MGLBufferBusy *b = busyOf(ctx, ptr);
+    bool hit = b == NULL;       // a poisoned record no longer says where blits are
+
+    if (b && (lo & 3))
+        hit = busyGPUWrites(ctx, b, lo & ~(size_t)3, (lo & ~(size_t)3) + 4);
+    if (b && !hit && (hi & 3))
+        hit = busyGPUWrites(ctx, b, hi & ~(size_t)3, (hi & ~(size_t)3) + 4);
+
+    if (hit)
+        ctx->mtl_funcs.mtlFlush(ctx, true);
+}
+
 void *mglMapBuffer(GLMContext ctx, GLenum target, GLenum access)
 {
     GLuint index;
@@ -1636,6 +2812,14 @@ void *mglMapNamedBuffer(GLMContext ctx, GLuint buffer, GLenum access)
     return mapBufferRange(ctx, ptr, 0, ptr->size, flags);
 }
 
+// An RGB32 buffer texture reads a copy made when the texture is bound, and a
+// write through a mapping goes past prepareCPUWrite when it is unsynchronized
+// or persistent: an unmap or flush has the next draw make the copy again
+static void noteMappedWrite(GLMContext ctx, Buffer *ptr)
+{
+    mglBufferContentsChanged(ctx, ptr);
+}
+
 GLboolean mglUnmapBuffer(GLMContext ctx, GLenum target)
 {
     GLuint index;
@@ -1657,6 +2841,8 @@ GLboolean mglUnmapBuffer(GLMContext ctx, GLenum target)
         MGL_ERR("MGL Error: %s: buffer %u is not mapped\n", __FUNCTION__, ptr->name);
         ERROR_RETURN_VALUE(GL_INVALID_OPERATION, GL_FALSE);
     }
+
+    noteMappedWrite(ctx, ptr);
 
     if ((ptr->storage_flags & GL_MAP_PERSISTENT_BIT) &&
         (ptr->access & GL_MAP_PERSISTENT_BIT))
@@ -1694,6 +2880,7 @@ GLboolean mglUnmapNamedBuffer(GLMContext ctx, GLuint buffer)
     ERROR_CHECK_RETURN_VALUE(ptr, GL_INVALID_OPERATION, GL_FALSE);
     ERROR_CHECK_RETURN_VALUE(ptr->mapped, GL_INVALID_OPERATION, GL_FALSE);
 
+    noteMappedWrite(ctx, ptr);
     ptr->mapped = GL_FALSE;
     ptr->data.version++;
     ptr->access = 0;
@@ -1798,6 +2985,8 @@ static void *mapBufferRange(GLMContext ctx, Buffer *ptr, GLintptr offset, GLsize
         else
             prepareCPUWrite(ctx, ptr, offset, 0, NULL);
     }
+    if ((access_flags & GL_MAP_WRITE_BIT) && (access_flags & GL_MAP_UNSYNCHRONIZED_BIT))
+        unsyncMapEdges(ctx, ptr, (size_t)offset, (size_t)offset + (size_t)length);
 
     ptr->access_flags = access_flags;
     ptr->mapped = GL_TRUE;
@@ -1866,6 +3055,7 @@ void mglFlushMappedBufferRange(GLMContext ctx, GLenum target, GLintptr offset, G
 
     if (ptr->access_flags & GL_MAP_FLUSH_EXPLICIT_BIT)
     {
+        noteMappedWrite(ctx, ptr);
         ctx->mtl_funcs.mtlFlushBufferRange(ctx, ptr, ptr->mapped_offset + offset, length);
     }
     else
@@ -1884,6 +3074,7 @@ void mglFlushMappedNamedBufferRange(GLMContext ctx, GLuint buffer, GLintptr offs
     ERROR_CHECK_RETURN(ptr->access_flags & GL_MAP_FLUSH_EXPLICIT_BIT, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(offset + length <= ptr->mapped_length, GL_INVALID_VALUE);
 
+    noteMappedWrite(ctx, ptr);
     ctx->mtl_funcs.mtlFlushBufferRange(ctx, ptr, ptr->mapped_offset + offset, length);
 }
 
@@ -2158,7 +3349,7 @@ void mglGetBufferSubData(GLMContext ctx, GLenum target, GLintptr offset, GLsizei
         ERROR_RETURN(GL_INVALID_VALUE);
     }
 
-    waitForGPUWrites(ctx, ptr);
+    prepareCPUReadRange(ctx, ptr, (size_t)offset, (size_t)offset + (size_t)size);
 
     memcpy(data, (const uint8_t *)((uintptr_t)ptr->data.buffer_data) + (uintptr_t)offset, (size_t)size);
 }
@@ -2302,7 +3493,7 @@ void mglGetNamedBufferSubData(GLMContext ctx, GLuint buffer, GLintptr offset, GL
 
     ERROR_CHECK_RETURN(ptr->data.buffer_data, GL_INVALID_OPERATION);
 
-    waitForGPUWrites(ctx, ptr);
+    prepareCPUReadRange(ctx, ptr, (size_t)offset, (size_t)offset + (size_t)size);
 
     memcpy(data, (void *)(ptr->data.buffer_data + offset), (size_t)size);
 }

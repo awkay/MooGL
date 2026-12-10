@@ -21,6 +21,7 @@
  */
 
 #include <stdlib.h>
+#include <string.h>
 #include "mgl_test.h"
 #include "harness.h"
 
@@ -584,4 +585,219 @@ GPU_TEST(geometry_blocks, a_block_member_location_survives_the_rewrite)
     glDeleteProgram(v);
     glDeleteProgram(g);
     glDeleteProgram(f);
+}
+
+/* ---------- the built-in block, redeclared ---------- */
+
+// Green on the right of the quad, and on the left too unless `clipped`.
+static void checkHalves(GLuint prog, int clipped, const char *what)
+{
+    MGLTestTarget t;
+    GLuint vao, vbo;
+    unsigned char *px, l[4] = { 0 }, r[4] = { 0 };
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0))
+        return;
+
+    mgl_target_bind(&t);
+    glUseProgram(prog);
+    vao = quadVAO(&vbo);
+    glViewport(0, 0, W, H);
+    glEnable(GL_CLIP_DISTANCE0);
+    glEnable(GL_CLIP_DISTANCE1);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_CLIP_DISTANCE0);
+    glDisable(GL_CLIP_DISTANCE1);
+
+    px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, W / 4, H / 2, l);
+        mgl_pixel_at(px, &t, 3 * W / 4, H / 2, r);
+        free(px);
+    }
+
+    CHECK_MSG(r[1] > 200 && r[0] < 60, "%s: right %d,%d,%d - want green", what, r[0], r[1], r[2]);
+    if (clipped)
+        CHECK_MSG(l[0] > 200 && l[1] < 60, "%s: left %d,%d,%d - want it clipped away", what, l[0], l[1], l[2]);
+    else
+        CHECK_MSG(l[1] > 200 && l[0] < 60, "%s: left %d,%d,%d - want green", what, l[0], l[1], l[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+/* GLSL 4.60 section 7.1.1: a stage may redeclare gl_PerVertex with only the
+   members it uses, on either side of a stage boundary, and size the clip and
+   cull arrays there; the stage on the other side need not do the same. */
+GPU_TEST(geometry_blocks, a_redeclared_per_vertex_block_links_and_draws)
+{
+#define VS_HEAD "#version 460 core\nlayout(location = 0) in vec2 p;\n"
+#define GS_HEAD "#version 460 core\nlayout(triangles) in;\nlayout(triangle_strip, max_vertices = 3) out;\n"
+    static const char *fs =
+        "#version 460 core\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+    static const char *vs_plain = VS_HEAD "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *vs_clip =
+        VS_HEAD "out float gl_ClipDistance[2];\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); gl_ClipDistance[0] = 1.0; gl_ClipDistance[1] = p.x; }\n";
+    static const char *vs_block =
+        VS_HEAD "out gl_PerVertex { vec4 gl_Position; };\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *vs_block_clip =
+        VS_HEAD "out gl_PerVertex { invariant vec4 gl_Position; float gl_ClipDistance[2]; };\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); gl_ClipDistance[0] = 1.0; gl_ClipDistance[1] = p.x; }\n";
+    static const char *gs_plain =
+        GS_HEAD "void main() {\n"
+        "  for (int i = 0; i < 3; i++) { gl_Position = gl_in[i].gl_Position; EmitVertex(); }\n"
+        "  EndPrimitive();\n}\n";
+    static const char *gs_in =
+        GS_HEAD "in gl_PerVertex { vec4 gl_Position; } gl_in[];\n"
+        "void main() {\n"
+        "  for (int i = 0; i < 3; i++) { gl_Position = gl_in[i].gl_Position; EmitVertex(); }\n"
+        "  EndPrimitive();\n}\n";
+    // the size is what lets the shader index the array with a variable
+    static const char *gs_in_clip =
+        GS_HEAD "in gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[2]; } gl_in[];\n"
+        "out float gl_ClipDistance[2];\n"
+        "void main() {\n"
+        "  for (int i = 0; i < 3; i++) {\n"
+        "    gl_Position = gl_in[i].gl_Position;\n"
+        "    for (int j = 0; j < gl_in[i].gl_ClipDistance.length(); j++) gl_ClipDistance[j] = gl_in[i].gl_ClipDistance[j];\n"
+        "    EmitVertex();\n"
+        "  }\n"
+        "  EndPrimitive();\n}\n";
+    static const char *gs_both =
+        GS_HEAD "in gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[2]; } gl_in[];\n"
+        "out gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[2]; };\n"
+        "void main() {\n"
+        "  for (int i = 0; i < 3; i++) {\n"
+        "    gl_Position = gl_in[i].gl_Position;\n"
+        "    for (int j = 0; j < 2; j++) gl_ClipDistance[j] = gl_in[i].gl_ClipDistance[j];\n"
+        "    EmitVertex();\n"
+        "  }\n"
+        "  EndPrimitive();\n}\n";
+    static const char *gs_out =
+        GS_HEAD "out gl_PerVertex { vec4 gl_Position; };\n"
+        "void main() {\n"
+        "  for (int i = 0; i < 3; i++) { gl_Position = gl_in[i].gl_Position; EmitVertex(); }\n"
+        "  EndPrimitive();\n}\n";
+    const struct { const char *what, *vs, *gs; int clipped; } cases[] = {
+        { "geometry input redeclared", vs_plain, gs_in, 0 },
+        { "geometry input redeclared with sized clip distances", vs_clip, gs_in_clip, 1 },
+        { "vertex output redeclared", vs_block, gs_plain, 0 },
+        { "vertex output redeclared, no geometry stage", vs_block, NULL, 0 },
+        { "both sides redeclared with clip distances", vs_block_clip, gs_both, 1 },
+        { "geometry output redeclared", vs_plain, gs_out, 0 },
+    };
+
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++)
+    {
+        char log[4096] = "";
+        GLuint prog;
+
+        if (cases[c].gs)
+            prog = linkVGF(cases[c].vs, cases[c].gs, fs, log, sizeof log);
+        else
+        {
+            GLuint v = compileOne(GL_VERTEX_SHADER, cases[c].vs, log, sizeof log);
+            GLuint f = compileOne(GL_FRAGMENT_SHADER, fs, log, sizeof log);
+            GLint ok = 0;
+
+            prog = glCreateProgram();
+            if (v && f)
+            {
+                glAttachShader(prog, v);
+                glAttachShader(prog, f);
+                glLinkProgram(prog);
+                glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+                if (!ok)
+                    glGetProgramInfoLog(prog, sizeof log, NULL, log);
+            }
+            if (!ok)
+            {
+                glDeleteProgram(prog);
+                prog = 0;
+            }
+        }
+
+        CHECK_MSG(prog != 0, "%s: did not link: %s", cases[c].what, log);
+        if (!prog)
+            continue;
+
+        checkHalves(prog, cases[c].clipped, cases[c].what);
+        glDeleteProgram(prog);
+    }
+#undef VS_HEAD
+#undef GS_HEAD
+}
+
+/* A program that does not link says why, naming what does not match. */
+GPU_TEST(geometry_blocks, a_failed_link_says_why)
+{
+    static const char *vs_block =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "out Goku { vec4 tint; } goku;\n"
+        "void main() { goku.tint = vec4(1.0); gl_Position = vec4(p, 0.0, 1.0); }\n";
+    // the same block, with a member of another name
+    static const char *gs_block =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "in Goku { vec4 shade; } goku[];\n"
+        "out vec4 c;\n"
+        "void main() {\n"
+        "  for (int i = 0; i < 3; i++) { c = goku[i].shade; gl_Position = gl_in[i].gl_Position; EmitVertex(); }\n"
+        "  EndPrimitive();\n}\n";
+    static const char *fs_block =
+        "#version 460 core\n"
+        "in vec4 c;\n"
+        "out vec4 o;\n"
+        "void main() { o = c; }\n";
+    static const char *vs_clip =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "out float gl_ClipDistance[2];\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); gl_ClipDistance[0] = 1.0; gl_ClipDistance[1] = 1.0; }\n";
+    // three where the vertex stage wrote two
+    static const char *gs_clip =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "in gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[3]; } gl_in[];\n"
+        "out vec4 c;\n"
+        "void main() {\n"
+        "  for (int i = 0; i < 3; i++) {\n"
+        "    c = vec4(gl_in[i].gl_ClipDistance[2]); gl_Position = gl_in[i].gl_Position; EmitVertex();\n"
+        "  }\n"
+        "  EndPrimitive();\n}\n";
+    const struct { const char *vs, *gs, *names; } cases[] = {
+        { vs_block, gs_block, "Goku" },
+        { vs_clip, gs_clip, "gl_ClipDistance" },
+    };
+
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++)
+    {
+        char log[4096] = "";
+        GLuint prog = linkVGF(cases[c].vs, cases[c].gs, fs_block, log, sizeof log);
+
+        CHECK_MSG(prog == 0, "%s: stages that do not match linked", cases[c].names);
+        if (prog)
+        {
+            glDeleteProgram(prog);
+            continue;
+        }
+
+        CHECK_MSG(strstr(log, cases[c].names) != NULL, "%s: the info log does not name it: [%s]",
+                  cases[c].names, log);
+    }
+
+    mgl_drain_errors();
 }

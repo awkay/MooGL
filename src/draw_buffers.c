@@ -24,6 +24,8 @@
 #include <string.h>
 
 #include "glm_context.h"
+#include "buffers.h"
+#include "primitive_expand.h"
 #include "mgl_log.h"
 
 extern Buffer *newBuffer(GLMContext ctx, GLenum target, GLuint name);
@@ -105,6 +107,80 @@ static GLuint64 primitivesIn(GLMContext ctx, GLenum mode, GLuint64 n)
     }
 
     return 0;
+}
+
+// The CPU copy of a buffer lags while a GPU write into it (a staged
+// glBufferSubData or a shader write) is pending.
+static bool cpuCopyMayLag(GLMContext ctx, Buffer *b)
+{
+    return b && b->data.mtl_data && b->data.buffer_data && b->data.gpu_written &&
+           __atomic_load_n(&ctx->idle_epoch, __ATOMIC_ACQUIRE) != ctx->gpu_epoch;
+}
+
+static bool restartEnabled(GLMContext ctx)
+{
+    return ctx->state.caps.primitive_restart || ctx->state.caps.primitive_restart_fixed_index;
+}
+
+// Whether the renderer reads this draw's indices on the CPU: the geometry
+// emulation (drawGeometry:), the feedback gather (prepareFeedbackGather:),
+// CPU expansion of fans, loops, adjacency and restart-bearing lists
+// (expandDraw:), and the restart-aware statistics count (countDraw).
+// Over-answering only costs a range check; under-answering is the bug.
+static bool indicesReadOnCPU(GLMContext ctx, GLenum mode)
+{
+    Program *p = STATE(program);
+    TransformFeedback *tf = STATE(transform_feedback);
+
+    if (p && mglProgramHasGeometry(p))
+        return true;
+    if (tf && tf->active && !tf->paused)
+        return true;
+    if (mode != GL_PATCHES && primitive_mode_needs_expand(mode))
+        return true;
+    if (restartEnabled(ctx) && (mode == GL_POINTS || mode == GL_LINES || mode == GL_TRIANGLES ||
+                                mglAnyStatisticActive(ctx)))
+        return true;
+
+    return false;
+}
+
+// Before a draw: bring the CPU copy up to date for every byte the renderer
+// will read on the CPU while encoding it. This runs between draws, where a
+// wait is safe; inside the renderer it would cut the draw's own command
+// buffer in two. type == 0 means no index range (arrays or indirect draws).
+void mglSyncCPUReadsForDrawLagging(GLMContext ctx, GLenum mode, GLenum type, const void *indices, GLsizei count)
+{
+    VertexArray *vao = STATE(vao);
+
+    if (vao == NULL)
+        return;
+
+    if (type && count > 0)
+    {
+        Buffer *eb = vao->element_array.buffer;
+
+        if (cpuCopyMayLag(ctx, eb) && indicesReadOnCPU(ctx, mode))
+        {
+            size_t at = (size_t)(uintptr_t)indices;
+
+            mglBufferCPUReadRange(ctx, eb, at, at + (size_t)count * indexTypeSize(type));
+        }
+    }
+
+    // converted attributes are copied from binding offset to the buffer's end
+    for (unsigned m = vao->enabled_attribs; m; m &= m - 1)
+    {
+        int a = __builtin_ctz(m);
+        BufferBinding *bind = VAO_ATTRIB_BINDING(a);
+        Buffer *b = bind->buffer;
+
+        if (!cpuCopyMayLag(ctx, b) || !mglAttribNeedsConversion(ctx, a))
+            continue;
+
+        mglBufferCPUReadRange(ctx, b, (size_t)bind->offset + (size_t)VAO_ATTRIB_STATE(a).relativeoffset,
+                              (size_t)b->size);
+    }
 }
 
 // The pipeline statistics a draw adds, from what it was asked to draw. In an
@@ -481,8 +557,10 @@ void mglDrawArrays(GLMContext ctx, GLenum mode, GLint first, GLsizei count)
         return;
 
     ctx->state.draw_indexed = GL_FALSE;
+    mglSyncCPUReadsForDraw(ctx, mode, 0, NULL, 0);
     countDraw(ctx, mode, count, 0, NULL, 1);
     ctx->mtl_funcs.mtlDrawArrays(ctx, mode, first, count);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .first = first, .count = count, .instancecount = 1 });
 }
 
 void mglDrawElements(GLMContext ctx, GLenum mode, GLsizei count, GLenum type, const void *indices)
@@ -517,8 +595,10 @@ void mglDrawElements(GLMContext ctx, GLenum mode, GLsizei count, GLenum type, co
     }
 
     ctx->state.draw_indexed = GL_TRUE;
+    mglSyncCPUReadsForDraw(ctx, mode, type, indices, count);
     countDraw(ctx, mode, count, type, indices, 1);
     ctx->mtl_funcs.mtlDrawElements(ctx, mode, count, type, indices);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .index_type = type, .count = count, .indices = (uintptr_t)indices, .instancecount = 1 });
 
     endClientIndices(ctx, staged);
 }
@@ -552,8 +632,10 @@ void mglDrawRangeElements(GLMContext ctx, GLenum mode, GLuint start, GLuint end,
     }
 
     ctx->state.draw_indexed = GL_TRUE;
+    mglSyncCPUReadsForDraw(ctx, mode, type, indices, count);
     countDraw(ctx, mode, count, type, indices, 1);
     ctx->mtl_funcs.mtlDrawRangeElements(ctx, mode, start, end, count, type, indices);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .index_type = type, .count = count, .indices = (uintptr_t)indices, .instancecount = 1 });
 
     endClientIndices(ctx, staged);
 }
@@ -592,8 +674,10 @@ void mglDrawArraysInstanced(GLMContext ctx, GLenum mode, GLint first, GLsizei co
         return;
 
     ctx->state.draw_indexed = GL_FALSE;
+    mglSyncCPUReadsForDraw(ctx, mode, 0, NULL, 0);
     countDraw(ctx, mode, count, 0, NULL, instancecount);
     ctx->mtl_funcs.mtlDrawArraysInstanced(ctx, mode, first, count, instancecount);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .first = first, .count = count, .instancecount = instancecount });
 }
 
 void mglDrawElementsInstanced(GLMContext ctx, GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instancecount)
@@ -628,8 +712,10 @@ void mglDrawElementsInstanced(GLMContext ctx, GLenum mode, GLsizei count, GLenum
     }
 
     ctx->state.draw_indexed = GL_TRUE;
+    mglSyncCPUReadsForDraw(ctx, mode, type, indices, count);
     countDraw(ctx, mode, count, type, indices, instancecount);
     ctx->mtl_funcs.mtlDrawElementsInstanced(ctx, mode, count, type, indices, instancecount);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .index_type = type, .count = count, .indices = (uintptr_t)indices, .instancecount = instancecount });
 
     endClientIndices(ctx, staged);
 }
@@ -660,8 +746,10 @@ void mglDrawElementsBaseVertex(GLMContext ctx, GLenum mode, GLsizei count, GLenu
     }
 
     ctx->state.draw_indexed = GL_TRUE;
+    mglSyncCPUReadsForDraw(ctx, mode, type, indices, count);
     countDraw(ctx, mode, count, type, indices, 1);
     ctx->mtl_funcs.mtlDrawElementsBaseVertex(ctx, mode, count, type, indices, basevertex);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .index_type = type, .count = count, .indices = (uintptr_t)indices, .instancecount = 1 });
 
     endClientIndices(ctx, staged);
 }
@@ -695,8 +783,10 @@ void mglDrawRangeElementsBaseVertex(GLMContext ctx, GLenum mode, GLuint start, G
     }
 
     ctx->state.draw_indexed = GL_TRUE;
+    mglSyncCPUReadsForDraw(ctx, mode, type, indices, count);
     countDraw(ctx, mode, count, type, indices, 1);
     ctx->mtl_funcs.mtlDrawRangeElementsBaseVertex(ctx, mode, start, end, count, type, indices, basevertex);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .index_type = type, .count = count, .indices = (uintptr_t)indices, .instancecount = 1 });
 
     endClientIndices(ctx, staged);
 }
@@ -730,8 +820,10 @@ void mglDrawElementsInstancedBaseVertex(GLMContext ctx, GLenum mode, GLsizei cou
     }
 
     ctx->state.draw_indexed = GL_TRUE;
+    mglSyncCPUReadsForDraw(ctx, mode, type, indices, count);
     countDraw(ctx, mode, count, type, indices, instancecount);
     ctx->mtl_funcs.mtlDrawElementsInstancedBaseVertex(ctx, mode, count, type, indices, instancecount, basevertex);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .index_type = type, .count = count, .indices = (uintptr_t)indices, .instancecount = instancecount });
 
     endClientIndices(ctx, staged);
 }
@@ -772,8 +864,10 @@ void mglDrawArraysIndirect(GLMContext ctx, GLenum mode, const void *indirect)
         return;
 
     ctx->state.draw_indexed = GL_FALSE;
+    mglSyncCPUReadsForDraw(ctx, mode, 0, NULL, 0);
     countIndirect(ctx, mode, 0, indirect, 1, 0);
     ctx->mtl_funcs.mtlDrawArraysIndirect(ctx, mode, indirect);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .indirect = true, .indirect_offset = (uintptr_t)indirect, .drawcount = 1, .instancecount = 1 });
 }
 
 void mglDrawElementsIndirect(GLMContext ctx, GLenum mode, GLenum type, const void *indirect)
@@ -796,8 +890,10 @@ void mglDrawElementsIndirect(GLMContext ctx, GLenum mode, GLenum type, const voi
         return;
 
     ctx->state.draw_indexed = GL_TRUE;
+    mglSyncCPUReadsForDraw(ctx, mode, 0, NULL, 0);
     countIndirect(ctx, mode, type, indirect, 1, 0);
     ctx->mtl_funcs.mtlDrawElementsIndirect(ctx, mode, type, indirect);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .index_type = type, .indirect = true, .indirect_offset = (uintptr_t)indirect, .drawcount = 1, .instancecount = 1 });
 }
 
 void mglDrawArraysInstancedBaseInstance(GLMContext ctx, GLenum mode, GLint first, GLsizei count, GLsizei instancecount, GLuint baseinstance)
@@ -823,8 +919,10 @@ void mglDrawArraysInstancedBaseInstance(GLMContext ctx, GLenum mode, GLint first
         return;
 
     ctx->state.draw_indexed = GL_FALSE;
+    mglSyncCPUReadsForDraw(ctx, mode, 0, NULL, 0);
     countDraw(ctx, mode, count, 0, NULL, instancecount);
     ctx->mtl_funcs.mtlDrawArraysInstancedBaseInstance(ctx, mode, first, count, instancecount, baseinstance);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .first = first, .count = count, .instancecount = instancecount, .baseinstance = baseinstance });
 }
 
 void mglDrawElementsInstancedBaseInstance(GLMContext ctx, GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instancecount, GLuint baseinstance)
@@ -856,8 +954,10 @@ void mglDrawElementsInstancedBaseInstance(GLMContext ctx, GLenum mode, GLsizei c
     }
 
     ctx->state.draw_indexed = GL_TRUE;
+    mglSyncCPUReadsForDraw(ctx, mode, type, indices, count);
     countDraw(ctx, mode, count, type, indices, instancecount);
     ctx->mtl_funcs.mtlDrawElementsInstancedBaseInstance(ctx, mode, count, type, indices, instancecount, baseinstance);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .index_type = type, .count = count, .indices = (uintptr_t)indices, .instancecount = instancecount, .baseinstance = baseinstance });
 
     endClientIndices(ctx, staged);
 }
@@ -891,8 +991,10 @@ void mglDrawElementsInstancedBaseVertexBaseInstance(GLMContext ctx, GLenum mode,
     }
 
     ctx->state.draw_indexed = GL_TRUE;
+    mglSyncCPUReadsForDraw(ctx, mode, type, indices, count);
     countDraw(ctx, mode, count, type, indices, instancecount);
     ctx->mtl_funcs.mtlDrawElementsInstancedBaseVertexBaseInstance(ctx, mode, count, type, indices, instancecount, basevertex, baseinstance);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .index_type = type, .count = count, .indices = (uintptr_t)indices, .instancecount = instancecount, .baseinstance = baseinstance });
 
     endClientIndices(ctx, staged);
 }
@@ -933,9 +1035,11 @@ void mglMultiDrawArrays(GLMContext ctx, GLenum mode, const GLint *first, const G
         return;
 
     ctx->state.draw_indexed = GL_FALSE;
+    mglSyncCPUReadsForDraw(ctx, mode, 0, NULL, 0);
     for (GLsizei i = 0; i < drawcount; i++)
         countDraw(ctx, mode, count[i], 0, NULL, 1);
     ctx->mtl_funcs.mtlMultiDrawArrays(ctx, mode, first, count, drawcount);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .multi = true, .instancecount = 1 });
 }
 
 void mglMultiDrawElements(GLMContext ctx, GLenum mode, const GLsizei *count, GLenum type, const void *const*indices, GLsizei drawcount)
@@ -964,8 +1068,11 @@ void mglMultiDrawElements(GLMContext ctx, GLenum mode, const GLsizei *count, GLe
 
     ctx->state.draw_indexed = GL_TRUE;
     for (GLsizei i = 0; i < drawcount; i++)
+        mglSyncCPUReadsForDraw(ctx, mode, type, indices[i], count[i]);
+    for (GLsizei i = 0; i < drawcount; i++)
         countDraw(ctx, mode, count[i], type, indices[i], 1);
     ctx->mtl_funcs.mtlMultiDrawElements(ctx, mode, count, type, indices, drawcount);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .multi = true, .index_type = type, .instancecount = 1 });
 }
 
 void mglMultiDrawElementsBaseVertex(GLMContext ctx, GLenum mode, const GLsizei *count, GLenum type, const void *const*indices, GLsizei drawcount, const GLint *basevertex)
@@ -994,8 +1101,11 @@ void mglMultiDrawElementsBaseVertex(GLMContext ctx, GLenum mode, const GLsizei *
 
     ctx->state.draw_indexed = GL_TRUE;
     for (GLsizei i = 0; i < drawcount; i++)
+        mglSyncCPUReadsForDraw(ctx, mode, type, indices[i], count[i]);
+    for (GLsizei i = 0; i < drawcount; i++)
         countDraw(ctx, mode, count[i], type, indices[i], 1);
     ctx->mtl_funcs.mtlMultiDrawElementsBaseVertex(ctx, mode, count, type, indices, drawcount, basevertex);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .multi = true, .index_type = type, .instancecount = 1 });
 }
 
 void mglMultiDrawArraysIndirect(GLMContext ctx, GLenum mode, const void *indirect, GLsizei drawcount, GLsizei stride)
@@ -1022,8 +1132,10 @@ void mglMultiDrawArraysIndirect(GLMContext ctx, GLenum mode, const void *indirec
         return;
 
     ctx->state.draw_indexed = GL_FALSE;
+    mglSyncCPUReadsForDraw(ctx, mode, 0, NULL, 0);
     countIndirect(ctx, mode, 0, indirect, drawcount, stride);
     ctx->mtl_funcs.mtlMultiDrawArraysIndirect(ctx, mode, indirect, drawcount, stride);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .indirect = true, .indirect_offset = (uintptr_t)indirect, .drawcount = drawcount, .stride = stride, .instancecount = 1 });
 }
 
 void mglMultiDrawElementsIndirect(GLMContext ctx, GLenum mode, GLenum type, const void *indirect, GLsizei drawcount, GLsizei stride)
@@ -1052,8 +1164,10 @@ void mglMultiDrawElementsIndirect(GLMContext ctx, GLenum mode, GLenum type, cons
         return;
 
     ctx->state.draw_indexed = GL_TRUE;
+    mglSyncCPUReadsForDraw(ctx, mode, 0, NULL, 0);
     countIndirect(ctx, mode, type, indirect, drawcount, stride);
     ctx->mtl_funcs.mtlMultiDrawElementsIndirect(ctx, mode, type, indirect, drawcount, stride);
+    mglBusyNoteDraw(ctx, &(MGLDrawUse){ .mode = mode, .index_type = type, .indirect = true, .indirect_offset = (uintptr_t)indirect, .drawcount = drawcount, .stride = stride, .instancecount = 1 });
 }
 
 

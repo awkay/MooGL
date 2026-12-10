@@ -8,8 +8,11 @@
  */
 
 #include <math.h>
+#include <stdint.h>
+#include <stdio.h>
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -936,4 +939,1047 @@ GPU_TEST(texture_compressed, s3tc_compresses_plain_pixels)
         CHECK_MSG(worst <= 24, "format 0x%x: worst channel is off by %d", formats[f], worst);
         glDeleteTextures(1, &tex);
     }
+}
+
+/* ---------- readback into a pack buffer a pending draw reads ---------- */
+
+// Reading a texture into a pack buffer is a CPU write into that buffer: a draw
+// recorded before it still reads the old bytes. The buffer here is a 1 MiB
+// uniform buffer, too large to be renamed, so a write is staged or waits.
+
+#define PK_W 32
+#define PK_H 32
+
+typedef struct {
+    MGLTestTarget t;
+    GLuint prog, vao, vbo, buf, tex;
+} PackScene;
+
+static GLuint pkStat(GLenum which)
+{
+    GLuint v = 0;
+
+    MGLget(NULL, which, &v);
+    return v;
+}
+
+// a draw that is green where the uniform block's first word is want, else red,
+// and a 4x4 RGTC1 texture made of block
+static int pkSceneMake(PackScene *s, GLuint want, const unsigned char block[8])
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    char fs[512], log[1024];
+    void *zeros = calloc(1, 1 << 20);
+
+    snprintf(fs, sizeof fs,
+             "#version 460 core\n"
+             "layout(std140, binding = 0) uniform B { uvec4 w; };\n"
+             "layout(location = 0) out vec4 frag;\n"
+             "void main() { frag = w.x == %uu ? vec4(0, 1, 0, 1) : vec4(1, 0, 0, 1); }\n", want);
+
+    memset(s, 0, sizeof *s);
+    if (!mgl_target_create(&s->t, PK_W, PK_H, GL_RGBA8, 0))
+    {
+        free(zeros);
+        return 0;
+    }
+
+    s->prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(s->prog, "%s", log);
+    s->vao = mgl_fullscreen_quad(&s->vbo);
+
+    glGenBuffers(1, &s->buf);
+    glBindBuffer(GL_UNIFORM_BUFFER, s->buf);
+    glBufferData(GL_UNIFORM_BUFFER, 1 << 20, zeros, GL_DYNAMIC_DRAW);
+    glBindBufferRange(GL_UNIFORM_BUFFER, 0, s->buf, 0, 16);
+    free(zeros);
+
+    glGenTextures(1, &s->tex);
+    glBindTexture(GL_TEXTURE_2D, s->tex);
+    glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RED_RGTC1, 4, 4, 0, 8, block);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    mgl_target_bind(&s->t);
+    glBindVertexArray(s->vao);
+    glUseProgram(s->prog);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    return 1;
+}
+
+static void pkDraw(int right)
+{
+    glViewport(right ? PK_W / 2 : 0, 0, PK_W / 2, PK_H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+// 1 green, 0 red, -1 anything else
+static int pkHalf(const PackScene *s, int right)
+{
+    unsigned char *px, c[4] = { 0, 0, 0, 0 };
+
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    px = mgl_read_rgba8(&s->t);
+
+    if (px)
+        mgl_pixel_at(px, &s->t, right ? 3 * PK_W / 4 : PK_W / 4, PK_H / 2, c);
+    free(px);
+
+    if (c[0] < 64 && c[1] > 192)
+        return 1;
+    if (c[0] > 192 && c[1] < 64)
+        return 0;
+    return -1;
+}
+
+static void pkSceneFree(PackScene *s)
+{
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glDeleteTextures(1, &s->tex);
+    glDeleteBuffers(1, &s->buf);
+    glDeleteProgram(s->prog);
+    glDeleteVertexArrays(1, &s->vao);
+    glDeleteBuffers(1, &s->vbo);
+    mgl_target_destroy(&s->t);
+}
+
+GPU_TEST(texture_compressed, a_compressed_image_read_into_a_pack_buffer_lands_after_draws_that_read_it)
+{
+    static const unsigned char block[8] = { 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0 };
+    PackScene s;
+
+    if (!format_is_advertised(GL_COMPRESSED_RED_RGTC1))
+        SKIP("RGTC1 not advertised");
+    if (!pkSceneMake(&s, 0x44332211u, block)) SKIP("no target");
+
+    pkDraw(0);
+
+    GLuint staged = pkStat(MGL_STAT_STAGED_BUFFER_WRITES), waits = pkStat(MGL_STAT_GPU_WAITS);
+
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, s.buf);
+    glGetCompressedTexImage(GL_TEXTURE_2D, 0, (void *)0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    pkDraw(1);
+
+    CHECK_EQ_UINT(pkStat(MGL_STAT_STAGED_BUFFER_WRITES) - staged, 1);
+    CHECK_EQ_UINT(pkStat(MGL_STAT_GPU_WAITS) - waits, 0);
+    CHECK_MSG(pkHalf(&s, 0) == 0, "the draw before the read saw its blocks, want the old zero (red)");
+    CHECK_MSG(pkHalf(&s, 1) == 1, "the draw after the read did not see its blocks (want green)");
+
+    pkSceneFree(&s);
+}
+
+GPU_TEST(texture_compressed, an_rgtc_image_read_into_a_pack_buffer_lands_after_draws_that_read_it)
+{
+    static const unsigned char block[8] = { 0x80, 0x80, 0, 0, 0, 0, 0, 0 };
+    PackScene s;
+
+    if (!format_is_advertised(GL_COMPRESSED_RED_RGTC1))
+        SKIP("RGTC1 not advertised");
+    if (!pkSceneMake(&s, 0x80808080u, block)) SKIP("no target");
+
+    pkDraw(0);
+
+    GLuint waits = pkStat(MGL_STAT_GPU_WAITS);
+
+    // every texel is 0x80, so each 4-byte row of the read is 0x80808080
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, s.buf);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_UNSIGNED_BYTE, (void *)0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    // a pack buffer too large to rename waits once for the draw
+    CHECK_EQ_UINT(pkStat(MGL_STAT_GPU_WAITS) - waits, 1);
+    pkDraw(1);
+
+    CHECK_MSG(pkHalf(&s, 0) == 0, "the draw before the read saw its texels, want the old zero (red)");
+    CHECK_MSG(pkHalf(&s, 1) == 1, "the draw after the read did not see its texels (want green)");
+
+    pkSceneFree(&s);
+}
+
+// With a pixel pack buffer bound, glGetCompressedTextureSubImage takes its
+// pointer as an offset into the buffer, like every other read-back (GL 4.6
+// section 8.11). It used to write through the offset as an address.
+GPU_TEST(texture_compressed, a_compressed_sub_image_lands_in_the_bound_pack_buffer)
+{
+    static const unsigned char blocks[16] = { 0x11, 0x22, 0, 0, 0, 0, 0, 0,
+                                              0x33, 0x44, 0, 0, 0, 0, 0, 0 };
+    static const unsigned char fill[24] = { 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE,
+                                            0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE,
+                                            0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE, 0xEE };
+    unsigned char got[24];
+    GLuint tex = 0, pbo = 0;
+
+    if (!format_is_advertised(GL_COMPRESSED_RED_RGTC1))
+        SKIP("RGTC1 not advertised");
+
+    // an 8x4 level: two blocks side by side
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RED_RGTC1, 8, 4, 0, sizeof blocks, blocks);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glBufferData(GL_PIXEL_PACK_BUFFER, sizeof fill, fill, GL_STREAM_READ);
+
+    // the second block at offset 8, the first at offset 0 (a NULL pointer)
+    glGetCompressedTextureSubImage(tex, 0, 4, 0, 0, 4, 4, 1, 8, (void *)(uintptr_t)8);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glGetCompressedTextureSubImage(tex, 0, 0, 0, 0, 4, 4, 1, 8, (void *)0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    // past the end of the buffer: nothing written
+    glGetCompressedTextureSubImage(tex, 0, 0, 0, 0, 4, 4, 1, 8, (void *)(uintptr_t)20);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glBindBuffer(GL_COPY_READ_BUFFER, pbo);
+    glGetBufferSubData(GL_COPY_READ_BUFFER, 0, sizeof got, got);
+    CHECK(memcmp(got, blocks + 0, 8) == 0);
+    CHECK(memcmp(got + 8, blocks + 8, 8) == 0);
+    CHECK(memcmp(got + 16, fill + 16, 8) == 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteBuffers(1, &pbo);
+    glDeleteTextures(1, &tex);
+}
+
+// GL 4.6 section 6.3.2: a buffer mapped with GL_MAP_PERSISTENT_BIT may be
+// used by other commands, as a pack buffer too. Each texture read-back takes
+// one (glReadPixels already did), and the bytes are seen through the map; an
+// ordinary map is still refused.
+GPU_TEST(texture_compressed, every_read_back_packs_into_a_persistently_mapped_buffer)
+{
+    static const unsigned char blocks[16] = { 0x11, 0x22, 0, 0, 0, 0, 0, 0,
+                                              0x33, 0x44, 0, 0, 0, 0, 0, 0 };
+    const GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+    unsigned char want_plain[32];
+    GLuint tex = 0, pbo = 0, plain = 0;
+    const unsigned char *map;
+
+    if (!format_is_advertised(GL_COMPRESSED_RED_RGTC1))
+        SKIP("RGTC1 not advertised");
+
+    // an 8x4 level: two blocks side by side, every texel of the first 0x11
+    // and of the second 0x33
+    for (int i = 0; i < 32; i++)
+        want_plain[i] = (i % 8) < 4 ? 0x11 : 0x33;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RED_RGTC1, 8, 4, 0, sizeof blocks, blocks);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    glBufferStorage(GL_PIXEL_PACK_BUFFER, 80, NULL, flags);
+    map = (const unsigned char *)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, 80, flags);
+    CHECK(map != NULL);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    if (!map)
+    {
+        glDeleteBuffers(1, &pbo);
+        glDeleteTextures(1, &tex);
+        return;
+    }
+
+    glGetCompressedTexImage(GL_TEXTURE_2D, 0, (void *)0);
+    CHECK_MSG(mgl_drain_errors() == GL_NO_ERROR, "glGetCompressedTexImage refused the persistent map");
+    glGetCompressedTextureSubImage(tex, 0, 4, 0, 0, 4, 4, 1, 8, (void *)(uintptr_t)16);
+    CHECK_MSG(mgl_drain_errors() == GL_NO_ERROR, "glGetCompressedTextureSubImage refused the persistent map");
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_UNSIGNED_BYTE, (void *)(uintptr_t)24);
+    CHECK_MSG(mgl_drain_errors() == GL_NO_ERROR, "glGetTexImage refused the persistent map");
+    glGetTextureSubImage(tex, 0, 4, 0, 0, 4, 4, 1, GL_RED, GL_UNSIGNED_BYTE, 16, (void *)(uintptr_t)56);
+    CHECK_MSG(mgl_drain_errors() == GL_NO_ERROR, "glGetTextureSubImage refused the persistent map");
+    glFinish();
+
+    CHECK_MSG(memcmp(map, blocks, 16) == 0, "glGetCompressedTexImage's blocks are not in the map");
+    CHECK_MSG(memcmp(map + 16, blocks + 8, 8) == 0, "glGetCompressedTextureSubImage's block is not in the map");
+    CHECK_MSG(memcmp(map + 24, want_plain, 32) == 0, "glGetTexImage's texels are not in the map");
+    for (int i = 0; i < 16; i++)
+        CHECK_MSG(map[56 + i] == 0x33, "glGetTextureSubImage texel %d is 0x%x, want 0x33", i, map[56 + i]);
+    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+
+    // an ordinary map is still in the way
+    glGenBuffers(1, &plain);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, plain);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 80, NULL, GL_STREAM_READ);
+    glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, 80, GL_MAP_READ_BIT);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glGetCompressedTexImage(GL_TEXTURE_2D, 0, (void *)0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glGetCompressedTextureSubImage(tex, 0, 4, 0, 0, 4, 4, 1, 8, (void *)0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_UNSIGNED_BYTE, (void *)0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glGetTextureSubImage(tex, 0, 4, 0, 0, 4, 4, 1, GL_RED, GL_UNSIGNED_BYTE, 16, (void *)0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glDeleteBuffers(1, &plain);
+    glDeleteBuffers(1, &pbo);
+    glDeleteTextures(1, &tex);
+}
+
+/* ---------- a sub-image over blocks the GPU wrote ---------- */
+
+// A compressed sub-image replaces its own blocks and no others. Blocks the GPU
+// copied into the level stay as they are, and the copy lands after the draws
+// recorded before it. MGL used to make the whole texture again from its CPU
+// copy, which never saw what the GPU copied in.
+
+#define DX_RED   0xF800
+#define DX_GREEN 0x07E0
+#define DX_BLUE  0x001F
+#define DX_MAX(a, b) ((a) > (b) ? (a) : (b))
+
+// DXT1 blocks of one colour: every index picks colour 0
+static void dxSolid(GLubyte *blocks, int n, GLushort colour)
+{
+    for (int b = 0; b < n; b++)
+    {
+        memset(blocks + b * 8, 0, 8);
+        blocks[b * 8 + 0] = (GLubyte)(colour & 0xFF);
+        blocks[b * 8 + 1] = (GLubyte)(colour >> 8);
+    }
+}
+
+// a 16x8 target; a draw fetches one image of the texture texel for pixel into
+// the 8x8 square at origin x
+typedef struct {
+    MGLTestTarget t;
+    GLuint prog, vao, vbo;
+} DxScene;
+
+static int dxSceneMake(DxScene *s, int array)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 pos;\n"
+        "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    char fs[512], log[1024];
+
+    snprintf(fs, sizeof fs,
+             "#version 460 core\n"
+             "uniform %s t;\n"
+             "uniform int lod, layer, origin;\n"
+             "out vec4 o;\n"
+             "void main() { ivec2 p = ivec2(gl_FragCoord.xy) - ivec2(origin, 0);\n"
+             "    o = texelFetch(t, %s, lod); }\n",
+             array ? "sampler2DArray" : "sampler2D", array ? "ivec3(p, layer)" : "p");
+
+    memset(s, 0, sizeof *s);
+    if (!mgl_target_create(&s->t, 16, 8, GL_RGBA8, 0))
+        return 0;
+
+    s->prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(s->prog, "%s", log);
+    s->vao = mgl_fullscreen_quad(&s->vbo);
+    return s->prog != 0;
+}
+
+static void dxDraw(DxScene *s, GLenum target, GLuint tex, int lod, int layer, int origin, int size)
+{
+    mgl_target_bind(&s->t);
+    glViewport(origin, 0, size, size);
+    glUseProgram(s->prog);
+    glBindVertexArray(s->vao);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(target, tex);
+    glUniform1i(glGetUniformLocation(s->prog, "t"), 0);
+    glUniform1i(glGetUniformLocation(s->prog, "lod"), lod);
+    glUniform1i(glGetUniformLocation(s->prog, "layer"), layer);
+    glUniform1i(glGetUniformLocation(s->prog, "origin"), origin);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+// 'r', 'g', 'b' or '?' at x, y of the last read
+static char dxColour(const unsigned char *px, const MGLTestTarget *t, int x, int y)
+{
+    unsigned char c[4];
+
+    mgl_pixel_at(px, t, x, y, c);
+    if (c[0] > 200 && c[1] < 60 && c[2] < 60) return 'r';
+    if (c[1] > 200 && c[0] < 60 && c[2] < 60) return 'g';
+    if (c[2] > 200 && c[0] < 60 && c[1] < 60) return 'b';
+    return '?';
+}
+
+static void dxSceneFree(DxScene *s)
+{
+    glUseProgram(0);
+    glDeleteProgram(s->prog);
+    glDeleteVertexArrays(1, &s->vao);
+    glDeleteBuffers(1, &s->vbo);
+    mgl_target_destroy(&s->t);
+}
+
+// a 2D texture of w x h, levels levels, every level blue; level copied red by
+// the GPU from another texture
+static GLuint dxCopiedRed(int w, int h, int levels, int level)
+{
+    GLubyte blocks[64 * 8];
+    GLuint tex, red;
+    int lw = w >> level, lh = h >> level;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    for (int l = 0; l < levels; l++)
+    {
+        int bw = DX_MAX(((w >> l) + 3) / 4, 1), bh = DX_MAX(((h >> l) + 3) / 4, 1);
+
+        dxSolid(blocks, bw * bh, DX_BLUE);
+        glCompressedTexImage2D(GL_TEXTURE_2D, l, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, DX_MAX(w >> l, 1), DX_MAX(h >> l, 1),
+                               0, bw * bh * 8, blocks);
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels - 1);
+
+    glGenTextures(1, &red);
+    glBindTexture(GL_TEXTURE_2D, red);
+    dxSolid(blocks, ((lw + 3) / 4) * ((lh + 3) / 4), DX_RED);
+    glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, lw, lh, 0,
+                           ((lw + 3) / 4) * ((lh + 3) / 4) * 8, blocks);
+    // a copy needs a complete source
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glCopyImageSubData(red, GL_TEXTURE_2D, 0, 0, 0, 0, tex, GL_TEXTURE_2D, level, 0, 0, 0, lw, lh, 1);
+    glDeleteTextures(1, &red);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    return tex;
+}
+
+GPU_TEST(texture_compressed, a_compressed_sub_image_keeps_blocks_the_gpu_copied_in)
+{
+    DxScene s;
+    GLubyte green[8];
+    GLuint tex;
+    unsigned char *px;
+
+    if (!format_is_advertised(GL_COMPRESSED_RGB_S3TC_DXT1_EXT))
+        SKIP("BC1/S3TC not supported by this device");
+    if (!dxSceneMake(&s, 0)) { CHECK(0); return; }
+
+    tex = dxCopiedRed(8, 8, 1, 0);
+    glFinish();
+    dxSolid(green, 1, DX_GREEN);
+    glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 4, 4, 4, 4, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, green);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    dxDraw(&s, GL_TEXTURE_2D, tex, 0, 0, 0, 8);
+
+    px = mgl_read_rgba8(&s.t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        CHECK_MSG(dxColour(px, &s.t, 1, 1) == 'r', "a copied block reads %c, want r", dxColour(px, &s.t, 1, 1));
+        CHECK_MSG(dxColour(px, &s.t, 5, 1) == 'r', "a copied block reads %c, want r", dxColour(px, &s.t, 5, 1));
+        CHECK_MSG(dxColour(px, &s.t, 6, 6) == 'g', "the replaced block reads %c, want g", dxColour(px, &s.t, 6, 6));
+        free(px);
+    }
+
+    glDeleteTextures(1, &tex);
+    dxSceneFree(&s);
+}
+
+GPU_TEST(texture_compressed, a_compressed_sub_image_lands_between_draws_that_sample_it)
+{
+    DxScene s;
+    GLubyte green[8];
+    GLuint tex;
+    unsigned char *px;
+
+    if (!format_is_advertised(GL_COMPRESSED_RGB_S3TC_DXT1_EXT))
+        SKIP("BC1/S3TC not supported by this device");
+    if (!dxSceneMake(&s, 0)) { CHECK(0); return; }
+
+    tex = dxCopiedRed(8, 8, 1, 0);
+    dxSolid(green, 1, DX_GREEN);
+
+    // nothing waits between the draws and the sub-image
+    dxDraw(&s, GL_TEXTURE_2D, tex, 0, 0, 0, 8);
+    glCompressedTextureSubImage2D(tex, 0, 4, 4, 4, 4, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, green);
+    dxDraw(&s, GL_TEXTURE_2D, tex, 0, 0, 8, 8);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&s.t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        CHECK_MSG(dxColour(px, &s.t, 6, 6) == 'r', "the first draw read %c, want the copied r", dxColour(px, &s.t, 6, 6));
+        CHECK_MSG(dxColour(px, &s.t, 9, 1) == 'r', "the second draw read %c, want the copied r", dxColour(px, &s.t, 9, 1));
+        CHECK_MSG(dxColour(px, &s.t, 14, 6) == 'g', "the second draw read %c, want the new g", dxColour(px, &s.t, 14, 6));
+        free(px);
+    }
+
+    glDeleteTextures(1, &tex);
+    dxSceneFree(&s);
+}
+
+GPU_TEST(texture_compressed, a_compressed_sub_image_reaches_a_mip_level)
+{
+    DxScene s;
+    GLubyte green[8];
+    GLuint tex;
+    unsigned char *px;
+
+    if (!format_is_advertised(GL_COMPRESSED_RGB_S3TC_DXT1_EXT))
+        SKIP("BC1/S3TC not supported by this device");
+    if (!dxSceneMake(&s, 0)) { CHECK(0); return; }
+
+    // level 1 of a 16x16 texture is 8x8, copied red
+    tex = dxCopiedRed(16, 16, 3, 1);
+    glFinish();
+    dxSolid(green, 1, DX_GREEN);
+    glCompressedTexSubImage2D(GL_TEXTURE_2D, 1, 4, 0, 4, 4, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, green);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    dxDraw(&s, GL_TEXTURE_2D, tex, 1, 0, 0, 8);
+    dxDraw(&s, GL_TEXTURE_2D, tex, 2, 0, 8, 4);
+
+    px = mgl_read_rgba8(&s.t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        CHECK_MSG(dxColour(px, &s.t, 1, 6) == 'r', "level 1 kept %c, want r", dxColour(px, &s.t, 1, 6));
+        CHECK_MSG(dxColour(px, &s.t, 6, 1) == 'g', "level 1 replaced %c, want g", dxColour(px, &s.t, 6, 1));
+        CHECK_MSG(dxColour(px, &s.t, 9, 1) == 'b', "level 2 reads %c, want its own b", dxColour(px, &s.t, 9, 1));
+        free(px);
+    }
+
+    glDeleteTextures(1, &tex);
+    dxSceneFree(&s);
+}
+
+GPU_TEST(texture_compressed, a_compressed_sub_image_reaches_one_array_layer)
+{
+    DxScene s;
+    GLubyte blocks[3 * 4 * 8], green[8];
+    GLuint tex, red;
+    unsigned char *px;
+
+    if (!format_is_advertised(GL_COMPRESSED_RGB_S3TC_DXT1_EXT))
+        SKIP("BC1/S3TC not supported by this device");
+    if (!dxSceneMake(&s, 1)) { CHECK(0); return; }
+
+    // three 8x8 blue layers; the GPU copies red into layers 1 and 2
+    dxSolid(blocks, 3 * 4, DX_BLUE);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, tex);
+    glCompressedTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, 8, 3, 0, sizeof blocks, blocks);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    dxSolid(blocks, 4, DX_RED);
+    glGenTextures(1, &red);
+    glBindTexture(GL_TEXTURE_2D, red);
+    glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, 8, 0, 4 * 8, blocks);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glCopyImageSubData(red, GL_TEXTURE_2D, 0, 0, 0, 0, tex, GL_TEXTURE_2D_ARRAY, 0, 0, 0, 1, 8, 8, 1);
+    glCopyImageSubData(red, GL_TEXTURE_2D, 0, 0, 0, 0, tex, GL_TEXTURE_2D_ARRAY, 0, 0, 0, 2, 8, 8, 1);
+    glDeleteTextures(1, &red);
+    glFinish();
+
+    dxSolid(green, 1, DX_GREEN);
+    glCompressedTextureSubImage3D(tex, 0, 0, 4, 2, 4, 4, 1, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, green);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    dxDraw(&s, GL_TEXTURE_2D_ARRAY, tex, 0, 2, 0, 8);
+    dxDraw(&s, GL_TEXTURE_2D_ARRAY, tex, 0, 1, 8, 8);
+
+    px = mgl_read_rgba8(&s.t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        CHECK_MSG(dxColour(px, &s.t, 1, 6) == 'g', "layer 2's replaced block reads %c, want g", dxColour(px, &s.t, 1, 6));
+        CHECK_MSG(dxColour(px, &s.t, 6, 1) == 'r', "layer 2 kept %c, want r", dxColour(px, &s.t, 6, 1));
+        CHECK_MSG(dxColour(px, &s.t, 9, 6) == 'r', "layer 1 reads %c, want r", dxColour(px, &s.t, 9, 6));
+        free(px);
+    }
+
+    glDeleteTextures(1, &tex);
+    dxSceneFree(&s);
+}
+
+// the edge blocks of a 6x6 level hold 2x2 texels
+GPU_TEST(texture_compressed, a_compressed_sub_image_at_the_edge_of_an_npot_level)
+{
+    DxScene s;
+    GLubyte green[8];
+    GLuint tex;
+    unsigned char *px;
+
+    if (!format_is_advertised(GL_COMPRESSED_RGB_S3TC_DXT1_EXT))
+        SKIP("BC1/S3TC not supported by this device");
+    if (!dxSceneMake(&s, 0)) { CHECK(0); return; }
+
+    tex = dxCopiedRed(6, 6, 1, 0);
+    glFinish();
+    dxSolid(green, 1, DX_GREEN);
+    glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 4, 4, 2, 2, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, green);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    dxDraw(&s, GL_TEXTURE_2D, tex, 0, 0, 0, 6);
+
+    px = mgl_read_rgba8(&s.t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        CHECK_MSG(dxColour(px, &s.t, 1, 1) == 'r', "a copied block reads %c, want r", dxColour(px, &s.t, 1, 1));
+        CHECK_MSG(dxColour(px, &s.t, 5, 1) == 'r', "a copied edge block reads %c, want r", dxColour(px, &s.t, 5, 1));
+        CHECK_MSG(dxColour(px, &s.t, 5, 5) == 'g', "the replaced corner reads %c, want g", dxColour(px, &s.t, 5, 5));
+        free(px);
+    }
+
+    glDeleteTextures(1, &tex);
+    dxSceneFree(&s);
+}
+
+GPU_TEST(texture_compressed, a_compressed_sub_image_does_not_make_the_texture_again)
+{
+    DxScene s;
+    GLubyte green[8];
+    GLuint tex, before;
+
+    if (!format_is_advertised(GL_COMPRESSED_RGB_S3TC_DXT1_EXT))
+        SKIP("BC1/S3TC not supported by this device");
+    if (!dxSceneMake(&s, 0)) { CHECK(0); return; }
+
+    tex = dxCopiedRed(8, 8, 1, 0);
+    dxDraw(&s, GL_TEXTURE_2D, tex, 0, 0, 0, 8);
+    dxSolid(green, 1, DX_GREEN);
+
+    before = pkStat(MGL_STAT_TEXTURE_REFILLS);
+    for (int i = 0; i < 4; i++)
+    {
+        glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, (i & 1) * 4, (i >> 1) * 4, 4, 4,
+                                  GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, green);
+        dxDraw(&s, GL_TEXTURE_2D, tex, 0, 0, 8, 8);
+    }
+    glFinish();
+    CHECK_EQ_UINT(pkStat(MGL_STAT_TEXTURE_REFILLS) - before, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteTextures(1, &tex);
+    dxSceneFree(&s);
+}
+
+// BC7 mode 6 blocks of one colour: both endpoints the colour, every index 0.
+// Each channel is 7 bits plus a shared p-bit, here 1, so 0x7F reads 255.
+static void bc7Solid(GLubyte *blocks, int n, GLushort colour)
+{
+    unsigned r = colour == DX_RED ? 0x7F : 0, g = colour == DX_GREEN ? 0x7F : 0, b = colour == DX_BLUE ? 0x7F : 0;
+    unsigned fields[8] = { r, r, g, g, b, b, 0x7F, 0x7F };
+
+    for (int k = 0; k < n; k++)
+    {
+        GLubyte *blk = blocks + k * 16;
+        int pos = 7;
+
+        memset(blk, 0, 16);
+        blk[0] = 0x40;                                  // mode 6
+        for (int f = 0; f < 8; f++)
+            for (int bit = 0; bit < 7; bit++, pos++)
+                if (fields[f] >> bit & 1)
+                    blk[pos / 8] |= (GLubyte)(1u << (pos % 8));
+        blk[63 / 8] |= (GLubyte)(1u << (63 % 8));      // p-bits
+        blk[64 / 8] |= (GLubyte)(1u << (64 % 8));
+    }
+}
+
+// immutable w x w BPTC storage of ifmt, levels levels and layers layers,
+// every block blue; then the GPU copies red over one level and layer
+static GLuint bc7StorageCopiedRed(GLenum target, GLenum ifmt, int w, int levels, int layers, int level, int layer)
+{
+    GLubyte blocks[64 * 16];
+    GLuint tex, red;
+    int lw = w >> level;
+
+    glGenTextures(1, &tex);
+    glBindTexture(target, tex);
+    if (target == GL_TEXTURE_2D)
+        glTexStorage2D(target, levels, ifmt, w, w);
+    else
+        glTexStorage3D(target, levels, ifmt, w, w, layers);
+    for (int l = 0; l < levels; l++)
+    {
+        int n = DX_MAX((w >> l) / 4, 1);
+
+        bc7Solid(blocks, n * n, DX_BLUE);
+        for (int z = 0; z < layers; z++)
+        {
+            if (target == GL_TEXTURE_2D)
+                glCompressedTexSubImage2D(target, l, 0, 0, w >> l, w >> l, ifmt, n * n * 16, blocks);
+            else
+                glCompressedTexSubImage3D(target, l, 0, 0, z, w >> l, w >> l, 1, ifmt, n * n * 16, blocks);
+        }
+    }
+    glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    glGenTextures(1, &red);
+    glBindTexture(GL_TEXTURE_2D, red);
+    bc7Solid(blocks, (lw / 4) * (lw / 4), DX_RED);
+    glCompressedTexImage2D(GL_TEXTURE_2D, 0, ifmt, lw, lw, 0, (lw / 4) * (lw / 4) * 16, blocks);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glCopyImageSubData(red, GL_TEXTURE_2D, 0, 0, 0, 0, tex, target, level, 0, 0, layer, lw, lw, 1);
+    glDeleteTextures(1, &red);
+    return tex;
+}
+
+// A view of the other sRGB-ness holds its blocks in a Metal format other than
+// the original's. A sub-image through it still replaces only its own block, and
+// the original and the view both see it.
+GPU_TEST(texture_compressed, a_compressed_sub_image_through_a_view_of_another_format_keeps_the_gpu_copy)
+{
+    static const GLenum pairs[2][2] = {
+        { GL_COMPRESSED_RGBA_BPTC_UNORM, GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM },
+        { GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, GL_COMPRESSED_RGBA_BPTC_UNORM },
+    };
+    DxScene s;
+
+    if (!format_is_advertised(GL_COMPRESSED_RGBA_BPTC_UNORM))
+        SKIP("BPTC not supported by this device");
+    if (!dxSceneMake(&s, 0)) { CHECK(0); return; }
+
+    for (int p = 0; p < 2; p++)
+    {
+        GLubyte green[16];
+        GLuint orig = bc7StorageCopiedRed(GL_TEXTURE_2D, pairs[p][0], 8, 1, 1, 0, 0), view;
+        unsigned char *px;
+
+        glGenTextures(1, &view);
+        glTextureView(view, GL_TEXTURE_2D, orig, pairs[p][1], 0, 1, 0, 1);
+        glBindTexture(GL_TEXTURE_2D, view);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        glFinish();
+
+        bc7Solid(green, 1, DX_GREEN);
+        glCompressedTextureSubImage2D(view, 0, 4, 4, 4, 4, pairs[p][1], 16, green);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        dxDraw(&s, GL_TEXTURE_2D, orig, 0, 0, 0, 8);
+        dxDraw(&s, GL_TEXTURE_2D, view, 0, 0, 8, 8);
+
+        px = mgl_read_rgba8(&s.t);
+        CHECK(px != NULL);
+        if (px)
+        {
+            CHECK_MSG(dxColour(px, &s.t, 1, 1) == 'r', "pair %d: the original kept %c, want r", p, dxColour(px, &s.t, 1, 1));
+            CHECK_MSG(dxColour(px, &s.t, 6, 6) == 'g', "pair %d: the original's new block %c, want g", p, dxColour(px, &s.t, 6, 6));
+            CHECK_MSG(dxColour(px, &s.t, 9, 1) == 'r', "pair %d: the view kept %c, want r", p, dxColour(px, &s.t, 9, 1));
+            CHECK_MSG(dxColour(px, &s.t, 14, 6) == 'g', "pair %d: the view's new block %c, want g", p, dxColour(px, &s.t, 14, 6));
+            free(px);
+        }
+
+        glDeleteTextures(1, &view);
+        glDeleteTextures(1, &orig);
+    }
+
+    dxSceneFree(&s);
+}
+
+// The view starts at level 1 and layer 2 of the original: its level 0 is
+// their level 1, layer 2
+GPU_TEST(texture_compressed, a_compressed_sub_image_through_a_view_lands_at_the_views_level_and_layer)
+{
+    DxScene flat, layered;
+    GLubyte green[16];
+    GLuint orig, view;
+    unsigned char *px;
+
+    if (!format_is_advertised(GL_COMPRESSED_RGBA_BPTC_UNORM))
+        SKIP("BPTC not supported by this device");
+    if (!dxSceneMake(&flat, 0) || !dxSceneMake(&layered, 1)) { CHECK(0); return; }
+
+    orig = bc7StorageCopiedRed(GL_TEXTURE_2D_ARRAY, GL_COMPRESSED_RGBA_BPTC_UNORM, 16, 2, 3, 1, 2);
+    glGenTextures(1, &view);
+    glTextureView(view, GL_TEXTURE_2D, orig, GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, 1, 1, 2, 1);
+    glBindTexture(GL_TEXTURE_2D, view);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glFinish();
+
+    bc7Solid(green, 1, DX_GREEN);
+    glCompressedTextureSubImage2D(view, 0, 4, 0, 4, 4, GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, 16, green);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    dxDraw(&flat, GL_TEXTURE_2D, view, 0, 0, 0, 8);
+    dxDraw(&layered, GL_TEXTURE_2D_ARRAY, orig, 1, 2, 0, 8);
+    dxDraw(&layered, GL_TEXTURE_2D_ARRAY, orig, 1, 1, 8, 8);
+
+    px = mgl_read_rgba8(&flat.t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        CHECK_MSG(dxColour(px, &flat.t, 1, 6) == 'r', "the view kept %c, want r", dxColour(px, &flat.t, 1, 6));
+        CHECK_MSG(dxColour(px, &flat.t, 6, 1) == 'g', "the view's new block %c, want g", dxColour(px, &flat.t, 6, 1));
+        free(px);
+    }
+    px = mgl_read_rgba8(&layered.t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        CHECK_MSG(dxColour(px, &layered.t, 1, 6) == 'r', "level 1 layer 2 kept %c, want r", dxColour(px, &layered.t, 1, 6));
+        CHECK_MSG(dxColour(px, &layered.t, 6, 1) == 'g', "level 1 layer 2 new block %c, want g", dxColour(px, &layered.t, 6, 1));
+        CHECK_MSG(dxColour(px, &layered.t, 14, 1) == 'b', "level 1 layer 1 reads %c, want its own b", dxColour(px, &layered.t, 14, 1));
+        free(px);
+    }
+
+    glDeleteTextures(1, &view);
+    glDeleteTextures(1, &orig);
+    dxSceneFree(&flat);
+    dxSceneFree(&layered);
+}
+
+// GL 4.6 section 8.17: a mutable texture may be given a level of a size its
+// chain does not have; the texture is then incomplete, but the level is kept
+// and reads back. The Metal texture has the chain's shape, so neither making
+// it again nor a sub-image into that level may copy past the end of the
+// Metal level. Under validation such a copy aborts the process.
+GPU_TEST(texture_compressed, a_level_of_a_size_the_chain_lacks_is_kept_and_reads_back_under_validation)
+{
+    GLubyte blocks[16 * 8], got[9 * 8], green[8];
+    static GLubyte pixels[12 * 12 * 4];
+    GLint width = 0;
+    unsigned char *px;
+    DxScene s;
+    GLuint tex;
+
+    if (!mgl_run_in_child("texture_compressed.a_level_of_a_size_the_chain_lacks_is_kept_and_reads_back_under_validation",
+                          mgl_metal_validation_env))
+        return;
+    if (!format_is_advertised(GL_COMPRESSED_RGB_S3TC_DXT1_EXT))
+        SKIP("BC1/S3TC not supported by this device");
+    if (!dxSceneMake(&s, 0)) { CHECK(0); return; }
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    dxSolid(blocks, 16, DX_BLUE);
+    glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 16, 16, 0, 16 * 8, blocks);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    dxDraw(&s, GL_TEXTURE_2D, tex, 0, 0, 0, 8);
+    glFinish();
+
+    // the chain says 8x8 for level 1
+    glBindTexture(GL_TEXTURE_2D, tex);
+    dxSolid(blocks, 9, DX_RED);
+    glCompressedTexImage2D(GL_TEXTURE_2D, 1, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 12, 12, 0, 9 * 8, blocks);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    dxDraw(&s, GL_TEXTURE_2D, tex, 0, 0, 0, 8);
+
+    // the last block, past the end of an 8x8 level
+    dxSolid(green, 1, DX_GREEN);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glCompressedTexSubImage2D(GL_TEXTURE_2D, 1, 8, 8, 4, 4, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, green);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    dxDraw(&s, GL_TEXTURE_2D, tex, 0, 0, 8, 8);
+
+    px = mgl_read_rgba8(&s.t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        CHECK_MSG(dxColour(px, &s.t, 2, 2) == 'b', "level 0 after the remake reads %c, want b", dxColour(px, &s.t, 2, 2));
+        CHECK_MSG(dxColour(px, &s.t, 10, 2) == 'b', "level 0 after the sub-image reads %c, want b", dxColour(px, &s.t, 10, 2));
+        free(px);
+    }
+
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 1, GL_TEXTURE_WIDTH, &width);
+    CHECK_EQ_INT(width, 12);
+
+    memset(got, 0, sizeof got);
+    glGetCompressedTexImage(GL_TEXTURE_2D, 1, got);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_MSG(got[0] == (DX_RED & 0xFF) && got[1] == (DX_RED >> 8), "the first block of level 1 is %02x%02x, want red",
+              got[1], got[0]);
+    CHECK_MSG(got[8 * 8] == (DX_GREEN & 0xFF) && got[8 * 8 + 1] == (DX_GREEN >> 8),
+              "the last block of level 1 is %02x%02x, want green", got[8 * 8 + 1], got[8 * 8]);
+
+    memset(pixels, 0, sizeof pixels);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glGetTexImage(GL_TEXTURE_2D, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    {
+        const GLubyte *a = pixels + (1 * 12 + 1) * 4, *b = pixels + (10 * 12 + 10) * 4;
+
+        CHECK_MSG(a[0] > 200 && a[1] < 60 && a[2] < 60, "level 1 at (1,1) decodes to %d,%d,%d, want red", a[0], a[1], a[2]);
+        CHECK_MSG(b[1] > 200 && b[0] < 60 && b[2] < 60, "level 1 at (10,10) decodes to %d,%d,%d, want green",
+                  b[0], b[1], b[2]);
+    }
+
+    glDeleteTextures(1, &tex);
+    dxSceneFree(&s);
+}
+
+static GLushort dxBlockAt(const GLubyte *b)
+{
+    return (GLushort)(b[0] | b[1] << 8);
+}
+
+// GL 4.6 section 8.18: a view's layers are its original's, and a cube map's
+// layers are its faces. A 2D array view of one takes a sub-image, and reads
+// back, at every layer it has, and refuses one past its last.
+GPU_TEST(texture_compressed, a_sub_image_through_an_array_view_of_a_cube_map_reaches_every_layer)
+{
+    GLubyte blocks[4 * 8], green[8], got[6 * 4 * 8], one[8];
+    GLuint cube, view, part;
+    unsigned char *px;
+    DxScene s;
+
+    if (!format_is_advertised(GL_COMPRESSED_RGB_S3TC_DXT1_EXT))
+        SKIP("BC1/S3TC not supported by this device");
+    if (!dxSceneMake(&s, 1)) { CHECK(0); return; }
+
+    glGenTextures(1, &cube);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, cube);
+    glTexStorage2D(GL_TEXTURE_CUBE_MAP, 1, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, 8);
+    dxSolid(blocks, 4, DX_BLUE);
+    for (int f = 0; f < 6; f++)
+        glCompressedTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, 0, 0, 8, 8, GL_COMPRESSED_RGB_S3TC_DXT1_EXT,
+                                  32, blocks);
+
+    glGenTextures(1, &view);
+    glTextureView(view, GL_TEXTURE_2D_ARRAY, cube, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 0, 1, 0, 6);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, view);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    dxDraw(&s, GL_TEXTURE_2D_ARRAY, view, 0, 0, 0, 8);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    dxSolid(green, 1, DX_GREEN);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, view);
+    for (int layer = 1; layer < 6; layer++)
+    {
+        glCompressedTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 4, 4, layer, 4, 4, 1, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, green);
+        CHECK_MSG(mgl_drain_errors() == GL_NO_ERROR, "a sub-image at layer %d of the view raised an error", layer);
+    }
+    glCompressedTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 4, 4, 6, 4, 4, 1, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, green);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
+
+    dxDraw(&s, GL_TEXTURE_2D_ARRAY, view, 0, 3, 0, 8);
+    px = mgl_read_rgba8(&s.t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        CHECK_MSG(dxColour(px, &s.t, 1, 1) == 'b', "layer 3 kept %c, want b", dxColour(px, &s.t, 1, 1));
+        CHECK_MSG(dxColour(px, &s.t, 6, 6) == 'g', "layer 3 new block %c, want g", dxColour(px, &s.t, 6, 6));
+        free(px);
+    }
+
+    // the face itself, read through the original
+    glBindTexture(GL_TEXTURE_CUBE_MAP, cube);
+    memset(got, 0, sizeof got);
+    glGetCompressedTexImage(GL_TEXTURE_CUBE_MAP_POSITIVE_X + 3, 0, got);
+    CHECK_MSG(dxBlockAt(got + 3 * 8) == DX_GREEN, "face 3 of the original has %04x at its last block, want green",
+              dxBlockAt(got + 3 * 8));
+
+    // and read back through the view: one layer, then all of them
+    memset(one, 0, sizeof one);
+    glGetCompressedTextureSubImage(view, 0, 4, 4, 5, 4, 4, 1, sizeof one, one);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_MSG(dxBlockAt(one) == DX_GREEN, "the view's layer 5 reads %04x, want green", dxBlockAt(one));
+    memset(got, 0, sizeof got);
+    glGetCompressedTextureImage(view, 0, sizeof got, got);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_MSG(dxBlockAt(got) == DX_BLUE && dxBlockAt(got + 3 * 8) == DX_BLUE,
+              "layer 0 of the view reads %04x %04x, want blue blue", dxBlockAt(got), dxBlockAt(got + 3 * 8));
+    CHECK_MSG(dxBlockAt(got + 2 * 32 + 3 * 8) == DX_GREEN, "layer 2 of the view reads %04x at its last block, want green",
+              dxBlockAt(got + 2 * 32 + 3 * 8));
+
+    // a view of the last three faces counts its layers from 0
+    glGenTextures(1, &part);
+    glTextureView(part, GL_TEXTURE_2D_ARRAY, cube, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 0, 1, 3, 3);
+    dxSolid(green, 1, DX_RED);
+    glCompressedTextureSubImage3D(part, 0, 0, 0, 2, 4, 4, 1, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, green);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glCompressedTextureSubImage3D(part, 0, 0, 0, 3, 4, 4, 1, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, green);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
+    memset(one, 0, sizeof one);
+    glGetCompressedTextureSubImage(cube, 0, 0, 0, 5, 4, 4, 1, sizeof one, one);
+    CHECK_MSG(dxBlockAt(one) == DX_RED, "face 5 of the original reads %04x, want red", dxBlockAt(one));
+
+    // the cube map itself takes its faces as zoffset
+    glCompressedTextureSubImage3D(cube, 0, 0, 0, 4, 4, 4, 1, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, green);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    memset(one, 0, sizeof one);
+    glGetCompressedTextureSubImage(view, 0, 0, 0, 4, 4, 4, 1, sizeof one, one);
+    CHECK_MSG(dxBlockAt(one) == DX_RED, "the view's layer 4 reads %04x, want red", dxBlockAt(one));
+
+    glDeleteTextures(1, &part);
+    glDeleteTextures(1, &view);
+    glDeleteTextures(1, &cube);
+    dxSceneFree(&s);
+}
+
+// The same through a 2D array view that starts part way into a cube map
+// array: its layer n is the original's layer-face 7 + n.
+GPU_TEST(texture_compressed, a_sub_image_through_an_array_view_of_a_cube_map_array_lands_in_its_layer)
+{
+    GLubyte blocks[4 * 8], green[8], got[4 * 4 * 8], one[8];
+    GLuint orig, view;
+    unsigned char *px;
+    DxScene s;
+
+    if (!format_is_advertised(GL_COMPRESSED_RGB_S3TC_DXT1_EXT))
+        SKIP("BC1/S3TC not supported by this device");
+    if (!dxSceneMake(&s, 1)) { CHECK(0); return; }
+
+    glGenTextures(1, &orig);
+    glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, orig);
+    glTexStorage3D(GL_TEXTURE_CUBE_MAP_ARRAY, 1, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, 8, 12);
+    dxSolid(blocks, 4, DX_BLUE);
+    for (int l = 0; l < 12; l++)
+        glCompressedTexSubImage3D(GL_TEXTURE_CUBE_MAP_ARRAY, 0, 0, 0, l, 8, 8, 1, GL_COMPRESSED_RGB_S3TC_DXT1_EXT,
+                                  32, blocks);
+
+    glGenTextures(1, &view);
+    glTextureView(view, GL_TEXTURE_2D_ARRAY, orig, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 0, 1, 7, 4);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, view);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    dxDraw(&s, GL_TEXTURE_2D_ARRAY, view, 0, 0, 0, 8);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    dxSolid(green, 1, DX_GREEN);
+    glCompressedTextureSubImage3D(view, 0, 4, 4, 2, 4, 4, 1, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, green);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    // the original has a layer 11, the view no layer 4
+    glCompressedTextureSubImage3D(view, 0, 4, 4, 4, 4, 4, 1, GL_COMPRESSED_RGB_S3TC_DXT1_EXT, 8, green);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
+
+    dxDraw(&s, GL_TEXTURE_2D_ARRAY, view, 0, 2, 0, 8);
+    px = mgl_read_rgba8(&s.t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        CHECK_MSG(dxColour(px, &s.t, 1, 1) == 'b', "view layer 2 kept %c, want b", dxColour(px, &s.t, 1, 1));
+        CHECK_MSG(dxColour(px, &s.t, 6, 6) == 'g', "view layer 2 new block %c, want g", dxColour(px, &s.t, 6, 6));
+        free(px);
+    }
+
+    memset(one, 0, sizeof one);
+    glGetCompressedTextureSubImage(orig, 0, 4, 4, 9, 4, 4, 1, sizeof one, one);
+    CHECK_MSG(dxBlockAt(one) == DX_GREEN, "layer-face 9 of the original reads %04x, want green", dxBlockAt(one));
+    glGetCompressedTextureSubImage(orig, 0, 4, 4, 11, 4, 4, 1, sizeof one, one);
+    CHECK_MSG(dxBlockAt(one) == DX_BLUE, "layer-face 11 of the original reads %04x, want blue", dxBlockAt(one));
+
+    memset(one, 0, sizeof one);
+    glGetCompressedTextureSubImage(view, 0, 4, 4, 2, 4, 4, 1, sizeof one, one);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_MSG(dxBlockAt(one) == DX_GREEN, "the view's layer 2 reads %04x, want green", dxBlockAt(one));
+    memset(got, 0, sizeof got);
+    glGetCompressedTextureImage(view, 0, sizeof got, got);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_MSG(dxBlockAt(got + 2 * 32 + 3 * 8) == DX_GREEN && dxBlockAt(got + 3 * 32) == DX_BLUE,
+              "the whole view reads %04x at layer 2 and %04x at layer 3, want green and blue",
+              dxBlockAt(got + 2 * 32 + 3 * 8), dxBlockAt(got + 3 * 32));
+
+    glDeleteTextures(1, &view);
+    glDeleteTextures(1, &orig);
+    dxSceneFree(&s);
 }

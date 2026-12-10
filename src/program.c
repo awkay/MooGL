@@ -29,6 +29,7 @@
 #include "spirv.h"
 
 #include <stdlib.h>
+#include <pthread.h>
 #include "glm_context.h"
 #include "mgl_es.h"
 
@@ -321,6 +322,7 @@ void mglFreeProgram(GLMContext ctx, Program *ptr)
     }
 
     mglDropWideTwin(ctx, ptr);
+    mglDropCullTwins(ctx, ptr);
     free(ptr->wide_line_gs);
     ptr->wide_line_gs = NULL;
 
@@ -356,6 +358,7 @@ void mglFreeProgram(GLMContext ctx, Program *ptr)
     freeSyntheticGeometry(ptr);
 
     mglFreeOpaqueViews(ptr);
+    mglForgetUniformSlots(ptr);
 
     for (GLint i = 0; i < ptr->attrib_bind_count; i++)
         free(ptr->attrib_binds[i].name);
@@ -377,25 +380,24 @@ void mglFreeProgram(GLMContext ctx, Program *ptr)
 
     memset(&ptr->gs_passthrough, 0, sizeof(ptr->gs_passthrough));
 
-    mglFreeCullInfo(&ptr->cull);
+    ptr->cull.count = 0;
 
     {
-        Spirv *cull[] = { &ptr->cull_capture, &ptr->cull_kernel, &ptr->vs_raster, &ptr->vs_noraster,
-                          &ptr->fs_sample_rate };
+        Spirv *variant[] = { &ptr->vs_raster, &ptr->vs_noraster, &ptr->fs_sample_rate, &ptr->fs_both };
 
-        for (int c = 0; c < 5; c++)
+        for (int c = 0; c < 4; c++)
         {
-            free(cull[c]->ir);
-            free(cull[c]->msl_str);
-            free(cull[c]->entry_point);
+            free(variant[c]->ir);
+            free(variant[c]->msl_str);
+            free(variant[c]->entry_point);
 
-            if (cull[c]->mtl_function)
-                CFRelease(cull[c]->mtl_function);
+            if (variant[c]->mtl_function)
+                CFRelease(variant[c]->mtl_function);
 
-            if (cull[c]->mtl_library)
-                CFRelease(cull[c]->mtl_library);
+            if (variant[c]->mtl_library)
+                CFRelease(variant[c]->mtl_library);
 
-            memset(cull[c], 0, sizeof(*cull[c]));
+            memset(variant[c], 0, sizeof(*variant[c]));
         }
     }
 
@@ -1883,14 +1885,14 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
 // --- the SPIRV-Cross step in the shader cache ---------------------------------------
 
 // Adding a field to SpirvResource means adding it to putResource and getResource.
-_Static_assert(sizeof(SpirvResource) == 144, "SpirvResource changed; update the shader cache");
+_Static_assert(sizeof(SpirvResource) == 152, "SpirvResource changed; update the shader cache");
 
 #define RES_FIELDS(X) \
     X(_id) X(base_type_id) X(type_id) X(set) X(binding) X(location) X(explicit_location) \
     X(msl_index) X(msl_guess) X(msl_sampler_index) X(gl_type) X(array_size) X(dims) X(dim_count) \
-    X(tex_unit) X(block_size) X(member_count) X(block_index) X(offset) X(array_stride) \
+    X(tex_unit) X(block_size) X(fixed_size) X(member_count) X(block_index) X(offset) X(array_stride) \
     X(matrix_stride) X(is_row_major) X(cube_as_array) X(atomic) X(atomic_buffer) X(precision) \
-    X(flat) X(is_array) X(has_binding)
+    X(flat) X(is_array) X(has_binding) X(read_only)
 
 static void putList(MglBlob *b, const SpirvResourceList *l)
 {
@@ -2000,7 +2002,6 @@ static bool mslCacheKey(GLMContext ctx, Program *ptr, int stage, Spirv *sp, cons
     mglHashU32(&h, ptr->building_vs_raster);
     mglHashU32(&h, ptr->building_vs_noraster);
     mglHashU32(&h, ptr->building_fs_sample_rate);
-    mglHashU32(&h, (uint32_t)ptr->cull.building);
     mglHashU32(&h, (uint32_t)ptr->cull.count);
     mglHashBytes(&h, &ptr->tess, sizeof ptr->tess);
 
@@ -2153,6 +2154,10 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp
     bool hit = keyed && mglShaderCacheGet("msl", key, &cached);
     char *msl = NULL;
 
+    // the translation rebuilds the stage's resource lists
+    if (ptr)
+        mglForgetUniformSlots(ptr);
+
     // a damaged entry leaves state half written, which the real step then replaces
     if (hit && !mglShaderCacheVerify())
         msl = getMslResult(&cached, ptr, stage, in, entry_override);
@@ -2180,6 +2185,8 @@ char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp
     }
 
     mglBlobFree(&cached);
+    if (ptr)
+        mglBuildUniformSlots(ptr);
     mglBuildTimeAdd(MGL_BUILD_SPIRV_CROSS, start);
     return msl;
 }
@@ -2438,8 +2445,8 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
         spvc_compiler_set_name(compiler_msl, renamed[r].id, renamed[r].name);
 
     // Metal has no cull distance and SPIRV-Cross's MSL backend writes broken
-    // code for it, so the builtin never reaches the output. MGL culls in a
-    // compute pass of its own instead. The stages ahead of the tessellator
+    // code for it, so the builtin never reaches the output. MGL culls in the
+    // geometry path's compute pass instead. The stages ahead of the tessellator
     // only write a buffer the next stage reads, so they keep it.
     if (!(ptr->tess.active && (stage == _VERTEX_SHADER || stage == _TESS_CONTROL_SHADER)))
         spvc_compiler_mask_stage_output_by_builtin(compiler_msl, SpvBuiltInCullDistance);
@@ -2469,7 +2476,6 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
         spvc_compiler_options_set_bool(options, SPVC_COMPILER_OPTION_MSL_FLOAT_TESS_FACTORS, SPVC_TRUE);
 
     // texture state Metal samplers cannot hold
-    if (!(ptr && ptr->cull.building))
     {
         bool own_slot = stage == _FRAGMENT_SHADER || stage == _COMPUTE_SHADER;
 
@@ -2526,10 +2532,13 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
 
     // A fragment shader that reads gl_CullDistance gets it from the stage that
     // rasterises, one plain varying per element, since the builtin itself is
-    // kept in a local there.
-    if (ptr && !ptr->cull.building && ptr->shader_slots[_FRAGMENT_SHADER] &&
+    // kept in a local there. Behind a geometry stage that is the vertex
+    // function drawing what it wrote, which is built in the compute slot.
+    if (ptr && ptr->shader_slots[_FRAGMENT_SHADER] &&
         ((stage == _VERTEX_SHADER && !ptr->shader_slots[_TESS_EVALUATION_SHADER] && !ptr->geom_shader) ||
-         (stage == _TESS_EVALUATION_SHADER && !ptr->geom_shader)))
+         (stage == _TESS_EVALUATION_SHADER && !ptr->geom_shader) ||
+         (stage == _COMPUTE_SHADER && ptr->geom_shader &&
+          spvc_compiler_get_execution_model(compiler_msl) == SpvExecutionModelVertex)))
     {
         Shader *fs = ptr->shader_slots[_FRAGMENT_SHADER];
         const char *fsrc = fs->pp_src ? fs->pp_src : fs->src;
@@ -2589,30 +2598,6 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
 
             spvc_compiler_msl_add_resource_binding(compiler_msl, &rb);
         }
-    }
-
-    // the cull pass has buffers of its own, pinned the same way
-    if (ptr->cull.building)
-    {
-        int count = ptr->cull.building == 1 ? 1 : 5;
-
-        for (int b = 0; b < count; b++)
-        {
-            spvc_msl_resource_binding rb;
-
-            spvc_msl_resource_binding_init(&rb);
-            rb.stage = spvc_compiler_get_execution_model(compiler_msl);
-            rb.desc_set = MGL_INTERNAL_SET;
-            rb.binding = MGL_CULL_FIRST_BINDING + b;
-            rb.msl_buffer = MGL_CULL_FIRST_MSL_SLOT + b;
-
-            spvc_compiler_msl_add_resource_binding(compiler_msl, &rb);
-        }
-
-        // the capture pass only fills a buffer, so Metal wants it to rasterise
-        // nothing and return void
-        if (ptr->cull.building == 1)
-            spvc_compiler_options_set_bool(options, SPVC_COMPILER_OPTION_MSL_DISABLE_RASTERIZATION, SPVC_TRUE);
     }
 
     if (ptr->geom_shader && stage != _TESS_EVALUATION_SHADER)
@@ -3229,11 +3214,26 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
                 if (block_type &&
                     spvc_compiler_get_declared_struct_size(compiler_msl, block_type, &block_size) == SPVC_SUCCESS)
                 {
+                    ptr->spirv_resources_list[stage][res_type].list[i].fixed_size = (GLint)block_size;
                     // std140 rounds the block out to a multiple of 16
                     block_size = (block_size + 15) & ~(size_t)15;
                     ptr->spirv_resources_list[stage][res_type].list[i].block_size = (GLint)block_size;
                     ptr->spirv_resources_list[stage][res_type].list[i].member_count =
                         (GLint)spvc_type_get_num_member_types(block_type);
+                }
+
+                // readonly, or every member NonWritable: nothing to copy back
+                // from a stand-in (MGLRenderer.m shortBlock)
+                if (res_type == SPVC_RESOURCE_TYPE_STORAGE_BUFFER)
+                {
+                    const SpvDecoration *decs = NULL;
+                    size_t ndecs = 0;
+
+                    if (spvc_compiler_get_buffer_block_decorations(compiler_msl, list[i].id, &decs, &ndecs) ==
+                        SPVC_SUCCESS)
+                        for (size_t d = 0; d < ndecs; d++)
+                            if (decs[d] == SpvDecorationNonWritable)
+                                ptr->spirv_resources_list[stage][res_type].list[i].read_only = GL_TRUE;
                 }
             }
             if (getenv("MGL_DEBUG_RESOURCES"))
@@ -4054,6 +4054,7 @@ static void assignUniformLocations(Program *ptr)
     int kinds = (int)(sizeof(location_res_types) / sizeof(location_res_types[0]));
 
     memset(used, 0, sizeof used);
+    mglForgetUniformSlots(ptr);
 
     for (int k = 0; k < kinds; k++)
         for (int stage = _VERTEX_SHADER; stage < _MAX_SHADER_TYPES; stage++)
@@ -4677,67 +4678,21 @@ static GLint mslSlotForName(Program *pptr, int stage, const char *name)
     return -1;
 }
 
-// Builds the two extra shaders a program that writes gl_CullDistance needs:
-// the vertex stage that records the distances, and the compute pass that reads
-// them back and keeps the primitives that survived.
-static void linkCullProgram(GLMContext ctx, Program *pptr)
+// A vertex stage that writes gl_CullDistance, with nothing after it to
+// apply the distances, draws through a twin with a geometry stage that does
+// (cull_distance.c); the link only notes the array's size.
+static void linkCullProgram(Program *pptr)
 {
     Shader *vs = pptr->shader_slots[_VERTEX_SHADER];
-    char entry[128];
 
-    mglFreeCullInfo(&pptr->cull);
+    pptr->cull.count = 0;
 
-    if (vs == NULL || vs->src == NULL)
+    if (vs == NULL || vs->src == NULL || pptr->geom_shader || pptr->tess.active)
         return;
 
-    // a geometry or tessellation stage would have to do the recording instead,
-    // and neither of those is wired up for it yet
-    if (pptr->geom_shader || pptr->tess.active)
-        return;
-
-    // the application's own macros can hide the array's size, so the rewrite
-    // works from the preprocessed source when there is one
-    if (!mglBuildCullShaders(vs->pp_src ? vs->pp_src : vs->src, &pptr->cull))
-        return;
-
-    snprintf(entry, sizeof(entry), "cull_capture_%d", pptr->name);
-    pptr->cull.building = 1;
-
-    if (!buildGeneratedStageInto(ctx, pptr, GL_VERTEX_SHADER, _GEOMETRY_SHADER,
-                                 &pptr->cull_capture, pptr->cull.capture_src, entry, 0, NULL))
-    {
-        pptr->cull.building = 0;
-        mglFreeCullInfo(&pptr->cull);
-        return;
-    }
-
-    snprintf(entry, sizeof(entry), "cull_kernel_%d", pptr->name);
-    pptr->cull.building = 2;
-
-    if (!buildGeneratedStageInto(ctx, pptr, GL_COMPUTE_SHADER, _COMPUTE_SHADER,
-                                 &pptr->cull_kernel, pptr->cull.kernel_src, entry, 0, NULL))
-    {
-        pptr->cull.building = 0;
-        mglFreeCullInfo(&pptr->cull);
-        return;
-    }
-
-    pptr->cull.building = 0;
-
-    pptr->cull.cap_out_slot = mslSlotForName(pptr, _GEOMETRY_SHADER, "MglCullB");
-    pptr->cull.k_cull_slot  = mslSlotForName(pptr, _COMPUTE_SHADER, "MglCullB");
-    pptr->cull.k_src_slot   = mslSlotForName(pptr, _COMPUTE_SHADER, "MglCullSrcB");
-    pptr->cull.k_out_slot   = mslSlotForName(pptr, _COMPUTE_SHADER, "MglCullIdxB");
-    pptr->cull.k_arg_slot   = mslSlotForName(pptr, _COMPUTE_SHADER, "MglCullArgB");
-    pptr->cull.k_cfg_slot   = mslSlotForName(pptr, _COMPUTE_SHADER, "MglCullCfgB");
-
-    if (pptr->cull.cap_out_slot < 0 || pptr->cull.k_cull_slot < 0 ||
-        pptr->cull.k_src_slot < 0 || pptr->cull.k_out_slot < 0 ||
-        pptr->cull.k_arg_slot < 0 || pptr->cull.k_cfg_slot < 0)
-    {
-        MGL_ERR("MGL Error: the cull distance pass lost one of its buffers\n");
-        mglFreeCullInfo(&pptr->cull);
-    }
+    // the application's own macros can hide the array's size, so this reads
+    // the preprocessed source when there is one
+    pptr->cull.count = mglCullDistanceSize(vs->pp_src ? vs->pp_src : vs->src);
 }
 
 bool linkAndCompileProgramToMetal(GLMContext ctx, Program *pptr, int stage, bool modes_only);
@@ -4746,8 +4701,10 @@ bool linkAndCompileProgramToMetal(GLMContext ctx, Program *pptr, int stage, bool
 // the emitted vertices, and into which buffers.
 static void linkGeometryCapture(Program *pptr)
 {
-    // a stand-in geometry stage records what the evaluation stage wrote
-    Shader *gs = pptr->synthetic_gs ? pptr->shader_slots[_TESS_EVALUATION_SHADER] : pptr->geom_shader;
+    // a stand-in geometry stage records what the stage before it wrote: the
+    // evaluation stage, or a twin's vertex stage (wide_lines.c, cull_distance.c)
+    int writer = pptr->shader_slots[_TESS_EVALUATION_SHADER] ? _TESS_EVALUATION_SHADER : _VERTEX_SHADER;
+    Shader *gs = pptr->synthetic_gs ? pptr->shader_slots[writer] : pptr->geom_shader;
     MglXfbItem items[64];
     GLint strides[MGL_XFB_MAX_BUFFERS];
     GLboolean from_shader = GL_FALSE;
@@ -4760,7 +4717,7 @@ static void linkGeometryCapture(Program *pptr)
     if (gs == NULL)
         return;
 
-    glslang_shader_t *gs_glsl = pptr->synthetic_gs ? stageGlsl(pptr, _TESS_EVALUATION_SHADER, 0)
+    glslang_shader_t *gs_glsl = pptr->synthetic_gs ? stageGlsl(pptr, writer, 0)
                               : gs == pptr->shader_slots[_GEOMETRY_SHADER] ? stageGlsl(pptr, _GEOMETRY_SHADER, 0)
                               : mglShaderTree(_ctx, gs);
 
@@ -5033,7 +4990,7 @@ static bool linkGeometryProgram(GLMContext ctx, Program *pptr)
 
     // the preprocessed source, like the cull rewrite above -- macros decide
     // max_vertices and which #ifdef branch of the varyings is real
-    if (!mglRewriteGeometryShader(gs->pp_src ? gs->pp_src : gs->src, &pptr->geom))
+    if (!mglRewriteGeometryShader(gs->pp_src ? gs->pp_src : gs->src, &pptr->geom, pptr->synthetic_gs != NULL))
     {
         MGL_ERR("MGL Error: geometry shader %u is not a shape MGL can rewrite:\n%s\n", gs->name,
                 gs->pp_src ? gs->pp_src : gs->src);
@@ -5525,6 +5482,18 @@ bool linkAndCompileProgramToMetal(GLMContext ctx, Program *pptr, int stage, bool
         MGL_ERR("MGL Error: glslang_program_SPIRV_get_messages:\n%s\n", glslang_program_SPIRV_get_messages(glsl_program));
         MGL_ERR("MGL Error: glslang_program_get_info_log:\n%s\n", glslang_program_get_info_log(glsl_program));
         MGL_ERR("MGL Error: glslang_program_get_info_debug_log:\n%s\n", glslang_program_get_info_debug_log(glsl_program));
+
+        // what glslang found is what the application is told
+        if (pptr->log == NULL || pptr->log[0] == 0)
+        {
+            const char *why = glslang_program_get_info_log(glsl_program);
+            size_t len = strlen("link failed:\n") + (why ? strlen(why) : 0) + 1;
+
+            free(pptr->log);
+            pptr->log = malloc(len);
+            if (pptr->log)
+                snprintf(pptr->log, len, "link failed:\n%s", why ? why : "");
+        }
 
         LINK_FAIL(GL_INVALID_OPERATION);
     }
@@ -6046,6 +6015,9 @@ static void dropInactiveStructMembers(Program *pptr)
     if (n_active <= 0)
         return;
 
+    // the lists are compacted, so every index the location table holds moves
+    mglForgetUniformSlots(pptr);
+
     for (int stage = 0; stage < _MAX_SHADER_TYPES; stage++)
     {
         SpirvResourceList *list = &pptr->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT];
@@ -6223,55 +6195,326 @@ bool mglBuildNoRasterVertex(GLMContext ctx, Program *pptr)
     return v->msl_str != NULL;
 }
 
+// One variant built at a time, whichever context's draw asks for it.
+static pthread_mutex_t variant_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The translation of a stage rewrites what the program knows of it: its
+// resource lists, its block members, the uniform location table. Another
+// context may be drawing with the program, or asking it for a location, at
+// that moment, so a variant built after the link translates into a copy that
+// reads everything the program has and owns only what the translation
+// rewrites; the program itself is never touched.
+static Program *scratchProgramFor(const Program *pptr, int stage)
+{
+    Program *scratch = (Program *)malloc(sizeof(Program));
+
+    if (scratch == NULL)
+        return NULL;
+
+    memcpy(scratch, pptr, sizeof(Program));
+    memset(scratch->spirv_resources_list[stage], 0, sizeof scratch->spirv_resources_list[stage]);
+    memset(&scratch->block_uniforms[stage], 0, sizeof scratch->block_uniforms[stage]);
+    scratch->uniform_slots = NULL;
+    scratch->uniform_slot_count = 0;
+    scratch->uniform_slots_built = GL_FALSE;
+    scratch->log = NULL;
+
+    return scratch;
+}
+
+static void freeScratchProgram(Program *scratch, int stage)
+{
+    for (int r = 0; r < MAX_SPVC_RESOURCE_TYPES; r++)
+        freeResourceList(&scratch->spirv_resources_list[stage][r]);
+    freeResourceList(&scratch->block_uniforms[stage]);
+    free(scratch->uniform_slots);
+    free(scratch->log);
+    free(scratch);
+}
+
 // The fragment stage again, run once per sample, for GL_SAMPLE_SHADING.
-// Built the first time a draw needs it.
+// Built the first time a draw needs it, by whichever context draws: the
+// program stays as the link left it, and the variant appears whole, its MSL
+// last.
 bool mglBuildSampleRateFragment(GLMContext ctx, Program *pptr)
 {
     Spirv *src = &pptr->spirv[_FRAGMENT_SHADER];
     Spirv *v = &pptr->fs_sample_rate;
-    SpirvResourceList keep[MAX_SPVC_RESOURCE_TYPES];
-    MglBindlessSets keep_bindless;
+    Spirv fresh;
+    Program *scratch;
 
-    if (v->msl_str)
+    if (__atomic_load_n(&v->msl_str, __ATOMIC_ACQUIRE))
         return true;
 
     if (src->ir == NULL || src->size == 0)
         return false;
 
+    pthread_mutex_lock(&variant_lock);
+
+    // another context built it while this one waited
+    if (v->msl_str)
+    {
+        pthread_mutex_unlock(&variant_lock);
+        return true;
+    }
+
+    memset(&fresh, 0, sizeof fresh);
+    fresh.stage = src->stage;
+    fresh.size = src->size;
+    fresh.ir = (unsigned int *)malloc(fresh.size * sizeof(unsigned));
+    scratch = fresh.ir ? scratchProgramFor(pptr, _FRAGMENT_SHADER) : NULL;
+
+    if (scratch)
+    {
+        memcpy(fresh.ir, src->ir, fresh.size * sizeof(unsigned));
+
+        // the shader object may be gone by now, so the name comes from the link
+        scratch->building_fs_sample_rate = GL_TRUE;
+        fresh.msl_str = parseSPIRVShaderToMetal(ctx, scratch, _FRAGMENT_SHADER, &fresh, src->entry_point);
+        scanMsl(&fresh);
+        freeScratchProgram(scratch, _FRAGMENT_SHADER);
+    }
+
+    if (fresh.msl_str == NULL)
+    {
+        free(fresh.ir);
+        free(fresh.entry_point);
+        pthread_mutex_unlock(&variant_lock);
+        return false;
+    }
+
+    // what an earlier link's variant left behind
     free(v->ir);
     free(v->entry_point);
     if (v->mtl_function)
         CFRelease(v->mtl_function);
     if (v->mtl_library)
         CFRelease(v->mtl_library);
-    memset(v, 0, sizeof(*v));
 
-    v->stage = src->stage;
-    v->size = src->size;
-    v->ir = (unsigned int *)malloc(v->size * sizeof(unsigned));
+    char *msl = fresh.msl_str;
 
-    if (v->ir == NULL)
+    fresh.msl_str = NULL;
+    *v = fresh;
+    __atomic_store_n(&v->msl_str, msl, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&variant_lock);
+
+    return true;
+}
+
+// MSL for a draw into both of a window's colour buffers (GL_FRONT_AND_BACK,
+// GL_LEFT): Metal sends one fragment output to one attachment, so the variant
+// writes its colour 0 to colour 1 as well. Made from the stage's own MSL by
+// adding the second output and copying the first into it before every return
+// of the entry point. NULL when there is nothing to copy (no colour 0, or a
+// second dual-source colour, which goes to attachment 0 only).
+static char *bothBuffersMsl(const char *msl, const char *entry)
+{
+    char head[256], start[512];
+    const char *sb, *se, *c0, *ls, *le, *fn;
+    char type[128], name[128];
+    int used[8] = { 0 };
+
+    snprintf(head, sizeof head, "struct %s_out", entry);
+    snprintf(start, sizeof start, "fragment %s_out %s(", entry, entry);
+
+    sb = strstr(msl, head);
+    se = sb ? strstr(sb, "};") : NULL;
+    fn = strstr(msl, start);
+    if (!sb || !se || !fn)
+        return NULL;
+
+    for (int k = 0; k < 8; k++)
+    {
+        char tag[24];
+        const char *f;
+
+        snprintf(tag, sizeof tag, "[[color(%d)", k);
+        f = strstr(sb, tag);
+        used[k] = f && f < se;
+    }
+
+    c0 = strstr(sb, "[[color(0)");
+    if (!c0 || c0 > se)
+        return NULL;
+
+    {
+        const char *dual = strstr(sb, "index(1)");
+
+        if (dual && dual < se)
+            return NULL;
+    }
+
+    // the member's line: "    <type> <name> [[color(0)...]];"
+    for (ls = c0; ls > sb && ls[-1] != '\n'; ls--)
+        ;
+    le = strchr(c0, '\n');
+    if (!le)
+        return NULL;
+
+    {
+        char decl[256];
+        size_t n = (size_t)(c0 - ls);
+        char *sp;
+
+        if (n >= sizeof decl)
+            return NULL;
+        memcpy(decl, ls, n);
+        decl[n] = 0;
+        while (n && decl[n - 1] == ' ')
+            decl[--n] = 0;
+        sp = strrchr(decl, ' ');
+        if (!sp || sp == decl)
+            return NULL;
+        *sp = 0;
+        snprintf(name, sizeof name, "%s", sp + 1);
+        {
+            char *t = decl;
+
+            while (*t == ' ')
+                t++;
+            snprintf(type, sizeof type, "%s", t);
+        }
+        if (!name[0] || !type[0])
+            return NULL;
+    }
+
+    // a colour 1 of the shader's own has no attachment on the window: it
+    // moves to an index nothing uses
+    int spare = 0;
+
+    if (used[1])
+    {
+        for (int k = 2; k < 8 && !spare; k++)
+            if (!used[k])
+                spare = k;
+        if (!spare)
+            return NULL;
+    }
+
+    size_t len = strlen(msl);
+    size_t cap = len * 2 + 1024;
+    char *out = malloc(cap), *w = out;
+    const char *r = msl;
+    char add[512], copy[512];
+    int returns = 0;
+
+    if (!out)
+        return NULL;
+
+    snprintf(add, sizeof add, "    %s mgl_both_copy [[color(1)]];\n", type);
+    snprintf(copy, sizeof copy, "{ out.mgl_both_copy = out.%s; return out; }", name);
+
+    while (*r)
+    {
+        size_t left = cap - (size_t)(w - out);
+
+        if (left < sizeof copy + sizeof add + 16)
+        {
+            free(out);
+            return NULL;
+        }
+
+        if (r == le + 1)
+        {
+            strcpy(w, add);
+            w += strlen(add);
+        }
+
+        if (spare && r > sb && r < se && !strncmp(r, "[[color(1)", 10))
+        {
+            w += sprintf(w, "[[color(%d)", spare);
+            r += 10;
+            continue;
+        }
+
+        if (r >= fn && !strncmp(r, "return out;", 11))
+        {
+            strcpy(w, copy);
+            w += strlen(copy);
+            r += 11;
+            returns++;
+            continue;
+        }
+
+        *w++ = *r++;
+    }
+    *w = 0;
+
+    if (returns == 0)
+    {
+        free(out);
+        return NULL;
+    }
+
+    return out;
+}
+
+// The fragment stage writing both of a window's colour buffers, built the
+// first time a draw under GL_FRONT_AND_BACK or GL_LEFT needs it, by whichever
+// context draws. It is the stage's own MSL with one more output, so it reads
+// the program's resources exactly as the stage does and the program is never
+// touched; it appears whole, its MSL last. False when the stage has no colour
+// to copy.
+bool mglBuildBothBuffersFragment(GLMContext ctx, Program *pptr)
+{
+    Spirv *src = &pptr->spirv[_FRAGMENT_SHADER];
+    Spirv *v = &pptr->fs_both;
+    Spirv fresh;
+    char *msl;
+
+    (void)ctx;
+
+    if (__atomic_load_n(&v->msl_str, __ATOMIC_ACQUIRE))
+        return true;
+
+    if (src->msl_str == NULL || src->entry_point == NULL)
         return false;
 
-    memcpy(v->ir, src->ir, v->size * sizeof(unsigned));
+    pthread_mutex_lock(&variant_lock);
 
-    // the compile reads the stage's resources again; the linked ones stay
-    memcpy(keep, pptr->spirv_resources_list[_FRAGMENT_SHADER], sizeof keep);
-    memset(pptr->spirv_resources_list[_FRAGMENT_SHADER], 0, sizeof keep);
-    keep_bindless = pptr->bindless[_FRAGMENT_SHADER];
+    // another context built it while this one waited
+    if (v->msl_str)
+    {
+        pthread_mutex_unlock(&variant_lock);
+        return true;
+    }
 
-    // the shader object may be gone by now, so the name comes from the link
-    pptr->building_fs_sample_rate = GL_TRUE;
-    v->msl_str = parseSPIRVShaderToMetal(ctx, pptr, _FRAGMENT_SHADER, v, src->entry_point);
-    scanMsl(v);
-    pptr->building_fs_sample_rate = GL_FALSE;
+    msl = bothBuffersMsl(src->msl_str, src->entry_point);
 
-    for (int r = 0; r < MAX_SPVC_RESOURCE_TYPES; r++)
-        freeResourceList(&pptr->spirv_resources_list[_FRAGMENT_SHADER][r]);
-    memcpy(pptr->spirv_resources_list[_FRAGMENT_SHADER], keep, sizeof keep);
-    pptr->bindless[_FRAGMENT_SHADER] = keep_bindless;
+    if (msl == NULL)
+    {
+        pthread_mutex_unlock(&variant_lock);
+        return false;
+    }
 
-    return v->msl_str != NULL;
+    memset(&fresh, 0, sizeof fresh);
+    fresh.stage = src->stage;
+    fresh.entry_point = strdup(src->entry_point);
+    fresh.msl_flags = src->msl_flags;
+    fresh.raster_off = src->raster_off;
+    fresh.plain_table = src->plain_table;
+    fresh.needs_sizes = src->needs_sizes;
+
+    if (fresh.entry_point == NULL)
+    {
+        free(msl);
+        pthread_mutex_unlock(&variant_lock);
+        return false;
+    }
+
+    // what an earlier link's variant left behind
+    free(v->ir);
+    free(v->entry_point);
+    if (v->mtl_function)
+        CFRelease(v->mtl_function);
+    if (v->mtl_library)
+        CFRelease(v->mtl_library);
+
+    *v = fresh;
+    __atomic_store_n(&v->msl_str, msl, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&variant_lock);
+
+    return true;
 }
 
 // The members a stage's "in" or "out" gl_PerVertex redeclaration names, in
@@ -6369,13 +6612,29 @@ void mglLinkProgram(GLMContext ctx, GLuint program)
 
     old = pptr->links_made;
     old_glsl = pptr->linked_glsl_program;
+    GLuint serial = pptr->link_serial;
     linkProgram(ctx, program);
+
+    // a link that failed after tearing the old executable down leaves
+    // nothing to run; only a refusal before that (the program in use) keeps it
+    if (pptr->link_status != GL_TRUE && pptr->link_serial != serial)
+        pptr->executable = GL_FALSE;
+
+    // the location table for the lists as the link left them
+    mglBuildUniformSlots(pptr);
 
     if (pptr->link_from_cache)
         mglBuildTimeAdd(MGL_BUILD_CACHED_LINK, start);
 
     pptr->link_from_cache = GL_FALSE;
     pptr->cache_key[0] = 0;
+
+    // whatever stopped a link, its log says it failed
+    if (!pptr->link_status && (pptr->log == NULL || pptr->log[0] == 0))
+    {
+        free(pptr->log);
+        pptr->log = strdup("link failed\n");
+    }
 
     if (pptr->links_made != old)
     {
@@ -6393,6 +6652,122 @@ void mglLinkProgram(GLMContext ctx, GLuint program)
     }
     else
         freeGlslCopies(pptr->link_glsl);
+}
+
+// Whether p is in use (GL 4.6 7.3): a stage of any program pipeline object,
+// bound or not, which BindProgramPipeline can make current again at any time;
+// or the current program of some context of the share group.
+static bool programInUse(GLMContext ctx, Program *p)
+{
+    MGLShareGroup *g = ctx->state.share;
+    bool used = false;
+
+    if (p->pipeline_refs)
+        return true;
+
+    if (g == NULL)
+        return ctx->state.program == p;
+
+    pthread_mutex_lock(&g->lock);
+    for (GLuint i = 0; i < g->context_count && !used; i++)
+    {
+        GLMContext c = g->contexts[i];
+        ProgramPipeline *pp = c->state.program_pipeline;
+
+        used = c->state.program == p;
+        for (int s = 0; pp && !used && s < _MAX_SHADER_TYPES; s++)
+            used = pp->stage_programs[s] == p;
+    }
+    pthread_mutex_unlock(&g->lock);
+
+    return used;
+}
+
+// GL 4.6 section 7.3: a program in use that fails to relink keeps drawing with
+// the executable it had, and its uniform values. The link rebuilds the program
+// in place, so for a program in use it is first tried on a twin with the same
+// shaders and link-time settings; only a twin that links lets the real one be
+// torn down. Returns false, with the twin's log, when the relink would fail.
+static void linkProgram(GLMContext ctx, GLuint program);
+
+static bool relinkWouldLink(GLMContext ctx, Program *p, char **log)
+{
+    GLuint name = mglCreateProgram(ctx);
+    Program *twin = findProgram(ctx, name);
+    bool ok;
+
+    *log = NULL;
+    if (twin == NULL)
+        return true;
+
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+    {
+        twin->shader_slots[s] = p->shader_slots[s];
+        if (p->shader_slots[s])
+            p->shader_slots[s]->refcount++;
+
+        for (int k = 0; k < MGL_STAGE_EXTRA_UNITS; k++)
+        {
+            twin->also_attached[s][k] = p->also_attached[s][k];
+            if (p->also_attached[s][k])
+                p->also_attached[s][k]->refcount++;
+        }
+    }
+
+    twin->separable = p->separable;
+    // a wide-line copy links with its generated geometry stage (wide_lines.c)
+    if (p->wide_line_gs)
+        twin->wide_line_gs = strdup(p->wide_line_gs);
+
+    ctx->error_suppress++;
+    if (p->xfb_varying_count > 0)
+        mglTransformFeedbackVaryings(ctx, name, p->xfb_varying_count, (const GLchar *const *)p->xfb_varyings,
+                                     p->xfb_buffer_mode);
+    for (GLint i = 0; i < p->attrib_bind_count; i++)
+        if (p->attrib_binds[i].name)
+            mglBindAttribLocation(ctx, name, p->attrib_binds[i].location, p->attrib_binds[i].name);
+    for (GLint i = 0; i < p->frag_bind_count; i++)
+        if (p->frag_binds[i].name)
+            mglBindFragDataLocationIndexed(ctx, name, p->frag_binds[i].location, p->frag_binds[i].index,
+                                           p->frag_binds[i].name);
+
+    linkProgram(ctx, name);
+    ctx->error_suppress--;
+
+    ok = twin->link_status == GL_TRUE;
+    if (!ok)
+        *log = twin->log ? strdup(twin->log) : strdup("link failed");
+
+    mglDeleteProgram(ctx, name);
+
+    return ok;
+}
+
+// Why glslang will not link the program's own shaders together, or NULL if
+// it will. Only asked after a link has already failed, for its log.
+static char *glslangLinkProblem(GLMContext ctx, Program *pptr)
+{
+    glslang_program_t *trial = glslang_program_create();
+    char *why = NULL;
+
+    if (trial && addShadersToProgram(ctx, pptr, trial) && !glslang_program_link(trial, GLSLANG_MSG_DEFAULT_BIT))
+    {
+        const char *log = glslang_program_get_info_log(trial);
+
+        if (log && log[0])
+        {
+            size_t len = strlen("link failed:\n") + strlen(log) + 1;
+
+            why = malloc(len);
+            if (why)
+                snprintf(why, len, "link failed:\n%s", log);
+        }
+    }
+
+    if (trial)
+        glslang_program_delete(trial);
+
+    return why;
 }
 
 static void linkProgram(GLMContext ctx, GLuint program)
@@ -6436,19 +6811,47 @@ static void linkProgram(GLMContext ctx, GLuint program)
             return;
     }
 
+    // the checks after this one tear the old executable down first
+    if (pptr->executable && programInUse(ctx, pptr))
+    {
+        char *why = NULL;
+
+        if (!relinkWouldLink(ctx, pptr, &why))
+        {
+            pptr->link_status = GL_FALSE;
+            pptr->validate_status = GL_FALSE;
+            free(pptr->log);
+            pptr->log = why;
+
+            return;
+        }
+
+        free(why);
+    }
+
     pptr->link_status = GL_TRUE;
     pptr->tess_geom_mismatch = GL_FALSE;
     pptr->validate_status = GL_FALSE;
     mglFreeResourceTable(&pptr->resources);
 
+    // the new executable's uniforms start from their initialisers or zero
+    mglResetProgramUniforms(ctx, pptr);
+
     // every link gets a number no other link has had
     static GLuint serial;
     pptr->link_serial = ++serial;
+    pptr->maps_serial = mglNextMapsSerial();
+    // a program in use maps its buffers again for the new link at the next
+    // draw; an ended render pass no longer forces that remap
+    ctx->state.dirty_bits |= DIRTY_PROGRAM;
     pptr->uses_draw_id = -1;
     pptr->uses_point_coord = -1;
     // a new link means a new fragment stage to run per sample
     free(pptr->fs_sample_rate.msl_str);
     pptr->fs_sample_rate.msl_str = NULL;
+    // and a new one writing both window buffers
+    free(pptr->fs_both.msl_str);
+    pptr->fs_both.msl_str = NULL;
     pptr->linked_separable = pptr->separable;
 
     for (int s = 0; s < _MAX_SHADER_TYPES; s++)
@@ -6763,6 +7166,10 @@ static void linkProgram(GLMContext ctx, GLuint program)
             pptr->link_status = GL_FALSE;
             pptr->validate_status = GL_FALSE;
 
+            // the stages may simply not match, which glslang can say
+            if (pptr->log == NULL)
+                pptr->log = glslangLinkProblem(ctx, pptr);
+
             if (pptr->log == NULL)
                 pptr->log = strdup("link failed: the geometry shader could not be rewritten");
 
@@ -6896,7 +7303,7 @@ static void linkProgram(GLMContext ctx, GLuint program)
     linkTransformCapture(ctx, pptr);
 
     if (pptr->link_status == GL_TRUE)
-        linkCullProgram(ctx, pptr);
+        linkCullProgram(pptr);
 
     // made here, from the stage as recording left it, and not at draw time:
     // building it again rereads the stage's resources
@@ -7005,7 +7412,9 @@ void mglUseProgram(GLMContext ctx, GLuint program)
 
         ERROR_CHECK_RETURN(pptr, mglProgramNameError(ctx, program));
 
-        ERROR_CHECK_RETURN(pptr->executable, GL_INVALID_OPERATION);
+        // the last link must have succeeded (GL 4.6 7.3): an executable kept
+        // through a failed relink runs on only where it is already in use
+        ERROR_CHECK_RETURN(pptr->link_status == GL_TRUE, GL_INVALID_OPERATION);
 
         mglResetSubroutines(ctx, pptr);
     }
@@ -7104,7 +7513,8 @@ void mglGetActiveAttrib(GLMContext ctx, GLuint program, GLuint index, GLsizei bu
     // vertex attributes are the vertex stage's inputs
     l = &ptr->spirv_resources_list[_VERTEX_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT];
 
-    ERROR_CHECK_RETURN(index < l->count, GL_INVALID_VALUE);
+    // a failed link leaves no attribute to name (7.3)
+    ERROR_CHECK_RETURN(ptr->link_status == GL_TRUE && index < l->count, GL_INVALID_VALUE);
 
     res = &l->list[index];
 
@@ -7178,9 +7588,11 @@ GLint  mglGetAttribLocation(GLMContext ctx, GLuint program, const GLchar *name)
 	// this used to assert on the name and then dereference the pointer
 	ERROR_CHECK_RETURN_VALUE(ptr, GL_INVALID_OPERATION, -1);
 
-	if (!ptr->executable)
+	// a link that failed assigns no locations (GL 4.6 7.3.1), whatever
+	// executable runs on
+	if (ptr->link_status != GL_TRUE)
 	{
-		ERROR_RETURN_VALUE(GL_INVALID_OPERATION, 0);
+		ERROR_RETURN_VALUE(GL_INVALID_OPERATION, -1);
 
 		return -1;
 	}
@@ -7232,9 +7644,13 @@ GLint  mglGetAttribLocation(GLMContext ctx, GLuint program, const GLchar *name)
 	return -1;
 }
 
+// a failed link leaves nothing to report (7.3), whatever executable runs on
 static int programResourceCount(Program *ptr, int res_type)
 {
     int n = 0;
+
+    if (ptr->link_status != GL_TRUE)
+        return 0;
 
     // attributes are the vertex stage's inputs only
     int last = res_type == SPVC_RESOURCE_TYPE_STAGE_INPUT ? _VERTEX_SHADER + 1 : _MAX_SHADER_TYPES;
@@ -7283,6 +7699,9 @@ static bool linkedFromSpirv(Program *ptr)
 static int programLongestName(Program *ptr, int res_type)
 {
     int longest = 0;
+
+    if (ptr->link_status != GL_TRUE)
+        return 0;
 
     // attributes are the vertex stage's inputs only
     int last = res_type == SPVC_RESOURCE_TYPE_STAGE_INPUT ? _VERTEX_SHADER + 1 : _MAX_SHADER_TYPES;
@@ -7355,6 +7774,7 @@ void mglGetProgramiv(GLMContext ctx, GLuint program, GLenum pname, GLint *params
 
         case GL_ACTIVE_UNIFORM_MAX_LENGTH:
             // ARB_gl_spirv: a SPIR-V program has no names, only the null
+            if (pptr->link_status != GL_TRUE) { *params = 0; break; }
             if (linkedFromSpirv(pptr)) { *params = 1; break; }
             *params = mglActiveUniformMaxLength(pptr);
             break;
@@ -7364,6 +7784,7 @@ void mglGetProgramiv(GLMContext ctx, GLuint program, GLenum pname, GLint *params
             break;
 
         case GL_ACTIVE_ATTRIBUTE_MAX_LENGTH:
+            if (pptr->link_status != GL_TRUE) { *params = 0; break; }
             if (linkedFromSpirv(pptr)) { *params = 1; break; }
             *params = programLongestName(pptr, SPVC_RESOURCE_TYPE_STAGE_INPUT);
             break;
@@ -7373,12 +7794,13 @@ void mglGetProgramiv(GLMContext ctx, GLuint program, GLenum pname, GLint *params
             break;
 
         case GL_ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH:
+            if (pptr->link_status != GL_TRUE) { *params = 0; break; }
             if (linkedFromSpirv(pptr)) { *params = 1; break; }
             *params = programLongestName(pptr, SPVC_RESOURCE_TYPE_UNIFORM_BUFFER);
             break;
 
         case GL_ACTIVE_ATOMIC_COUNTER_BUFFERS:
-            *params = pptr->resources.count[MGL_RES_ATOMIC_BUFFER];
+            *params = pptr->link_status == GL_TRUE ? pptr->resources.count[MGL_RES_ATOMIC_BUFFER] : 0;
             break;
 
         case GL_TRANSFORM_FEEDBACK_VARYINGS:
@@ -7464,7 +7886,7 @@ void mglGetProgramiv(GLMContext ctx, GLuint program, GLenum pname, GLint *params
 
             memset(&scanned, 0, sizeof(scanned));
 
-            if (gi->max_vertices == 0 && mglRewriteGeometryShader(pptr->stage_src[_GEOMETRY_SHADER], &scanned))
+            if (gi->max_vertices == 0 && mglRewriteGeometryShader(pptr->stage_src[_GEOMETRY_SHADER], &scanned, false))
                 gi = &scanned;
 
             *params = pname == GL_GEOMETRY_VERTICES_OUT ? gi->max_vertices :
@@ -7584,6 +8006,20 @@ void mglBindProgramPipeline(GLMContext ctx, GLuint pipeline)
             mglResetSubroutines(ctx, ptr->stage_programs[s]);
 }
 
+// A context going away while its share group lives on: the programs its
+// pipelines name are no longer in use through them.
+void mglReleasePipelineStages(GLMContext ctx)
+{
+    for (size_t k = 0; k < STATE(program_pipeline_table).size; k++)
+    {
+        ProgramPipeline *pp = (ProgramPipeline *)STATE(program_pipeline_table).keys[k].data;
+
+        for (int s = 0; pp && s < _MAX_SHADER_TYPES; s++)
+            if (pp->stage_programs[s])
+                pp->stage_programs[s]->pipeline_refs--;
+    }
+}
+
 // A pipeline stage holds its program the way glUseProgram does, so deleting
 // the program only flags it until the last stage lets go.
 static void setPipelineStage(GLMContext ctx, ProgramPipeline *pp, int stage, Program *p)
@@ -7594,10 +8030,15 @@ static void setPipelineStage(GLMContext ctx, ProgramPipeline *pp, int stage, Pro
         return;
 
     if (p)
+    {
         p->refcount++;
+        p->pipeline_refs++;
+    }
 
     pp->stage_programs[stage] = p;
 
+    if (old)
+        old->pipeline_refs--;
     if (old && --old->refcount == 0 && old->delete_status)
         freeDeletedProgram(ctx, old);
 }
@@ -7924,6 +8365,7 @@ GLuint mglGetSubroutineIndex(GLMContext ctx, GLuint program, GLenum shadertype, 
     ERROR_CHECK_RETURN_VALUE(pptr, mglProgramNameError(ctx, program), GL_INVALID_INDEX);
     ERROR_CHECK_RETURN_VALUE(name, GL_INVALID_VALUE, GL_INVALID_INDEX);
     ERROR_CHECK_RETURN_VALUE(validShaderType(shadertype), GL_INVALID_ENUM, GL_INVALID_INDEX);
+    ERROR_CHECK_RETURN_VALUE(pptr->link_status == GL_TRUE, GL_INVALID_OPERATION, GL_INVALID_INDEX);
 
     si = stageSubroutines(pptr, shadertype);
 
@@ -9433,6 +9875,20 @@ void mglShaderStorageBlockBinding(GLMContext ctx, GLuint program, GLuint storage
     }
 
     pptr->dirty_bits |= DIRTY_PROGRAM;
+
+    // bindings are read at draw time, as for glUniformBlockBinding
+    pptr->maps_serial = mglNextMapsSerial();
+    ctx->state.dirty_bits |= DIRTY_BUFFER_BASE_STATE;
+}
+
+// A link or block-binding change gets a number no other has had, so a context
+// whose buffer maps were built before it, from any program, sees it at its
+// next draw.
+GLuint mglNextMapsSerial(void)
+{
+    static GLuint serial;
+
+    return __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED);
 }
 
 void mglGetActiveAtomicCounterBufferiv(GLMContext ctx, GLuint program, GLuint bufferIndex, GLenum pname, GLint *params)

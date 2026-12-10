@@ -40,6 +40,7 @@ Texture *findTexture(GLMContext ctx, GLuint texture);
 
 @interface NSObject (MGLCGLInternal)
 - (bool) bindMTLTexture:(Texture *)tex;
+- (void) forgetTextureShadow;
 @end
 
 // the view NSOpenGLContext's setView: is attaching, while it runs
@@ -205,6 +206,7 @@ bool mglCGLTexImageIOSurface(GLMContext ctx, GLenum target, GLenum internal_form
         if (tex->mtl_data)
             CFBridgingRelease(tex->mtl_data);
         tex->mtl_data = (void *)CFBridgingRetain(t);
+        [renderer forgetTextureShadow];
         tex->dirty_bits &= ~(DIRTY_TEXTURE_DATA | DIRTY_TEXTURE_LEVEL);
     }
     return true;

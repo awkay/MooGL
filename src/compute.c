@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include "glm_context.h"
+#include "buffers.h"
 #include "mgl_log.h"
 
 // One invocation per thread of every workgroup.
@@ -69,6 +70,7 @@ void mglDispatchCompute(GLMContext ctx, GLuint num_groups_x, GLuint num_groups_y
 
     countDispatch(ctx, num_groups_x, num_groups_y, num_groups_z);
     ctx->mtl_funcs.mtlDispatchCompute(ctx, num_groups_x, num_groups_y, num_groups_z);
+    mglBusyNoteDispatch(ctx, false, 0);
 }
 
 void mglDispatchComputeIndirect(GLMContext ctx, GLintptr indirect)
@@ -95,5 +97,6 @@ void mglDispatchComputeIndirect(GLMContext ctx, GLintptr indirect)
     }
 
     ctx->mtl_funcs.mtlDispatchComputeIndirect(ctx, indirect);
+    mglBusyNoteDispatch(ctx, true, indirect);
 }
 

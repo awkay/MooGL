@@ -5,10 +5,63 @@
  * Sync objects (fences), memory barriers and texture barrier.
  */
 
+#include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
+
+static const char *VS_POS =
+    "#version 460 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+
+// GPU time per pixel, so a few full-target draws keep the GPU busy for a while
+static const char *FS_SLOW_GREEN =
+    "#version 460 core\n"
+    "layout(location = 0) out vec4 frag;\n"
+    "void main() {\n"
+    "    float a = gl_FragCoord.x;\n"
+    "    for (int i = 0; i < 2000; i++) a = fract(sin(a) * 43758.5453 + float(i));\n"
+    "    frag = vec4(0, 1, step(2.0, a), 1);\n"
+    "}\n";
+
+static const char *FS_COLOUR =
+    "#version 460 core\n"
+    "uniform vec4 c;\n"
+    "layout(location = 0) out vec4 frag;\n"
+    "void main() { frag = c; }\n";
+
+static double now_ms(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+static void read_px(const MGLTestTarget *t, int x, int y, unsigned char out[4])
+{
+    unsigned char *px = mgl_read_rgba8(t);
+
+    out[0] = out[1] = out[2] = out[3] = 0;
+    if (px)
+        mgl_pixel_at(px, t, x, y, out);
+    free(px);
+}
+
+// glClientWaitSync(s, 0, 0) until it goes off or limit_ms passes
+static GLenum poll_fence(GLsync s, double limit_ms)
+{
+    double t0 = now_ms();
+    GLenum w;
+
+    while ((w = glClientWaitSync(s, 0, 0)) == GL_TIMEOUT_EXPIRED && now_ms() - t0 < limit_ms)
+        usleep(500);
+    return w;
+}
 
 /* ---------- fence sync: lifecycle ---------- */
 
@@ -330,6 +383,195 @@ GPU_TEST(sync, fence_goes_off_without_a_flush)
     glDeleteSync(s);
 }
 
+// A fence goes off only once the work issued before it is done, though its
+// signal now rides at the end of the command buffer rather than ending the pass
+GPU_TEST(sync, a_fence_goes_off_only_after_the_work_before_it)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo;
+    int n = 4;
+    double g = 0, t0, signalled, f;
+    GLsync s;
+    GLenum w;
+
+    if (!mgl_target_create(&t, 256, 256, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS_POS, FS_SLOW_GREEN, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFinish();
+
+    // how long the GPU takes for n draws: at least 40 ms
+    for (;;)
+    {
+        t0 = now_ms();
+        for (int i = 0; i < n; i++)
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        glFinish();
+        g = now_ms() - t0;
+        if (g >= 40.0 || n >= 1024)
+            break;
+        n *= 2;
+    }
+    if (g < 10.0)
+        SKIP("the work takes too little GPU time to measure");
+
+    // the same work, a fence and no flush
+    for (int i = 0; i < n; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    CHECK(s != NULL);
+    t0 = now_ms();
+    w = poll_fence(s, 5000.0);
+    signalled = now_ms() - t0;
+
+    t0 = now_ms();
+    glFinish();
+    f = now_ms() - t0;
+
+    CHECK_MSG(w == GL_ALREADY_SIGNALED || w == GL_CONDITION_SATISFIED, "the fence did not go off: 0x%x", w);
+    CHECK_MSG(signalled >= g / 2, "the fence went off %.1f ms after it was made; the work before it takes %.1f ms",
+              signalled, g);
+    CHECK_MSG(f < g / 4, "glFinish still waited %.1f ms after the fence went off (the work takes %.1f ms)", f, g);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteSync(s);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A zero-timeout poll loop with no glFlush ends: the first poll sends the fence
+GPU_TEST(sync, polling_without_a_flush_ends)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo;
+    GLsync s;
+    GLenum w = GL_TIMEOUT_EXPIRED;
+
+    if (!mgl_target_create(&t, 32, 32, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS_POS, FS_COLOUR, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glUniform4f(glGetUniformLocation(p, "c"), 0, 1, 0, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    CHECK(s != NULL);
+
+    for (int i = 0; i < 4000 && w == GL_TIMEOUT_EXPIRED; i++)
+    {
+        w = glClientWaitSync(s, 0, 0);
+        if (w == GL_TIMEOUT_EXPIRED)
+            usleep(500);
+    }
+    CHECK_MSG(w == GL_ALREADY_SIGNALED || w == GL_CONDITION_SATISFIED, "the fence did not go off: 0x%x", w);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteSync(s);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A fence made between two draws of one pass keeps both
+GPU_TEST(sync, a_fence_between_draws_keeps_both_draws)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo;
+    GLint loc, status = 0;
+    GLsync s;
+    GLenum w;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, 32, 32, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS_POS, FS_COLOUR, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    loc = glGetUniformLocation(p, "c");
+
+    glViewport(0, 0, 16, 32);
+    glUniform4f(loc, 1, 0, 0, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    CHECK(s != NULL);
+    glViewport(16, 0, 16, 32);
+    glUniform4f(loc, 0, 1, 0, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    w = poll_fence(s, 5000.0);
+    CHECK_MSG(w == GL_ALREADY_SIGNALED || w == GL_CONDITION_SATISFIED, "the fence did not go off: 0x%x", w);
+
+    read_px(&t, 8, 16, c);
+    CHECK_MSG(c[0] > 200 && c[1] < 50 && c[2] < 50, "left half %d,%d,%d, want red", c[0], c[1], c[2]);
+    read_px(&t, 24, 16, c);
+    CHECK_MSG(c[0] < 50 && c[1] > 200 && c[2] < 50, "right half %d,%d,%d, want green", c[0], c[1], c[2]);
+
+    glFinish();
+    glGetSynciv(s, GL_SYNC_STATUS, 1, NULL, &status);
+    CHECK_EQ_INT(status, GL_SIGNALED);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glViewport(0, 0, 32, 32);
+    glDeleteSync(s);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// glFinish leaves every fence made before it signalled, with no wait on them
+GPU_TEST(sync, finish_signals_every_fence_made_mid_pass)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo;
+    GLint sa = 0, sb = 0;
+    GLsync a, b;
+
+    if (!mgl_target_create(&t, 32, 32, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS_POS, FS_COLOUR, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glUniform4f(glGetUniformLocation(p, "c"), 0, 1, 0, 1);
+
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    a = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    b = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFinish();
+
+    glGetSynciv(a, GL_SYNC_STATUS, 1, NULL, &sa);
+    glGetSynciv(b, GL_SYNC_STATUS, 1, NULL, &sb);
+    CHECK_EQ_INT(sa, GL_SIGNALED);
+    CHECK_EQ_INT(sb, GL_SIGNALED);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteSync(a);
+    glDeleteSync(b);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
 /* ---------- glMemoryBarrier ---------- */
 
 GPU_TEST(sync, memory_barrier_accepts_valid_bits)
@@ -453,4 +695,69 @@ GPU_TEST(sync, texture_barrier)
     // glTextureBarrier has no errors per the spec.
     glTextureBarrier();
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+static GLuint commits(void)
+{
+    GLuint n = 0;
+
+    MGLget(NULL, MGL_STAT_COMMITS, &n);
+    return n;
+}
+
+// glFlush and glFinish with nothing recorded since the last commit send no
+// command buffer. A fence made with nothing drawn still goes off after a
+// glFlush, and a glFinish whose own buffer is empty still waits for the work
+// a glFlush sent before it.
+GPU_TEST(sync, a_flush_with_nothing_recorded_commits_nothing_but_fences_and_finish_still_land)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, c0;
+    unsigned char px[4];
+    GLsync s;
+    GLenum w;
+
+    if (!mgl_target_create(&t, 256, 256, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS_POS, FS_SLOW_GREEN, log, sizeof log);
+    CHECK_MSG(p, "%s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glFinish();
+
+    c0 = commits();
+    glFlush();
+    glFlush();
+    glFinish();
+    CHECK_MSG(commits() == c0, "glFlush, glFlush, glFinish with nothing recorded committed %u command buffers",
+              commits() - c0);
+
+    s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+    w = poll_fence(s, 5000.0);
+    CHECK_MSG(w == GL_ALREADY_SIGNALED || w == GL_CONDITION_SATISFIED,
+              "a fence made with nothing drawn did not go off after glFlush: 0x%x", w);
+    glDeleteSync(s);
+
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    for (int i = 0; i < 16; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+    glFinish();
+    w = glClientWaitSync(s, 0, 0);
+    CHECK_MSG(w == GL_ALREADY_SIGNALED, "glFinish after a glFlush returned before the flushed work was done: 0x%x", w);
+    read_px(&t, 128, 128, px);
+    CHECK_MSG(px[0] == 0 && px[1] == 255, "the draws before glFinish did not land: %u,%u,%u", px[0], px[1], px[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteSync(s);
+    glClearColor(0, 0, 0, 0);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
 }

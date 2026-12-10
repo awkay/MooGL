@@ -135,6 +135,15 @@ static MGLShareGroup *joinShareGroup(GLMContext ctx, GLMContext share)
             tables[i]->lock = &g->lock;
     }
 
+    // A buffer may be staged into or made shader-writable by any context of
+    // the group, which only that context's gate would see: with two or more,
+    // every draw takes the checking path for the CPU copies it reads. Only
+    // ever raised (every writer stores UINT64_MAX or does an atomic max), so a
+    // store racing a draw or a staged write on another thread is harmless.
+    if (g->context_count >= 2)
+        for (GLuint i = 0; i < g->context_count; i++)
+            __atomic_store_n(&g->contexts[i]->cpu_lag_epoch, UINT64_MAX, __ATOMIC_RELAXED);
+
     pthread_mutex_unlock(&g->lock);
 
     if (grown == NULL && share == NULL)
@@ -215,6 +224,15 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
         return NULL;
     }
 
+    // A context alone in its group keeps its fences with the work still being
+    // recorded; from now on another context may wait on one, which would never
+    // end if the first issued nothing more. Sent now when that context is the
+    // calling thread's (one on another thread is the application's to flush,
+    // GL 4.6 4.1.2); fences made from here on go out as they are made.
+    if (save && save->state.share == ctx->state.share && ctx->state.share->context_count == 2 &&
+        save->mtl_funcs.mtlObj && save->mtl_funcs.mtlFlush)
+        save->mtl_funcs.mtlFlush(save, false);
+
     _ctx = ctx;
 
     // vsync on unless the application asks for something else, which is what
@@ -253,10 +271,12 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
     assert(STATE(max_color_attachments) <= MAX_COLOR_ATTACHMENTS);
     assert(STATE(max_vertex_attribs) <= MAX_ATTRIBS);
 
-    STATE(draw_buffer) = GL_FRONT;
-    STATE(default_draw_buffer) = GL_FRONT;
-    STATE(default_read_buffer) = GL_FRONT;
-    STATE(read_buffer) = GL_FRONT;
+    // a double-buffered window draws and reads the back buffer to begin with
+    // (GL 4.6 17.4.1, 18.2.1); mglSetPresentOnFlush makes a single-buffered one
+    STATE(draw_buffer) = GL_BACK;
+    STATE(default_draw_buffer) = GL_BACK;
+    STATE(default_read_buffer) = GL_BACK;
+    STATE(read_buffer) = GL_BACK;
     STATE(active_texture) = 0;
 
     STATE(pack.swap_bytes) = false;
@@ -508,6 +528,20 @@ GLMContext MGLgetCurrentContext(void)
     return _ctx;
 }
 
+void MGLset(GLMContext ctx, GLenum param, GLuint value)
+{
+    if (ctx == NULL)
+        ctx = _ctx;
+
+    if (ctx == NULL)
+        return;
+
+    switch (param)
+    {
+        case MGL_TEST_POISON_TEX_PARAMS: ctx->test_poison_tex_params = value != 0; break;
+    }
+}
+
 void MGLget(GLMContext ctx, GLenum param, GLuint *data)
 {
     if (ctx == NULL)
@@ -535,6 +569,22 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
         case MGL_STAT_PROGRAM_REBUILDS: *data = ctx->stats.program_rebuilds; break;
         case MGL_STAT_ATTRIB_CONVERSIONS: *data = ctx->stats.attrib_conversions; break;
         case MGL_STAT_FRAMES_PRESENTED: *data = ctx->stats.frames_presented; break;
+        case MGL_STAT_SAMPLERS_BUILT: *data = ctx->stats.samplers_built; break;
+        case MGL_STAT_BUFFERS_MADE: *data = ctx->stats.buffers_made; break;
+        case MGL_STAT_STAGED_BUFFER_WRITES: *data = ctx->stats.staged_buffer_writes; break;
+        case MGL_STAT_DIRECT_BUFFER_WRITES: *data = ctx->stats.direct_buffer_writes; break;
+        case MGL_STAT_COMMITS: *data = ctx->stats.commits; break;
+        case MGL_STAT_CLEAR_PASSES: *data = ctx->stats.clear_passes; break;
+        case MGL_STAT_BUFFER_SETS: *data = ctx->stats.buffer_sets; break;
+        case MGL_STAT_BUFFER_OFFSET_SETS: *data = ctx->stats.buffer_offset_sets; break;
+        case MGL_STAT_UNIFORM_REMAPS: *data = ctx->stats.uniform_remaps; break;
+        case MGL_STAT_UNIFORM_CHUNKS: *data = ctx->stats.uniform_chunks; break;
+        case MGL_STAT_TEXTURE_SETS: *data = ctx->stats.texture_sets; break;
+        case MGL_STAT_PIPELINE_REUSES: *data = ctx->stats.pipeline_reuses; break;
+        case MGL_STAT_ENCODER_STATE_SETS: *data = ctx->stats.encoder_state_sets; break;
+        case MGL_STAT_BACK_BUFFER_RESTORES: *data = ctx->stats.back_buffer_restores; break;
+        case MGL_STAT_DRAW_BUFFERS_MADE: *data = ctx->stats.draw_buffers_made; break;
+        case MGL_STAT_TEXTURE_REFILLS: *data = ctx->stats.texture_refills; break;
 
         default:
             // MGLget is an MGL entry point, not GL, so there is no error to set
@@ -586,9 +636,19 @@ void MGLsetSwapInterval(GLMContext ctx, int interval)
         ctx->mtl_funcs.mtlSetSwapInterval(ctx, interval);
 }
 
+// Single-buffered: called as the context is made, so its window has no back
+// buffer and starts out drawing and reading the front one
 void mglSetPresentOnFlush(GLMContext ctx, bool on)
 {
+    GLenum b = on ? GL_FRONT : GL_BACK;
+
     ctx->present_on_flush = on;
+    STATE(default_draw_buffer) = STATE(default_read_buffer) = b;
+    if (ctx->state.framebuffer == NULL)
+        STATE(draw_buffer) = b;
+    if (ctx->state.readbuffer == NULL)
+        STATE(read_buffer) = b;
+    STATE(dirty_bits) |= DIRTY_FBO | DIRTY_STATE;
 }
 
 // only 2.1 for now, as Apple's legacy contexts reported
@@ -667,6 +727,7 @@ static void freeSamplerObj(GLMContext ctx, void *obj)
 }
 
 void mglUseProgram(GLMContext ctx, GLuint program);
+void mglReleasePipelineStages(GLMContext ctx);
 
 // Frees the context and everything in it. Whatever the GPU is still doing
 // finishes first, since it may be reading any of it.
@@ -751,6 +812,8 @@ own_objects:
     freeTable(ctx, &ctx->state.vao_table, freePlainObj);
     freeTable(ctx, &ctx->state.query_table, freePlainObj);
     freeTable(ctx, &ctx->state.transform_feedback_table, freePlainObj);
+    if (!last)
+        mglReleasePipelineStages(ctx);
     freeTable(ctx, &ctx->state.program_pipeline_table, freePlainObj);
 
     if (ctx->state.client_indices)
@@ -776,7 +839,10 @@ own_objects:
         mtlReleaseRetained(ctx->mtl_funcs.mtlView);
 
     if (ctx->mtl_funcs.mtlObj)
+    {
+        mtlContextGone(ctx->mtl_funcs.mtlObj);
         mtlReleaseRetained(ctx->mtl_funcs.mtlObj);
+    }
 
     ctx->mtl_funcs.mtlView = NULL;
     ctx->mtl_funcs.mtlObj = NULL;

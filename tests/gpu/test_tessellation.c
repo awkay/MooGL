@@ -1313,3 +1313,256 @@ GPU_TEST(tessellation, component_inputs_share_one_attribute)
     glDeleteProgram(prog);
     mgl_target_destroy(&t);
 }
+
+
+/* ---------- a texture only the evaluation stage samples ---------- */
+
+// The evaluation stage is bound as the vertex function after the pass for
+// the draw is open. A texture only it samples is made real before then, or
+// an upload pending on it would end that pass under the draw. Two draws in
+// one pass, an upload between them: each sees the texels it was drawn with.
+GPU_TEST(tessellation, an_upload_to_a_texture_only_the_evaluation_stage_samples_reaches_the_next_draw)
+{
+    static const GLfloat quad[12] = { -1,-1, 1,-1, -1,1,  1,-1, 1,1, -1,1 };
+    static const GLfloat inner[2] = { 1.0f, 1.0f };
+    static const GLfloat outer[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    static const unsigned char red[4] = { 255, 0, 0, 255 }, green[4] = { 0, 255, 0, 255 };
+    static const unsigned char blue[16] = { 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255 };
+    static const char *tes =
+        "#version 410\n"
+        "layout(triangles, equal_spacing, ccw) in;\n"
+        "uniform sampler2D tex;\n"
+        "out vec4 e_col;\n"
+        "void main() {\n"
+        "    e_col = texelFetch(tex, ivec2(0), 0);\n"
+        "    gl_Position = gl_TessCoord.x * gl_in[0].gl_Position\n"
+        "                + gl_TessCoord.y * gl_in[1].gl_Position\n"
+        "                + gl_TessCoord.z * gl_in[2].gl_Position;\n"
+        "}\n";
+    static const char *fs =
+        "#version 410\n"
+        "in vec4 e_col;\n"
+        "out vec4 o;\n"
+        "void main() { o = e_col; }\n";
+    MGLTestTarget t;
+    GLuint prog, vao, vbo, tex;
+    char log[1024];
+    unsigned char *px, l[4] = { 0 }, m[4] = { 0 }, r[4] = { 0 };
+
+    glPatchParameteri(GL_PATCH_VERTICES, 3);
+    prog = linkStages(VS, NULL, tes, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "evaluation sampling program did not link: %s", log);
+
+    if (!prog || !mgl_target_create(&t, 64, 64, GL_RGBA8, 0))
+    {
+        CHECK(0);
+        return;
+    }
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, red);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    mgl_target_bind(&t);
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+    glPatchParameterfv(GL_PATCH_DEFAULT_INNER_LEVEL, inner);
+    glPatchParameterfv(GL_PATCH_DEFAULT_OUTER_LEVEL, outer);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // an update in place, then new storage that is only made real when the
+    // next draw binds it
+    glViewport(0, 0, 21, 64);
+    glDrawArrays(GL_PATCHES, 0, 6);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, green);
+    glViewport(21, 0, 21, 64);
+    glDrawArrays(GL_PATCHES, 0, 6);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, blue);
+    glViewport(42, 0, 22, 64);
+    glDrawArrays(GL_PATCHES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 10, 32, l);
+        mgl_pixel_at(px, &t, 31, 32, m);
+        mgl_pixel_at(px, &t, 53, 32, r);
+    }
+    free(px);
+    CHECK_MSG(l[0] > 200 && l[1] < 50 && l[2] < 50, "first draw gave %d,%d,%d, want the old red", l[0], l[1], l[2]);
+    CHECK_MSG(m[1] > 200 && m[0] < 50 && m[2] < 50, "second draw gave %d,%d,%d, want the uploaded green", m[0], m[1], m[2]);
+    CHECK_MSG(r[2] > 200 && r[0] < 50 && r[1] < 50, "third draw gave %d,%d,%d, want the respecified blue", r[0], r[1], r[2]);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &tex);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A tessellated draw sends the evaluation stage's buffers on the vertex
+// stage's slots (the evaluation stage's binding 1 lands where the vertex
+// stage's binding 0 does). A plain draw after it in the same pass sends its
+// own again, even though it sent the same ones before the tessellated draw.
+// Today a tessellation program also turns the buffer shadow off, which covers
+// this on its own; the test holds if that changes. So it is a guard, not a
+// regression test for dbb4930: it passes with that change reverted, and
+// failed without it only when tessellation programs were made shadowable.
+static int colourEverywhere(const MGLTestTarget *t, int r, int g, int b)
+{
+    unsigned char *px = mgl_read_rgba8(t);
+    int n = 0;
+
+    if (px == NULL)
+        return -1;
+    for (int i = 0; i < t->width * t->height; i++)
+        if ((px[i * 4] > 128) == r && (px[i * 4 + 1] > 128) == g && (px[i * 4 + 2] > 128) == b)
+            n++;
+    free(px);
+    return n;
+}
+
+static void tessThenPlain(int blocks)
+{
+    static const char *PLAIN_VS_BLOCK =
+        "#version 420\n"
+        "layout(location = 0) in vec2 p;\n"
+        "layout(std140, binding = 0) uniform C { vec4 c; };\n"
+        "out vec4 col;\n"
+        "void main() { col = c; gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *PLAIN_VS_UNIFORM =
+        "#version 420\n"
+        "layout(location = 0) in vec2 p;\n"
+        "uniform vec4 c;\n"
+        "out vec4 col;\n"
+        "void main() { col = c; gl_Position = vec4(p, 0.0, 1.0); }\n";
+    // the tessellated program's own vertex stage sends binding 0 on the slot
+    // its evaluation stage then takes for binding 1
+    static const char *PASS_VS_BLOCK =
+        "#version 420\n"
+        "layout(location = 0) in vec2 p;\n"
+        "layout(std140, binding = 0) uniform V { vec4 v; };\n"
+        "void main() { gl_Position = vec4(p, v.w - 1.0, 1.0); }\n";
+    static const char *PASS_VS =
+        "#version 420\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *TCS1 =
+        "#version 420\n"
+        "layout(vertices = 3) out;\n"
+        "void main() {\n"
+        "    gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;\n"
+        "    gl_TessLevelOuter[0] = 1.0; gl_TessLevelOuter[1] = 1.0;\n"
+        "    gl_TessLevelOuter[2] = 1.0; gl_TessLevelInner[0] = 1.0;\n"
+        "}\n";
+    static const char *TES_BLOCK =
+        "#version 420\n"
+        "layout(triangles) in;\n"
+        "layout(std140, binding = 1) uniform C { vec4 c; };\n"
+        "out vec4 col;\n"
+        "void main() {\n"
+        "    col = c;\n"
+        "    gl_Position = gl_TessCoord.x * gl_in[0].gl_Position + gl_TessCoord.y * gl_in[1].gl_Position\n"
+        "                + gl_TessCoord.z * gl_in[2].gl_Position;\n"
+        "}\n";
+    static const char *TES_UNIFORM =
+        "#version 420\n"
+        "layout(triangles) in;\n"
+        "uniform vec4 c;\n"
+        "out vec4 col;\n"
+        "void main() {\n"
+        "    col = c;\n"
+        "    gl_Position = gl_TessCoord.x * gl_in[0].gl_Position + gl_TessCoord.y * gl_in[1].gl_Position\n"
+        "                + gl_TessCoord.z * gl_in[2].gl_Position;\n"
+        "}\n";
+    static const char *FS1 =
+        "#version 420\n"
+        "in vec4 col;\n"
+        "out vec4 o;\n"
+        "void main() { o = col; }\n";
+    static const GLfloat tri[6] = { -1, -1, 3, -1, -1, 3 };
+    static const GLfloat green[4] = { 0, 1, 0, 1 }, red[4] = { 1, 0, 0, 1 };
+    GLuint plain, tess, vao, vbo, ubo[2];
+    char log[2048];
+    MGLTestTarget t;
+
+    plain = linkStages(blocks ? PLAIN_VS_BLOCK : PLAIN_VS_UNIFORM, NULL, NULL, FS1, log, sizeof log);
+    CHECK_MSG(plain != 0, "plain link: %s", log);
+    tess = linkStages(blocks ? PASS_VS_BLOCK : PASS_VS, TCS1, blocks ? TES_BLOCK : TES_UNIFORM, FS1, log, sizeof log);
+    CHECK_MSG(tess != 0, "tess link: %s", log);
+    if (!plain || !tess || !mgl_target_create(&t, 8, 8, GL_RGBA8, 0))
+        return;
+
+    glGenBuffers(2, ubo);
+    glBindBuffer(GL_UNIFORM_BUFFER, ubo[0]);
+    glBufferData(GL_UNIFORM_BUFFER, sizeof green, green, GL_STATIC_DRAW);
+    glBindBuffer(GL_UNIFORM_BUFFER, ubo[1]);
+    glBufferData(GL_UNIFORM_BUFFER, sizeof red, red, GL_STATIC_DRAW);
+    glUseProgram(plain);
+    glUniform4fv(glGetUniformLocation(plain, "c"), 1, green);
+    glUseProgram(tess);
+    glUniform4fv(glGetUniformLocation(tess, "c"), 1, red);
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof tri, tri, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glEnableVertexAttribArray(0);
+    glPatchParameteri(GL_PATCH_VERTICES, 3);
+
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo[0]);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 1, ubo[1]);
+    mgl_target_bind(&t);
+    glViewport(0, 0, 8, 8);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glUseProgram(plain);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glUseProgram(tess);
+    glDrawArrays(GL_PATCHES, 0, 3);
+    CHECK_EQ_INT(colourEverywhere(&t, 1, 0, 0), 64);
+
+    mgl_target_bind(&t);
+    glUseProgram(plain);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glUseProgram(tess);
+    glDrawArrays(GL_PATCHES, 0, 3);
+    glUseProgram(plain);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_MSG(colourEverywhere(&t, 0, 1, 0) == 64, "the plain draw after the tessellated one took its %s",
+              blocks ? "uniform block" : "uniforms");
+
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(2, ubo);
+    glDeleteProgram(plain);
+    glDeleteProgram(tess);
+    mgl_target_destroy(&t);
+}
+
+GPU_TEST(tessellation, a_plain_draw_after_a_tessellated_one_sends_its_own_uniform_block)
+{
+    tessThenPlain(1);
+}
+
+GPU_TEST(tessellation, a_plain_draw_after_a_tessellated_one_sends_its_own_uniforms)
+{
+    tessThenPlain(0);
+}

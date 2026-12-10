@@ -1568,3 +1568,39 @@ GPU_TEST(image_store, a_texture_made_before_its_first_image_binding_can_be_writt
     glUseProgram(0);
     glDeleteProgram(prog);
 }
+
+// GL 4.6 §8.26: an image unit with nothing valid bound loads zero and ignores
+// stores; the draw still happens. (Only RGB is checked: the page guard that
+// does this gives an integer load alpha 1.)
+GPU_TEST(image_store, a_draw_with_unbound_image_units_still_draws)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "layout(rgba8, binding = 1) uniform image2D a;\n"
+        "layout(r32ui, binding = 2) uniform uimage2D b;\n"
+        "layout(rgba32i, binding = 3) uniform iimage2DArray c;\n"
+        "layout(rgba8, binding = 4) uniform image3D d;\n"
+        "layout(r32i, binding = 5) uniform iimageCube e;\n"
+        "out vec4 o;\n"
+        "void main() {\n"
+        "    vec4 l = imageLoad(a, ivec2(0)) + vec4(imageLoad(b, ivec2(0))) +\n"
+        "             vec4(imageLoad(c, ivec3(0))) + imageLoad(d, ivec3(0)) +\n"
+        "             vec4(imageAtomicAdd(e, ivec3(0), 1));\n"
+        "    imageStore(a, ivec2(0), vec4(1.0));\n"
+        "    o = vec4(l.r + l.g + l.b == 0.0 ? 0.0 : 1.0, 1.0, 0.0, 1.0);\n"
+        "}\n";
+    static const unsigned char green[4] = { 0, 255, 0, 255 };
+    char log[2048] = "", why[512];
+    GLuint prog = mgl_build_program(vs, fs, log, sizeof log);
+
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    for (GLuint u = 1; u <= 5; u++)
+        glBindImageTexture(u, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+    mgl_drain_errors();
+    CHECK_MSG(mgl_draw_three_ways(prog, green, why, sizeof why) == 0, "unbound images: %s", why);
+    glDeleteProgram(prog);
+}

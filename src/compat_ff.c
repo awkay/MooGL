@@ -985,6 +985,11 @@ typedef struct {
 struct MGLBuiltinCache_t {
     CacheEntry *e;
     int n;
+    // what every value() input was when each entry last matched what it
+    // computed: with all of them the same, no entry can differ
+    bool settled;
+    GLuint compat_id, matrix_serial, values_serial;
+    GLfloat point_size;
 };
 
 static void transpose4(const GLfloat *m, GLfloat *t)
@@ -1322,6 +1327,23 @@ void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
     cache = (struct MGLBuiltinCache_t *)prog->compat_cache;
     if (cache == NULL || cache->n == 0)
         return;
+
+    // value() reads only the matrices (matrix_serial), the lights, materials,
+    // light model, clip planes, texgen planes, texture environment and fog
+    // (values_serial) and the point size
+    {
+        GLfloat ps = STATE_VAR(point_size);
+
+        if (cache->settled && cache->compat_id == C->id && cache->matrix_serial == C->matrix_serial &&
+            cache->values_serial == C->values_serial && !memcmp(&cache->point_size, &ps, sizeof ps))
+            return;
+
+        cache->settled = true;
+        cache->compat_id = C->id;
+        cache->matrix_serial = C->matrix_serial;
+        cache->values_serial = C->values_serial;
+        cache->point_size = ps;
+    }
 
     ctx->error_suppress++;
 

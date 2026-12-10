@@ -34,6 +34,8 @@
 GLuint mglCreateProgram(GLMContext ctx);
 void mglDeleteProgram(GLMContext ctx, GLuint program);
 void mglLinkProgram(GLMContext ctx, GLuint program);
+void mglTransformFeedbackVaryings(GLMContext ctx, GLuint program, GLsizei count, const GLchar *const*varyings,
+                                  GLenum bufferMode);
 void mglAttachShader(GLMContext ctx, GLuint program, GLuint shader);
 GLuint mglCreateShader(GLMContext ctx, GLenum type);
 void mglDeleteShader(GLMContext ctx, GLuint shader);
@@ -63,9 +65,10 @@ static void addShader(GLMContext ctx, GLuint prog, GLenum type, const char *src,
     mglAttachShader(ctx, prog, *made);
 }
 
-static Program *makeTwin(GLMContext ctx, Program *p, bool triangles)
+// The program again with the geometry stage gs, which the twin takes; NULL
+// when it will not link. Shared with cull_distance.c.
+Program *mglMakeGeometryTwin(GLMContext ctx, Program *p, char *gs)
 {
-    char *gs = mglWideLineGeometry(p->stage_src[_VERTEX_SHADER], triangles);
     GLuint name, shaders[2] = { 0 };
     Program *twin;
 
@@ -125,6 +128,11 @@ static Program *makeTwin(GLMContext ctx, Program *p, bool triangles)
             mglBindFragDataLocationIndexed(ctx, name, (GLuint)loc, (GLuint)mglGetFragDataIndex(ctx, p->name, n), n);
     }
 
+    // what it records, should feedback be on
+    if (p->xfb_varying_count > 0)
+        mglTransformFeedbackVaryings(ctx, name, p->xfb_varying_count, (const GLchar *const *)p->xfb_varyings,
+                                     p->xfb_buffer_mode);
+
     mglLinkProgram(ctx, name);
 
     for (int i = 0; i < 2; i++)
@@ -133,7 +141,7 @@ static Program *makeTwin(GLMContext ctx, Program *p, bool triangles)
 
     if (twin->link_status != GL_TRUE)
     {
-        MGL_DEBUG("wide lines: program %u did not link with a geometry stage:\n%s\n", p->name,
+        MGL_DEBUG("program %u did not link with a geometry stage MGL made:\n%s\n", p->name,
                   twin->log ? twin->log : "");
         mglDeleteProgram(ctx, name);
         return NULL;
@@ -142,7 +150,7 @@ static Program *makeTwin(GLMContext ctx, Program *p, bool triangles)
     return twin;
 }
 
-static void dropTwin(GLMContext ctx, Program **twin, GLuint *serial)
+void mglDropGeometryTwin(GLMContext ctx, Program **twin, GLuint *serial)
 {
     if (*twin)
     {
@@ -157,8 +165,8 @@ static void dropTwin(GLMContext ctx, Program **twin, GLuint *serial)
 
 void mglDropWideTwin(GLMContext ctx, Program *p)
 {
-    dropTwin(ctx, &p->wide_twin, &p->wide_twin_serial);
-    dropTwin(ctx, &p->wide_tri_twin, &p->wide_tri_twin_serial);
+    mglDropGeometryTwin(ctx, &p->wide_twin, &p->wide_twin_serial);
+    mglDropGeometryTwin(ctx, &p->wide_tri_twin, &p->wide_tri_twin_serial);
 }
 
 void mglWideLinesEnter(GLMContext ctx, GLenum mode, MglWideDraw *wd)
@@ -197,8 +205,10 @@ void mglWideLinesEnter(GLMContext ctx, GLenum mode, MglWideDraw *wd)
 
     if (*serial != p->link_serial)
     {
-        dropTwin(ctx, slot, serial);
-        *slot = makeTwin(ctx, p, triangles);
+        char *gs = mglWideLineGeometry(p->stage_src[_VERTEX_SHADER], triangles);
+
+        mglDropGeometryTwin(ctx, slot, serial);
+        *slot = gs ? mglMakeGeometryTwin(ctx, p, gs) : NULL;
         *serial = p->link_serial;
     }
 

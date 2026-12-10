@@ -1,7 +1,7 @@
 [submodule "submodules/SPIRV-Cross"]
 	path = submodules/SPIRV-Cross
 	url = https://github.com/awkay/SPIRV-Cross.git
-	branch = mgl-sampler-array-params
+	branch = main
 [submodule "submodules/IDKEngine"]
 	path = submodules/IDKEngine
 	url = https://github.com/BryanHaley/IDKEngine.git
@@ -28,7 +28,7 @@
 [submodule "submodules/glslang"]
 	path = submodules/glslang
 	url = https://github.com/awkay/glslang.git
-	branch = mgl-link-twice
+	branch = main
 [submodule "submodules/glfw"]
 	path = submodules/glfw
 	url = https://github.com/BryanHaley/glfw.git

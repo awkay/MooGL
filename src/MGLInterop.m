@@ -25,9 +25,7 @@
 #include "glm_context.h"
 
 @interface NSObject (MGLInteropInternal)
-- (id<MTLCommandBuffer>) liveCommandBuffer;
-- (void) endRenderEncoding;
-- (void) endComputeEncoding;
+- (id<MTLCommandBuffer>) idleCommandBuffer;
 - (void) applyPendingClears;
 - (bool) bindMTLTexture:(Texture *)tex;
 - (void) allowImageWrites:(Texture *)tex;
@@ -74,8 +72,6 @@ void *MGLgetMetalCommandBuffer(GLMContext ctx)
     id renderer = (__bridge id)ctx->mtl_funcs.mtlObj;
 
     [renderer applyPendingClears];
-    [renderer endRenderEncoding];
-    [renderer endComputeEncoding];
 
-    return (__bridge void *)[renderer liveCommandBuffer];
+    return (__bridge void *)[renderer idleCommandBuffer];
 }

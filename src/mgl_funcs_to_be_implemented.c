@@ -12,6 +12,7 @@
 #include "mgl.h"
 #include "mgl_log.h"
 #include "mgl_format_table.h"
+#include "buffers.h"
 
 extern Renderbuffer *findRenderbuffer(GLMContext ctx, GLuint renderbuffer);
 
@@ -293,9 +294,15 @@ static bool copyImageFormatsCompatible(GLenum a, GLenum b)
 	return da->bytes_per_block == db->bytes_per_block;
 }
 
+// a mutable texture keeps levels past the end of its chain too
+static GLuint copyImageSlots(const Texture *t)
+{
+	return t->immutable_storage || t->level_slots < t->mipmap_levels ? t->mipmap_levels : t->level_slots;
+}
+
 static GLuint copyImageLevelWidth(const Texture *t, GLint level)
 {
-	if (level < 0 || (GLuint)level >= t->mipmap_levels || !t->faces[0].levels)
+	if (level < 0 || (GLuint)level >= copyImageSlots(t) || !t->faces[0].levels)
 		return 0;
 
 	return t->faces[0].levels[level].width;
@@ -303,7 +310,7 @@ static GLuint copyImageLevelWidth(const Texture *t, GLint level)
 
 static GLuint copyImageLevelHeight(const Texture *t, GLint level)
 {
-	if (level < 0 || (GLuint)level >= t->mipmap_levels || !t->faces[0].levels)
+	if (level < 0 || (GLuint)level >= copyImageSlots(t) || !t->faces[0].levels)
 		return 0;
 
 	// a 1D array keeps its layer count where a height would go, but the copy
@@ -331,7 +338,7 @@ static GLuint copyImageLevelDepth(const Texture *t, GLint level)
 			return 6;
 
 		case GL_TEXTURE_3D:
-			if (level >= 0 && (GLuint)level < t->mipmap_levels && t->faces[0].levels)
+			if (level >= 0 && (GLuint)level < copyImageSlots(t) && t->faces[0].levels)
 				return t->faces[0].levels[level].depth ? t->faces[0].levels[level].depth : 1;
 			return 1;
 	}
@@ -341,7 +348,7 @@ static GLuint copyImageLevelDepth(const Texture *t, GLint level)
 
 static bool copyImageLevelExists(const Texture *t, GLint level)
 {
-	return level >= 0 && (GLuint)level < t->mipmap_levels &&
+	return level >= 0 && (GLuint)level < copyImageSlots(t) &&
 	       t->faces[0].levels && t->faces[0].levels[level].width > 0;
 }
 
@@ -618,6 +625,8 @@ void mglEndTransformFeedback(GLMContext ctx)
 	// without a glMemoryBarrier; Metal orders that only across passes
 	if (ctx->mtl_funcs.mtlMemoryBarrier)
 		ctx->mtl_funcs.mtlMemoryBarrier(ctx, GL_TRANSFORM_FEEDBACK_BARRIER_BIT);
+
+	mglCapturedIntoCopiedBuffers(ctx);
 }
 
 
@@ -860,6 +869,8 @@ void mglPauseTransformFeedback(GLMContext ctx)
 
 	if (ctx->mtl_funcs.mtlMemoryBarrier)
 		ctx->mtl_funcs.mtlMemoryBarrier(ctx, GL_TRANSFORM_FEEDBACK_BARRIER_BIT);
+
+	mglCapturedIntoCopiedBuffers(ctx);
 }
 
 
