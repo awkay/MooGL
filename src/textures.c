@@ -429,6 +429,9 @@ void mglBindTexture(GLMContext ctx, GLenum target, GLuint texture)
         ERROR_CHECK_RETURN(ptr, GL_INVALID_OPERATION);
         // a texture keeps the target it was first bound to
         ERROR_CHECK_RETURN(ptr->target == 0 || ptr->target == normalizeTextureTarget(target), GL_INVALID_OPERATION);
+
+        // may make another context's changes visible (5.3.3 rule 4)
+        mglNoteBind(ctx, &ptr->bound_at);
     }
     else
     {
@@ -530,6 +533,9 @@ void mglBindImageTexture(GLMContext ctx, GLuint unit, GLuint texture, GLint leve
         MGL_ERR("MGL Error: mglBindImageTexture: texture %d not found\n", texture);
         ERROR_RETURN(GL_INVALID_VALUE);
     }
+
+    // may make another context's changes visible (5.3.3 rule 4)
+    mglNoteBind(ctx, &ptr->bound_at);
 
     // ERROR_CHECK_RETURN(level >= 0, GL_INVALID_VALUE);
     if (level < 0) {
@@ -1121,6 +1127,9 @@ void mglBindTextureUnit(GLMContext ctx, GLuint unit, GLuint texture)
     index = textureIndexFromTarget(ctx, ptr->target);
 
     ERROR_CHECK_RETURN(index != _MAX_TEXTURE_TYPES, GL_INVALID_OPERATION);
+
+    // may make another context's changes visible (5.3.3 rule 4)
+    mglNoteBind(ctx, &ptr->bound_at);
 
     // a buffer texture re-attached may have to show another context's new
     // store, and any texture another context's changes (GL 4.6 §5.3, D.3.3

@@ -534,3 +534,122 @@ GPU_TEST(framebuffer_layers, frag_depth_and_plain_draws_share_a_pass)
     glDeleteFramebuffers(1, &fb);
     glDeleteTextures(1, &tex);
 }
+
+// A layered colour attachment (an array and a cube map) keeps every layer
+// through passes that write nothing and through a pass whose geometry shader
+// writes one layer. A guard: every pass stores what it loaded, and this fails
+// if a pass ever discards an attachment it did not write (Metal leaves a
+// DontCare attachment undefined; docs/ai/design/g1-store-actions.md).
+GPU_TEST(framebuffer_layers, layered_attachments_keep_their_layers_across_passes_that_do_not_write_them)
+{
+    static const char *gs =
+        "#version 460 core\n"
+        "layout(triangles) in;\n"
+        "layout(triangle_strip, max_vertices = 3) out;\n"
+        "void main() { for (int i = 0; i < 3; i++) {\n"
+        "    gl_Layer = 1; gl_Position = gl_in[i].gl_Position; EmitVertex(); } EndPrimitive(); }\n";
+    const GLenum targets[2] = { GL_TEXTURE_2D_ARRAY, GL_TEXTURE_CUBE_MAP };
+    const int layers[2] = { 3, 6 };
+    char err[1024] = { 0 };
+    GLuint plain = mgl_build_program(VS, RED, err, sizeof err), layer1 = 0, vao, other, other_tex;
+
+    CHECK_MSG(plain != 0, "link: %s", err);
+    {
+        GLuint sh[3] = { glCreateShader(GL_VERTEX_SHADER), glCreateShader(GL_GEOMETRY_SHADER),
+                         glCreateShader(GL_FRAGMENT_SHADER) };
+        const char *src[3] = { VS, gs, RED };
+        GLint ok = 0;
+
+        layer1 = glCreateProgram();
+        for (int i = 0; i < 3; i++)
+        {
+            glShaderSource(sh[i], 1, &src[i], NULL);
+            glCompileShader(sh[i]);
+            glAttachShader(layer1, sh[i]);
+            glDeleteShader(sh[i]);
+        }
+        glLinkProgram(layer1);
+        glGetProgramiv(layer1, GL_LINK_STATUS, &ok);
+        CHECK(ok);
+    }
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenTextures(1, &other_tex);
+    glBindTexture(GL_TEXTURE_2D, other_tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 4, 4);
+    other = fbo_for();
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, other_tex, 0);
+
+    for (int t = 0; t < 2; t++)
+    {
+        GLuint tex, fb, rfb;
+
+        glGenTextures(1, &tex);
+        glBindTexture(targets[t], tex);
+        if (t == 0)
+            glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA8, 4, 4, 3);
+        else
+            glTexStorage2D(GL_TEXTURE_CUBE_MAP, 1, GL_RGBA8, 4, 4);
+        // layer i holds green i * 40
+        for (int l = 0; l < layers[t]; l++)
+        {
+            GLubyte c[4] = { 0, (GLubyte)(l * 40), 0, 255 };
+
+            glClearTexSubImage(tex, 0, 0, 0, l, 4, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, c);
+        }
+
+        fb = fbo_for();
+        glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, tex, 0);
+        CHECK_EQ_UINT(glCheckFramebufferStatus(GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+
+        // three passes that write nothing, each ended by a draw elsewhere
+        glUseProgram(plain);
+        glViewport(0, 0, 4, 4);
+        for (int pass = 0; pass < 3; pass++)
+        {
+            glBindFramebuffer(GL_FRAMEBUFFER, fb);
+            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glBindFramebuffer(GL_FRAMEBUFFER, other);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+        // one pass that writes layer 1 only
+        glBindFramebuffer(GL_FRAMEBUFFER, fb);
+        glUseProgram(layer1);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindFramebuffer(GL_FRAMEBUFFER, other);
+        glUseProgram(plain);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glFinish();
+
+        rfb = fbo_for();
+        for (int l = 0; l < layers[t]; l++)
+        {
+            GLubyte px[4] = { 0 };
+
+            glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, tex, 0, l);
+            glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            if (l == 1)
+                CHECK_MSG(px[0] == 255 && px[1] == 0, "%s layer 1 is %u,%u,%u, want the red drawn into it",
+                          t ? "cube" : "array", px[0], px[1], px[2]);
+            else
+                CHECK_MSG(px[0] == 0 && abs(px[1] - l * 40) <= 1, "%s layer %d is %u,%u,%u, want green %d",
+                          t ? "cube" : "array", l, px[0], px[1], px[2], l * 40);
+        }
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fb);
+        glDeleteFramebuffers(1, &rfb);
+        glDeleteTextures(1, &tex);
+    }
+
+    glUseProgram(0);
+    glDeleteProgram(plain);
+    glDeleteProgram(layer1);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteFramebuffers(1, &other);
+    glDeleteTextures(1, &other_tex);
+}

@@ -62,6 +62,7 @@ enum {
                                     // 1.31/1.30/1.30/1.29 ms, sum 1.31/1.93/2.81/5.17 ms)
     MGL_STAT_FRAMES_UPSCALED,       // frames shown through MetalFX's spatial scaler (MGL_RENDER_SCALE)
     MGL_STAT_UPSCALERS_MADE,        // MetalFX spatial scalers made, or tried and failed: one per change of size or format (MGL_RENDER_SCALE)
+    MGL_STAT_INVALIDATED_LOADS,     // render-pass attachments not loaded because glInvalidate*Framebuffer named them
 
     // test-only switches, for MGLset
     MGL_TEST_POISON_TEX_PARAMS,     // nonzero: the texture parameters a stage is sent are followed by 0xFF bytes

@@ -129,6 +129,11 @@ static_assert(_TEXTURE_BUFFER == _TEXTURE_BUFFER_TARGET, "_TEXTURE_BUFFER != _TE
 // glInvalidateFramebuffer's attachments: colour i is bit i
 #define MGL_INVALIDATE_DEPTH        0x10000
 #define MGL_INVALIDATE_STENCIL      0x20000
+// the default framebuffer's colour buffers (GL 4.6 17.4.4): COLOR is BACK_LEFT
+// double-buffered and FRONT_LEFT single-buffered, which the backend resolves
+#define MGL_INVALIDATE_FRONT        0x40000
+#define MGL_INVALIDATE_BACK         0x80000
+#define MGL_INVALIDATE_COLOR        0x100000
 
 // GL_EXT_mesh_shader, newer than glcorearb.h
 #ifndef GL_EXT_mesh_shader
@@ -546,6 +551,8 @@ typedef struct Sampler_t {
 
 typedef struct Texture_t {
     GLuint dirty_bits;
+    // mglNoteBind() at its last bind (see there)
+    GLuint64 bound_at;
     // the renderer's texture bind pass that last made this texture real
     uint32_t bound_pass;
     GLuint dirty_on_gpu;
@@ -874,6 +881,7 @@ GLenum mglReadColorInternalFormat(GLMContext ctx);
 bool  mglDrawFramebufferComplete(GLMContext ctx);
 bool  mglConditionalRenderSkips(GLMContext ctx);
 void  mglAddStatistic(GLMContext ctx, GLenum target, GLuint64 n);
+
 bool  mglStatisticActive(GLMContext ctx, GLenum target);
 bool  mglAnyStatisticActive(GLMContext ctx);
 void  mglCountDrawStatistics(GLMContext ctx, GLuint64 vertices, GLuint64 primitives, GLsizei instances);
@@ -1662,6 +1670,8 @@ typedef struct TransformFeedback_t {
 
 typedef struct Renderbuffer_t {
     GLuint dirty_bits;
+    // mglNoteBind() at its last bind
+    GLuint64 bound_at;
     GLuint  name;
     GLboolean is_draw_buffer;
     Texture *tex;
@@ -1686,6 +1696,8 @@ typedef struct FBOAttachment_t {
 
 typedef struct Framebuffer_t {
     GLuint dirty_bits;
+    // mglNoteBind() at its last bind
+    GLuint64 bound_at;
     GLuint  name;
     GLbitfield color_attachment_bitfield;
     // GL keeps the draw buffer per framebuffer, so each one remembers its own
@@ -2024,6 +2036,8 @@ typedef struct MGLShareGroup_t {
     pthread_mutex_t lock;
     GLMContext *contexts;
     GLuint context_count;
+    // has had two contexts at once: binds stamp objects from then on (mglNoteBind)
+    bool has_had_company;
     // buffers with a busy record: draws skip the range bookkeeping when 0
     GLuint busy_buffers;
 
@@ -2139,7 +2153,8 @@ struct GLMMetalFuncs {
     // remakes the Metal texture now, keeping what the GPU wrote into the levels
     // the CPU copy has nothing newer for
     bool (*mtlRefreshTexture)(GLMContext glm_ctx, Texture *tex);
-    void (*mtlInvalidateAttachments)(GLMContext glm_ctx, Framebuffer *fbo, GLuint mask);
+    // the pixels x, y, w, h of the attachments in mask need not be kept (GL 4.6 17.4.4)
+    void (*mtlInvalidateAttachments)(GLMContext glm_ctx, Framebuffer *fbo, GLuint mask, GLint x, GLint y, GLsizei w, GLsizei h);
     // CGL's kCGLCPSurfaceOpacity: false for a surface the application made non-opaque
     void (*mtlSetSurfaceOpaque)(GLMContext glm_ctx, bool opaque);
     bool (*mtlClearTexRegion)(GLMContext glm_ctx, Texture *tex, GLuint face, GLuint level, size_t x, size_t y, size_t z, size_t w, size_t h, size_t d, const void *texel);
@@ -2323,10 +2338,34 @@ typedef struct GLMContextRec_t {
         GLuint gpu_union_ns;        // low 32 bits, filled in by MGLget from the renderer
         GLuint frames_upscaled;
         GLuint upscalers_made;
+        GLuint invalidated_loads;
     } stats;
+
 
     void (* error_func)(GLMContext ctx, const char *func, GLenum type);
 } GLMContextRec;
+
+// GL 4.6 5.3.3 rule 4: binding an object, or a framebuffer it is attached to
+// (5.3.2: re-binding a container re-attaches what it holds), makes what
+// another context of the share group changed in it visible. Such a bind
+// stamps the object from one clock for the whole process, so stamps compare
+// across the contexts that share a texture; a waiting invalidation spares an
+// attachment stamped after it was made. Only in a share group that has had a
+// second context: before that there is no other context's change to show, so
+// a context on its own keeps its invalidations whatever it binds. A test and
+// a store per bind call, nothing per draw.
+extern GLuint64 mgl_bind_clock;
+
+static inline GLuint64 mglBindClockNow(void)
+{
+    return __atomic_load_n(&mgl_bind_clock, __ATOMIC_RELAXED);
+}
+
+static inline void mglNoteBind(GLMContext ctx, GLuint64 *bound_at)
+{
+    if (ctx->state.share && __atomic_load_n(&ctx->state.share->has_had_company, __ATOMIC_RELAXED))
+        *bound_at = __atomic_add_fetch(&mgl_bind_clock, 1, __ATOMIC_RELAXED);
+}
 
 
 GLMContext createGLMContext(GLenum format, GLenum type,
@@ -2405,6 +2444,7 @@ enum {
                                     // 1.31/1.30/1.30/1.29 ms, sum 1.31/1.93/2.81/5.17 ms)
     MGL_STAT_FRAMES_UPSCALED,       // frames shown through MetalFX's spatial scaler (MGL_RENDER_SCALE)
     MGL_STAT_UPSCALERS_MADE,        // MetalFX spatial scalers made, or tried and failed: one per change of size or format (MGL_RENDER_SCALE)
+    MGL_STAT_INVALIDATED_LOADS,     // render-pass attachments not loaded because glInvalidate*Framebuffer named them
 
     // test-only switches, for MGLset
     MGL_TEST_POISON_TEX_PARAMS,     // nonzero: the texture parameters a stage is sent are followed by 0xFF bytes

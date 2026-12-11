@@ -1268,3 +1268,327 @@ const BenchScenario bench_swap_full_redraw_clear = {
     "swap_full_redraw starting each frame with a glClear of the window (the bound: no copy, a clear load)",
     sfr_setup, sfr_frame, sfr_verify, sfr_teardown, &SFR_MODES[SFR_CLEAR], NULL, SFR_W, SFR_H
 };
+
+/* =====================================================================
+ * post_chain_depth_attached: 8 full-screen post-processing passes, run twice
+ * a frame, at 2560x1600, each sampling the last one's colour (five taps) into the next
+ * of 8 RGBA8 targets, with the depth test off. Each target also keeps a
+ * D24S8 depth-stencil texture attached, filled once as a scene would, as
+ * engines do that reuse one FBO for a scene and its post passes, so every
+ * pass loads and stores depth and stencil it never touches. post_chain_no_depth
+ * is the same chain on targets with no depth-stencil attachment at all: the
+ * bound on what skipping those loads and stores could save. On M1 Pro the two
+ * run alike (docs/ai/design/g1-store-actions.md).
+ * ===================================================================== */
+
+#define PC_PASSES 8
+#define PC_W 2560
+#define PC_H 1600
+
+static const char *PC_VS =
+    "#version 330 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "out vec2 uv;\n"
+    "void main() { uv = pos * 0.5 + 0.5; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+
+static const char *PC_FS =
+    "#version 330 core\n"
+    "uniform sampler2D src;\n"
+    "uniform vec2 texel;\n"
+    "in vec2 uv;\n"
+    "out vec4 o;\n"
+    "void main() {\n"
+    "    vec4 c = texture(src, uv) + texture(src, uv + vec2(texel.x, 0.0)) + texture(src, uv - vec2(texel.x, 0.0))\n"
+    "           + texture(src, uv + vec2(0.0, texel.y)) + texture(src, uv - vec2(0.0, texel.y));\n"
+    "    o = c * 0.2;\n"
+    "}\n";
+
+// Fills depth with a per-pixel hash and stencil with 1, as a scene would
+// leave them, so the depth-stencil images hold content framebuffer compression
+// cannot shrink to nothing
+static const char *PC_FS_SEED =
+    "#version 330 core\n"
+    "in vec2 uv;\n"
+    "out vec4 o;\n"
+    "void main() {\n"
+    "    gl_FragDepth = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);\n"
+    "    o = vec4(0.0, 0.0, 0.0, 1.0);\n"
+    "}\n";
+
+typedef struct {
+    GLuint fbo[PC_PASSES], color[PC_PASSES], ds[PC_PASSES];
+    GLuint src, prog, vao, vbo;
+} PostChain;
+
+static void *pc_setup(const void *param)
+{
+    PostChain *s = calloc(1, sizeof *s);
+    int with_depth = param != NULL;
+    static const unsigned char grey[4] = { 96, 160, 64, 255 };
+
+    for (int i = 0; i < PC_PASSES; i++)
+    {
+        glGenTextures(1, &s->color[i]);
+        glBindTexture(GL_TEXTURE_2D, s->color[i]);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, PC_W, PC_H);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glGenFramebuffers(1, &s->fbo[i]);
+        glBindFramebuffer(GL_FRAMEBUFFER, s->fbo[i]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->color[i], 0);
+        if (with_depth)
+        {
+            glGenTextures(1, &s->ds[i]);
+            glBindTexture(GL_TEXTURE_2D, s->ds[i]);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH24_STENCIL8, PC_W, PC_H);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, s->ds[i], 0);
+        }
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        {
+            bench_fail("post chain target %d incomplete", i);
+            free(s);
+            return NULL;
+        }
+        glClearColor(0, 0, 0, 1);
+        glClearDepth(1.0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    }
+
+    s->src = bench_solid_texture(64, grey);
+    if (!(s->prog = bench_program(PC_VS, PC_FS, "post chain")))
+    {
+        free(s);
+        return NULL;
+    }
+    s->vao = mgl_fullscreen_quad(&s->vbo);
+
+    if (with_depth)
+    {
+        // the scene would have filled them once
+        GLuint seed = bench_program(PC_VS, PC_FS_SEED, "post chain seed");
+
+        if (!seed)
+        {
+            free(s);
+            return NULL;
+        }
+        glUseProgram(seed);
+        glBindVertexArray(s->vao);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_ALWAYS);
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(GL_ALWAYS, 1, 0xFF);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+        for (int i = 0; i < PC_PASSES; i++)
+        {
+            glBindFramebuffer(GL_FRAMEBUFFER, s->fbo[i]);
+            glViewport(0, 0, PC_W, PC_H);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        }
+        glDepthFunc(GL_LESS);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+        glUseProgram(0);
+        glDeleteProgram(seed);
+    }
+    glUseProgram(s->prog);
+    glUniform1i(glGetUniformLocation(s->prog, "src"), 0);
+    glUniform2f(glGetUniformLocation(s->prog, "texel"), 1.0f / PC_W, 1.0f / PC_H);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glFinish();
+    return s;
+}
+
+static void pc_frame(void *st, int frame)
+{
+    PostChain *s = st;
+
+    (void)frame;
+    glUseProgram(s->prog);
+    glBindVertexArray(s->vao);
+    glActiveTexture(GL_TEXTURE0);
+    // the chain twice: enough GPU work (about 4.7 ms) for gpu_ms to be steady
+    for (int round = 0; round < 2; round++)
+        for (int i = 0; i < PC_PASSES; i++)
+        {
+            glBindFramebuffer(GL_FRAMEBUFFER, s->fbo[i]);
+            glViewport(0, 0, PC_W, PC_H);
+            glBindTexture(GL_TEXTURE_2D, i ? s->color[i - 1] : s->src);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+static int pc_verify(void *st, char *msg, size_t n)
+{
+    PostChain *s = st;
+    static const unsigned char grey[4] = { 96, 160, 64, 255 };
+    unsigned char got[4];
+
+    glFinish();
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, s->fbo[PC_PASSES - 1]);
+    glReadPixels(PC_W / 2, PC_H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    if (!bench_near(got, grey, 2))
+    {
+        snprintf(msg, n, "the last pass's centre is %d,%d,%d,%d, expected 96,160,64,255",
+                 got[0], got[1], got[2], got[3]);
+        return 0;
+    }
+    return 1;
+}
+
+static void pc_teardown(void *st)
+{
+    free(st);
+}
+
+const BenchScenario bench_post_chain_depth_attached = {
+    "post_chain_depth_attached",
+    "2x8 full-screen 5-tap post passes at 2560x1600 on RGBA8 targets that keep a D24S8 attachment, depth test off",
+    pc_setup, pc_frame, pc_verify, pc_teardown, (const void *)1
+};
+
+const BenchScenario bench_post_chain_no_depth = {
+    "post_chain_no_depth",
+    "post_chain_depth_attached on targets with no depth-stencil attachment: the bound on its gain",
+    pc_setup, pc_frame, pc_verify, pc_teardown, NULL
+};
+
+/* =====================================================================
+ * invalidate_depth_then_switch: a 2560x1600 RGBA8 + D24S8 target is cleared
+ * and drawn with three depth-tested full-screen layers, then its depth and
+ * stencil are invalidated while its pass is open, as GL programs do before
+ * moving on, and a full-screen pass into a second target samples its colour.
+ * Measured what a DontCare store of an invalidated depth-stencil saves:
+ * nothing beyond noise on M1 Pro (docs/ai/design/g1-store-actions.md).
+ * ===================================================================== */
+
+static const char *IDS_VS =
+    "#version 330 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "uniform float z;\n"
+    "out vec2 uv;\n"
+    "void main() { uv = pos * 0.5 + 0.5; gl_Position = vec4(pos, z, 1.0); }\n";
+
+static const char *IDS_FS_COLOUR =
+    "#version 330 core\n"
+    "uniform vec4 c;\n"
+    "in vec2 uv;\n"
+    "out vec4 o;\n"
+    "void main() { o = c * (0.75 + 0.25 * sin(uv.x * 40.0) * sin(uv.y * 25.0)); }\n";
+
+typedef struct {
+    GLuint fbo[2], color[2], ds;
+    GLuint scene, post, vao, vbo;
+    GLint z, c;
+} InvalidateDepth;
+
+static void *ids_setup(const void *param)
+{
+    InvalidateDepth *s = calloc(1, sizeof *s);
+
+    (void)param;
+    for (int i = 0; i < 2; i++)
+    {
+        glGenTextures(1, &s->color[i]);
+        glBindTexture(GL_TEXTURE_2D, s->color[i]);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, PC_W, PC_H);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glGenFramebuffers(1, &s->fbo[i]);
+        glBindFramebuffer(GL_FRAMEBUFFER, s->fbo[i]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->color[i], 0);
+        if (i == 0)
+        {
+            glGenTextures(1, &s->ds);
+            glBindTexture(GL_TEXTURE_2D, s->ds);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH24_STENCIL8, PC_W, PC_H);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, s->ds, 0);
+        }
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        {
+            bench_fail("invalidate target %d incomplete", i);
+            free(s);
+            return NULL;
+        }
+    }
+
+    if (!(s->scene = bench_program(IDS_VS, IDS_FS_COLOUR, "invalidate scene")) ||
+        !(s->post = bench_program(PC_VS, PC_FS, "invalidate post")))
+    {
+        free(s);
+        return NULL;
+    }
+    s->z = glGetUniformLocation(s->scene, "z");
+    s->c = glGetUniformLocation(s->scene, "c");
+    s->vao = mgl_fullscreen_quad(&s->vbo);
+    glUseProgram(s->post);
+    glUniform1i(glGetUniformLocation(s->post, "src"), 0);
+    glUniform2f(glGetUniformLocation(s->post, "texel"), 1.0f / PC_W, 1.0f / PC_H);
+    glFinish();
+    return s;
+}
+
+static void ids_once(InvalidateDepth *s)
+{
+    static const GLenum ds = GL_DEPTH_STENCIL_ATTACHMENT;
+
+    glBindVertexArray(s->vao);
+    glBindFramebuffer(GL_FRAMEBUFFER, s->fbo[0]);
+    glViewport(0, 0, PC_W, PC_H);
+    glClearColor(0, 0, 0, 1);
+    glClearDepth(1.0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glUseProgram(s->scene);
+    for (int layer = 0; layer < 3; layer++)
+    {
+        glUniform1f(s->z, 0.5f - 0.4f * (float)layer);
+        glUniform4f(s->c, layer == 2 ? 0.2f : 0.9f, layer == 1 ? 0.9f : 0.3f, 0.6f, 1.0f);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    glDisable(GL_DEPTH_TEST);
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &ds);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, s->fbo[1]);
+    glUseProgram(s->post);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, s->color[0]);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+// ten times a frame: enough GPU work (about 5 ms) for gpu_ms to be steady
+static void ids_frame(void *st, int frame)
+{
+    (void)frame;
+    for (int i = 0; i < 10; i++)
+        ids_once(st);
+}
+
+static int ids_verify(void *st, char *msg, size_t n)
+{
+    InvalidateDepth *s = st;
+    unsigned char got[4];
+
+    glFinish();
+    // the nearest layer (blue-ish 0.2, 0.3, 0.6 scaled) won everywhere
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, s->fbo[1]);
+    glReadPixels(PC_W / 2, PC_H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    if (got[2] <= got[0] || got[2] <= got[1])
+    {
+        snprintf(msg, n, "the post pass's centre is %d,%d,%d,%d, expected the nearest (blue) layer",
+                 got[0], got[1], got[2], got[3]);
+        return 0;
+    }
+    return 1;
+}
+
+const BenchScenario bench_invalidate_depth_then_switch = {
+    "invalidate_depth_then_switch",
+    "10x (2560x1600 RGBA8+D24S8: clear, 3 depth-tested full-screen layers, invalidate depth-stencil, a post pass elsewhere)",
+    ids_setup, ids_frame, ids_verify, pc_teardown, NULL
+};

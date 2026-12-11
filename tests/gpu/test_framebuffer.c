@@ -4852,3 +4852,861 @@ GPU_TEST(framebuffer, an_invalidate_before_a_swap_does_not_reach_the_next_frame)
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
     window_teardown(prog, vao, vbo);
 }
+
+/* ---------- invalidation and the next pass's load ---------- */
+
+// glInvalidateFramebuffer and its sub and named forms (GL 4.6 17.4.4) let the
+// next pass on the framebuffer skip loading what they named whole
+// (MGL_STAT_INVALIDATED_LOADS counts it). The danger is skipping the load of
+// contents something wrote after the invalidation. Those tests run in a child
+// under Metal's load-action validation, which fills an attachment loaded
+// DontCare with fuchsia: a wrong skip shows on every run, not only when the
+// tile memory happens to hold something else.
+
+static const char *const kLoadPoisonEnv[] = {
+    "MTL_DEBUG_LAYER=1", "MTL_DEBUG_LAYER_ERROR_MODE=assert", "MTL_DEBUG_LAYER_VALIDATE_LOAD_ACTIONS=1", NULL
+};
+
+static GLuint invalidatedLoads(void)
+{
+    GLuint v = 0;
+
+    MGLget(NULL, MGL_STAT_INVALIDATED_LOADS, &v);
+    return v;
+}
+
+static const char *INV_FS =
+    "#version 460 core\n"
+    "uniform vec4 c;\n"
+    "layout(location = 0) out vec4 o0;\n"
+    "layout(location = 1) out vec4 o1;\n"
+    "void main() { o0 = c; o1 = c; }\n";
+
+// Two colour textures and a depth-stencil texture on fbo, drawn through two
+// draw buffers, each holding a known value with no clear waiting: colour
+// blue, depth 0.5, stencil 5. other is a framebuffer to switch to.
+typedef struct {
+    GLuint fbo, other, tex[3], other_tex;
+    GLuint prog, vao, vbo;
+    GLint c, z;
+} InvKit;
+
+static void invKitTouch(const InvKit *k);
+static void invKitLeave(const InvKit *k);
+
+static void invKitSeed(InvKit *k)
+{
+    GLubyte px[4];
+
+    glBindFramebuffer(GL_FRAMEBUFFER, k->fbo);
+    glViewport(0, 0, FW, FH);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDepthMask(GL_TRUE);
+    glStencilMask(0xFF);
+    glClearColor(0, 0, 1, 1);
+    glClearDepth(0.5);
+    glClearStencil(5);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    // the clear's pass runs and ends here
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glClearColor(0, 0, 0, 0);
+    glClearDepth(1.0);
+    glClearStencil(0);
+}
+
+static int invKitMake(InvKit *k)
+{
+    char log[1024];
+    static const GLenum bufs[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+
+    memset(k, 0, sizeof *k);
+    k->prog = mgl_build_program(CLEAR_VS, INV_FS, log, sizeof log);
+    if (!k->prog)
+        return 0;
+    k->vao = mgl_fullscreen_quad(&k->vbo);
+    k->c = glGetUniformLocation(k->prog, "c");
+    k->z = glGetUniformLocation(k->prog, "z");
+
+    glGenTextures(3, k->tex);
+    for (int i = 0; i < 3; i++)
+    {
+        glBindTexture(GL_TEXTURE_2D, k->tex[i]);
+        glTexStorage2D(GL_TEXTURE_2D, 1, i < 2 ? GL_RGBA8 : GL_DEPTH24_STENCIL8, FW, FH);
+    }
+    glGenFramebuffers(1, &k->fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, k->fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, k->tex[0], 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, k->tex[1], 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, k->tex[2], 0);
+    glDrawBuffers(2, bufs);
+
+    k->other = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &k->other_tex);
+
+    glUseProgram(k->prog);
+    glBindVertexArray(k->vao);
+    invKitSeed(k);
+    // a draw takes up the new attachments (an invalidation is ignored until
+    // one has), and the pass ends
+    invKitTouch(k);
+    invKitLeave(k);
+    glFinish();
+    return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+}
+
+static void invKitFree(InvKit *k)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glUseProgram(0);
+    glDeleteProgram(k->prog);
+    glDeleteVertexArrays(1, &k->vao);
+    glDeleteBuffers(1, &k->vbo);
+    glDeleteFramebuffers(1, &k->fbo);
+    glDeleteFramebuffers(1, &k->other);
+    glDeleteTextures(3, k->tex);
+    glDeleteTextures(1, &k->other_tex);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+}
+
+// a draw of colour (r,g,b) into both draw buffers of the bound framebuffer,
+// over its left half or all of it
+static void invKitDraw(const InvKit *k, float r, float g, float b, bool left_half)
+{
+    glUseProgram(k->prog);
+    glBindVertexArray(k->vao);
+    glViewport(0, 0, left_half ? FW / 2 : FW, FH);
+    glUniform4f(k->c, r, g, b, 1);
+    glUniform1f(k->z, 0);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glViewport(0, 0, FW, FH);
+}
+
+// a pass on k->fbo that loads every attachment and writes none. It binds
+// k->fbo only if it has to: in a share group that has had a second context, a
+// bind after an invalidation spares what it re-attaches (5.3.2, 5.3.3 rule 4)
+static void invKitTouch(const InvKit *k)
+{
+    GLint draw = 0, read = 0;
+
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    if ((GLuint)draw != k->fbo || (GLuint)read != k->fbo)
+        glBindFramebuffer(GL_FRAMEBUFFER, k->fbo);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    invKitDraw(k, 0, 0, 0, false);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+}
+
+// a draw into other, which ends any pass on k->fbo; k->fbo is bound again after
+static void invKitLeave(const InvKit *k)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, k->other);
+    invKitDraw(k, 1, 1, 1, false);
+    glBindFramebuffer(GL_FRAMEBUFFER, k->fbo);
+}
+
+static void invKitColour(const InvKit *k, int att, int x, GLubyte out[4])
+{
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, k->fbo);
+    glReadBuffer(GL_COLOR_ATTACHMENT0 + att);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(x, FH / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+}
+
+#define INV_COLOUR(k, att, x, r, g, b, what) do { GLubyte _c[4]; invKitColour(k, att, x, _c); \
+    CHECK_MSG(NEAR8(_c, r, g, b), "%s: colour attachment %d at x %d is %d,%d,%d, want %d,%d,%d", what, att, x, \
+              _c[0], _c[1], _c[2], r, g, b); } while (0)
+
+// The child's load-action validation is in effect: colour attachment 1,
+// invalidated and then loaded, reads the fill. Without this a test could pass
+// on a wrong DontCare load whenever the tile memory held the old colour.
+// Leaves k as invKitMake made it.
+static void invKitExpectFill(InvKit *k)
+{
+    static const GLenum colour1 = GL_COLOR_ATTACHMENT1;
+
+    glFinish();
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &colour1);
+    invKitTouch(k);
+    invKitLeave(k);
+    INV_COLOUR(k, 1, FW / 2, 255, 0, 255, "an invalidated attachment loaded under load-action validation");
+    invKitSeed(k);
+    invKitTouch(k);
+    invKitLeave(k);
+    glFinish();
+}
+
+// With no pass open, the next pass on the framebuffer does not load what the
+// invalidation named, and only that pass: one on another framebuffer first,
+// or the pass after, loads it.
+GPU_TEST(invalidation, the_next_pass_does_not_load_what_was_invalidated)
+{
+    InvKit k;
+    static const GLenum ds = GL_DEPTH_STENCIL_ATTACHMENT, colour1 = GL_COLOR_ATTACHMENT1;
+    GLuint before;
+
+    if (!invKitMake(&k)) { CHECK(0); return; }
+
+    glFinish();
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &ds);
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &colour1);
+    before = invalidatedLoads();
+    invKitTouch(&k);
+    CHECK_MSG(invalidatedLoads() - before == 3, "the next pass skipped %u loads, want 3 (colour 1, depth, stencil)",
+              invalidatedLoads() - before);
+
+    before = invalidatedLoads();
+    invKitLeave(&k);
+    invKitTouch(&k);
+    CHECK_MSG(invalidatedLoads() == before, "the pass after skipped %u loads, want none", invalidatedLoads() - before);
+
+    invKitLeave(&k);
+    glFinish();
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &ds);
+    invKitLeave(&k);
+    before = invalidatedLoads();
+    invKitTouch(&k);
+    CHECK_MSG(invalidatedLoads() == before, "after a pass on another framebuffer %u loads were skipped, want none",
+              invalidatedLoads() - before);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    invKitFree(&k);
+}
+
+// glDrawBuffers can put attachment n in another draw buffer than n. The
+// invalidation names attachments: with the draw buffers swapped,
+// invalidating colour attachment 1 must keep attachment 0, which the old
+// code skipped the load of because it sits in draw buffer 1.
+GPU_TEST(invalidation, an_invalidation_names_attachments_not_draw_buffers)
+{
+    InvKit k;
+    static const GLenum swapped[2] = { GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT0 };
+    static const GLenum colour1 = GL_COLOR_ATTACHMENT1;
+
+    if (!mgl_run_in_child("invalidation.an_invalidation_names_attachments_not_draw_buffers", kLoadPoisonEnv))
+        return;
+    if (!invKitMake(&k)) { CHECK(0); return; }
+
+    glDrawBuffers(2, swapped);
+    // a pass with the new draw buffers, ended, before the invalidation
+    invKitTouch(&k);
+    glFinish();
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &colour1);
+    invKitTouch(&k);
+    invKitLeave(&k);
+
+    INV_COLOUR(&k, 0, FW / 2, 0, 0, 255, "the attachment not invalidated");
+    INV_COLOUR(&k, 1, FW / 2, 255, 0, 255, "the invalidated attachment, loaded DontCare under validation");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    invKitFree(&k);
+}
+
+// An invalidation waiting for the next pass is dropped when MGL's own pass
+// writes the attachment first: here a drawn (scaled, linear) blit into it.
+// The next pass loads it and blends over it.
+GPU_TEST(invalidation, a_blit_after_an_invalidation_is_loaded_by_the_next_pass)
+{
+    InvKit k;
+    static const GLenum colour0 = GL_COLOR_ATTACHMENT0;
+
+    if (!mgl_run_in_child("invalidation.a_blit_after_an_invalidation_is_loaded_by_the_next_pass", kLoadPoisonEnv))
+        return;
+    if (!invKitMake(&k)) { CHECK(0); return; }
+    invKitExpectFill(&k);
+
+    // other holds green, half the size of what the blit writes
+    glBindFramebuffer(GL_FRAMEBUFFER, k.other);
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glClearColor(0, 0, 0, 0);
+    glFinish();
+
+    glBindFramebuffer(GL_FRAMEBUFFER, k.fbo);
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &colour0);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, k.other);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, k.fbo);
+    glBlitFramebuffer(0, 0, FW / 2, FH / 2, 0, 0, FW, FH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    glBindFramebuffer(GL_FRAMEBUFFER, k.fbo);
+
+    // adds red over what the blit left
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+    glColorMaski(1, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    invKitDraw(&k, 1, 0, 0, false);
+    glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glDisable(GL_BLEND);
+    invKitLeave(&k);
+
+    INV_COLOUR(&k, 0, FW / 2, 255, 255, 0, "blended over a blit made after an invalidation");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    invKitFree(&k);
+}
+
+// A copy or an upload into an attachment after its invalidation is loaded by
+// the next pass. A guard: the copy's blit encoder and the upload have dropped
+// a waiting invalidation since before this test.
+GPU_TEST(invalidation, a_copy_or_upload_after_an_invalidation_is_loaded_by_the_next_pass)
+{
+    InvKit k;
+    static const GLenum colour0 = GL_COLOR_ATTACHMENT0;
+    GLubyte red[FW * FH * 4];
+    GLuint src;
+
+    if (!mgl_run_in_child("invalidation.a_copy_or_upload_after_an_invalidation_is_loaded_by_the_next_pass",
+                          kLoadPoisonEnv))
+        return;
+    if (!invKitMake(&k)) { CHECK(0); return; }
+    invKitExpectFill(&k);
+    for (int i = 0; i < FW * FH; i++)
+        red[i * 4] = 255, red[i * 4 + 1] = 0, red[i * 4 + 2] = 0, red[i * 4 + 3] = 255;
+    glGenTextures(1, &src);
+    glBindTexture(GL_TEXTURE_2D, src);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, FW, FH);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, FW, FH, GL_RGBA, GL_UNSIGNED_BYTE, red);
+
+    for (int how = 0; how < 2; how++)
+    {
+        invKitSeed(&k);
+        invKitLeave(&k);
+        glFinish();
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &colour0);
+        if (how == 0)
+            glCopyImageSubData(src, GL_TEXTURE_2D, 0, 0, 0, 0, k.tex[0], GL_TEXTURE_2D, 0, 0, 0, 0, FW, FH, 1);
+        else
+        {
+            glBindTexture(GL_TEXTURE_2D, k.tex[0]);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, FW, FH, GL_RGBA, GL_UNSIGNED_BYTE, red);
+        }
+        invKitTouch(&k);
+        invKitLeave(&k);
+        INV_COLOUR(&k, 0, FW / 2, 255, 0, 0, how ? "uploaded after an invalidation" : "copied after an invalidation");
+    }
+    glDeleteTextures(1, &src);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    invKitFree(&k);
+}
+
+// Which pass is open is a matter of the encoder, not of the bindings. With a
+// pass open on fbo and another framebuffer bound for drawing, fbo is
+// invalidated through the read binding, or by name; fbo is bound again and
+// drawn red. The old code took the open pass for some other framebuffer's,
+// left the invalidation waiting, and the red joined the open pass, so the
+// next pass on fbo did not load it.
+GPU_TEST(invalidation, an_invalidation_by_the_read_binding_or_by_name_spares_later_draws)
+{
+    InvKit k;
+    static const GLenum colour0 = GL_COLOR_ATTACHMENT0;
+
+    if (!mgl_run_in_child("invalidation.an_invalidation_by_the_read_binding_or_by_name_spares_later_draws",
+                          kLoadPoisonEnv))
+        return;
+    if (!invKitMake(&k)) { CHECK(0); return; }
+    invKitExpectFill(&k);
+
+    for (int how = 0; how < 2; how++)
+    {
+        invKitSeed(&k);
+        invKitDraw(&k, 0, 1, 0, false);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, k.other);
+        if (how == 0)
+        {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, k.fbo);
+            glInvalidateFramebuffer(GL_READ_FRAMEBUFFER, 1, &colour0);
+        }
+        else
+            glInvalidateNamedFramebufferData(k.fbo, 1, &colour0);
+        glBindFramebuffer(GL_FRAMEBUFFER, k.fbo);
+        invKitDraw(&k, 1, 0, 0, false);
+        glFinish();
+        invKitTouch(&k);
+        invKitLeave(&k);
+        INV_COLOUR(&k, 0, FW / 2, 255, 0, 0, how ? "drawn after an invalidation by name" :
+                                                   "drawn after an invalidation through the read binding");
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    invKitFree(&k);
+}
+
+// An invalidation of the framebuffer the open pass is on, still bound, is
+// ignored: draws after it go on in that pass (no new pass, no load skipped),
+// and the next pass loads what they wrote. The old code ignored it too; this
+// fails if the pass is ended and the invalidation left for the next one.
+GPU_TEST(invalidation, an_invalidation_of_the_pass_still_drawn_into_is_ignored)
+{
+    InvKit k;
+    static const GLenum colour0 = GL_COLOR_ATTACHMENT0;
+    GLuint loads, passes, now = 0;
+
+    if (!mgl_run_in_child("invalidation.an_invalidation_of_the_pass_still_drawn_into_is_ignored", kLoadPoisonEnv))
+        return;
+    if (!invKitMake(&k)) { CHECK(0); return; }
+    invKitExpectFill(&k);
+
+    invKitDraw(&k, 0, 1, 0, false);
+    loads = invalidatedLoads();
+    MGLget(NULL, MGL_STAT_RENDER_PASSES, &passes);
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &colour0);
+    invKitDraw(&k, 1, 0, 0, true);
+    MGLget(NULL, MGL_STAT_RENDER_PASSES, &now);
+    CHECK_MSG(now == passes, "the draw after the invalidation took %u new passes, want none", now - passes);
+    glFinish();
+    invKitTouch(&k);
+    invKitLeave(&k);
+
+    CHECK_MSG(invalidatedLoads() == loads, "%u loads skipped, want none", invalidatedLoads() - loads);
+    INV_COLOUR(&k, 0, FW / 4, 255, 0, 0, "drawn after an invalidation in the same pass");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    invKitFree(&k);
+}
+
+// The same texture attached to two framebuffers. With a pass open on the
+// other one, fbo is invalidated by name, and the other one's pass draws the
+// texture red. The invalidation is ignored, so the next pass on fbo loads the
+// red; the old code left it waiting and that pass discarded it.
+GPU_TEST(invalidation, an_invalidation_during_another_framebuffers_pass_spares_its_draws)
+{
+    InvKit k;
+    static const GLenum colour0 = GL_COLOR_ATTACHMENT0;
+    GLuint alias;
+
+    if (!mgl_run_in_child("invalidation.an_invalidation_during_another_framebuffers_pass_spares_its_draws",
+                          kLoadPoisonEnv))
+        return;
+    if (!invKitMake(&k)) { CHECK(0); return; }
+    invKitExpectFill(&k);
+
+    glGenFramebuffers(1, &alias);
+    glBindFramebuffer(GL_FRAMEBUFFER, alias);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, k.tex[0], 0);
+    invKitDraw(&k, 0, 1, 0, false);
+    glInvalidateNamedFramebufferData(k.fbo, 1, &colour0);
+    invKitDraw(&k, 1, 0, 0, false);
+    invKitTouch(&k);
+    invKitLeave(&k);
+
+    INV_COLOUR(&k, 0, FW / 2, 255, 0, 0, "drawn through another framebuffer after an invalidation");
+    glDeleteFramebuffers(1, &alias);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    invKitFree(&k);
+}
+
+// An invalidation names the images attached when it is made. Another texture
+// attached in their place before the next pass is loaded as usual.
+GPU_TEST(invalidation, an_image_attached_after_an_invalidation_is_loaded)
+{
+    InvKit k;
+    static const GLenum colour0 = GL_COLOR_ATTACHMENT0;
+    static const GLubyte red[4] = { 255, 0, 0, 255 };
+    GLuint t2;
+
+    if (!mgl_run_in_child("invalidation.an_image_attached_after_an_invalidation_is_loaded", kLoadPoisonEnv))
+        return;
+    if (!invKitMake(&k)) { CHECK(0); return; }
+    invKitExpectFill(&k);
+
+    glGenTextures(1, &t2);
+    glBindTexture(GL_TEXTURE_2D, t2);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, FW, FH);
+    glClearTexImage(t2, 0, GL_RGBA, GL_UNSIGNED_BYTE, red);
+    invKitLeave(&k);
+    glFinish();
+
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &colour0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t2, 0);
+    invKitTouch(&k);
+    invKitLeave(&k);
+
+    INV_COLOUR(&k, 0, FW / 2, 255, 0, 0, "a texture attached after the invalidation");
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, k.tex[0], 0);
+    glDeleteTextures(1, &t2);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    invKitFree(&k);
+}
+
+// glInvalidateSubFramebuffer and glInvalidateNamedFramebufferSubData act on
+// an attachment their area covers whole, as a whole invalidation; over part
+// of it they keep it (17.4.4 allows either). They did nothing before.
+GPU_TEST(invalidation, a_sub_invalidation_acts_only_on_what_it_covers)
+{
+    InvKit k;
+    static const GLenum depth = GL_DEPTH_ATTACHMENT;
+    GLuint skipped[4];
+
+    if (!invKitMake(&k)) { CHECK(0); return; }
+
+    for (int how = 0; how < 4; how++)
+    {
+        GLuint before;
+
+        invKitLeave(&k);
+        glFinish();
+        if (how == 0)
+            glInvalidateSubFramebuffer(GL_FRAMEBUFFER, 1, &depth, 0, 0, FW / 2, FH);
+        else if (how == 1)
+            glInvalidateSubFramebuffer(GL_FRAMEBUFFER, 1, &depth, -4, -4, FW + 8, FH + 8);
+        else if (how == 2)
+            glInvalidateNamedFramebufferSubData(k.fbo, 1, &depth, 0, 1, FW, FH);
+        else
+            glInvalidateNamedFramebufferSubData(k.fbo, 1, &depth, 0, 0, FW, FH);
+        before = invalidatedLoads();
+        invKitTouch(&k);
+        skipped[how] = invalidatedLoads() - before;
+    }
+    CHECK_MSG(skipped[0] == 0 && skipped[2] == 0, "part of the depth invalidated skipped %u and %u loads, want none",
+              skipped[0], skipped[2]);
+    CHECK_MSG(skipped[1] == 1 && skipped[3] == 1, "all the depth invalidated skipped %u and %u loads, want 1",
+              skipped[1], skipped[3]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    invKitFree(&k);
+}
+
+// As invKitExpectFill, for the window: BACK, invalidated and then loaded by a
+// pass that draws nothing, reads the fill. Leaves BACK undefined.
+static void windowExpectFill(const ClearKit *k)
+{
+    static const GLenum back = GL_BACK_LEFT;
+
+    clearKitDraw(k, 0, 0, FW, FH, 0, 0, 1, 1, 0);
+    glFinish();
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &back);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    clearKitDraw(k, 0, 0, FW, FH, 0, 0, 0, 1, 0);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glFinish();
+    CHECK_PX(FW / 2, FH / 2, 255, 0, 255, "the window's BACK invalidated and loaded under load-action validation");
+}
+
+// The window's COLOR and DEPTH (17.4.4: COLOR is BACK double-buffered): the
+// next pass on the window does not load them. They were ignored before.
+GPU_TEST(invalidation, the_windows_buffers_can_be_invalidated)
+{
+    ClearKit k;
+    static const GLenum colour = GL_COLOR, depth = GL_DEPTH, back = GL_BACK_LEFT;
+    GLint depth_bits = 0;
+    GLuint before, skipped[2];
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_DEPTH, GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE, &depth_bits);
+    mgl_drain_errors();
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+    // a window pass has depth only when something tests it
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+
+    for (int how = 0; how < 2; how++)
+    {
+        clearKitDraw(&k, 0, 0, FW, FH, 0, 1, 0, 1, 0);
+        glFinish();
+        if (how == 0)
+        {
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &colour);
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &depth);
+        }
+        else
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &back);
+        before = invalidatedLoads();
+        clearKitDraw(&k, 0, 0, FW, FH, 1, 0, 0, 1, 0);
+        skipped[how] = invalidatedLoads() - before;
+    }
+    glFinish();
+    glDisable(GL_DEPTH_TEST);
+
+    CHECK_MSG(skipped[0] == 1u + (depth_bits > 0), "the window's COLOR and DEPTH skipped %u loads, want %u",
+              skipped[0], 1u + (depth_bits > 0));
+    CHECK_MSG(skipped[1] == 1, "the window's BACK_LEFT skipped %u loads, want 1", skipped[1]);
+    CHECK_PX(FW / 2, FH / 2, 255, 0, 0, "the window drawn after an invalidation");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    clearKitFree(&k);
+}
+
+// Passes that write nothing keep every attachment, MRT included. A guard:
+// every pass stores what it loaded; it fails if a pass ever discards an
+// attachment it did not write, which Metal leaves undefined
+// (docs/ai/design/g1-store-actions.md).
+GPU_TEST(invalidation, passes_that_write_nothing_keep_every_attachment)
+{
+    InvKit k;
+    GLfloat d = -1;
+    GLubyte s = 0;
+
+    if (!invKitMake(&k)) { CHECK(0); return; }
+
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+    glDepthMask(GL_FALSE);
+    for (int pass = 0; pass < 4; pass++)
+    {
+        invKitTouch(&k);
+        glDisable(GL_DEPTH_TEST);
+        invKitLeave(&k);
+        glEnable(GL_DEPTH_TEST);
+    }
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+
+    INV_COLOUR(&k, 0, FW / 2, 0, 0, 255, "after four passes writing nothing");
+    INV_COLOUR(&k, 1, FW / 2, 0, 0, 255, "after four passes writing nothing");
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, k.fbo);
+    glReadPixels(FW / 2, FH / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &d);
+    glReadPixels(FW / 2, FH / 2, 1, 1, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, &s);
+    CHECK_MSG(d > 0.498f && d < 0.502f, "depth after four passes writing nothing is %f, want 0.5", d);
+    CHECK_MSG(s == 5, "stencil after four passes writing nothing is %u, want 5", s);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    invKitFree(&k);
+}
+
+// A window whose colour came from a blit (no pass of its own open), then
+// DEPTH alone invalidated, then a HUD drawn: the next window pass loads the
+// colour and only skips the depth. Guards the merge with the window lane,
+// whose hook makes BACK undefined and must be called only when BACK's colour
+// is named (the comment in invalidateAttachments).
+GPU_TEST(invalidation, a_window_depth_invalidation_keeps_the_colour)
+{
+    ClearKit k;
+    static const GLenum depth = GL_DEPTH;
+    GLuint scene, scene_tex, before;
+
+    if (!mgl_run_in_child("invalidation.a_window_depth_invalidation_keeps_the_colour", kLoadPoisonEnv))
+        return;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+    windowExpectFill(&k);
+
+    scene = colorFbo(GL_FRAMEBUFFER, GL_RGBA8, FW, FH, &scene_tex);
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glClearColor(0, 0, 0, 0);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, scene);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(0, 0, FW, FH, 0, 0, FW, FH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &depth);
+
+    // the HUD: a depth-tested corner
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+    before = invalidatedLoads();
+    clearKitDraw(&k, 0, 0, FW / 4, FH / 4, 1, 0, 0, 1, 0);
+    glDisable(GL_DEPTH_TEST);
+    glFinish();
+
+    CHECK_MSG(invalidatedLoads() - before <= 1, "%u loads skipped, want at most the depth's",
+              invalidatedLoads() - before);
+    CHECK_PX(FW / 2, FH / 2, 0, 255, 0, "the window's colour after DEPTH was invalidated");
+    CHECK_PX(FW / 8, FH / 8, 255, 0, 0, "the HUD");
+    glDeleteFramebuffers(1, &scene);
+    glDeleteTextures(1, &scene_tex);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    clearKitFree(&k);
+}
+
+// An invalidation of the window's BACK named the buffer before a swap. After
+// the swap BACK is another texture, into which the frame shown is restored
+// (MGL keeps BACK across a swap); the invalidation must not skip that.
+GPU_TEST(invalidation, a_window_invalidation_does_not_outlive_a_swap)
+{
+    ClearKit k;
+    static const GLenum back = GL_BACK_LEFT;
+    GLuint before;
+
+    if (!mgl_run_in_child("invalidation.a_window_invalidation_does_not_outlive_a_swap", kLoadPoisonEnv))
+        return;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (!clearKitMake(&k)) { CHECK(0); return; }
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+    windowExpectFill(&k);
+
+    clearKitDraw(&k, 0, 0, FW, FH, 1, 0, 0, 1, 0);
+    glFinish();
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &back);
+    MGLswapBuffers(NULL);
+    before = invalidatedLoads();
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    clearKitDraw(&k, 0, 0, FW, FH, 0, 0, 1, 1, 0);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glFinish();
+
+    CHECK_MSG(invalidatedLoads() == before, "%u loads skipped after the swap, want none", invalidatedLoads() - before);
+    CHECK_PX(FW / 2, FH / 2, 255, 0, 0, "BACK after a swap, restored from the frame shown");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    clearKitFree(&k);
+}
+
+extern void *CppCreateMGLRendererHeadless(void *glm_ctx);
+
+static GLMContext invKitCompany(void)
+{
+    GLMContext a = MGLgetCurrentContext();
+    GLMContext b = createGLMContextShared(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT, GL_FLOAT,
+                                          GL_STENCIL_INDEX8, GL_UNSIGNED_BYTE, a);
+
+    if (b)
+    {
+        MGLsetCurrentContext(b);
+        CppCreateMGLRendererHeadless(b);
+        MGLsetCurrentContext(a);
+    }
+
+    return b;
+}
+
+// In context b, a clear of tex to (r,g,b); returns a fence on it
+static GLsync invKitClearElsewhere(GLMContext a, GLMContext b, GLuint tex, float r, float g, float bl)
+{
+    GLuint bfb;
+    GLsync done;
+
+    MGLsetCurrentContext(b);
+    glGenFramebuffers(1, &bfb);
+    glBindFramebuffer(GL_FRAMEBUFFER, bfb);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    glViewport(0, 0, FW, FH);
+    glClearColor(r, g, bl, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    done = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFinish();
+    glDeleteFramebuffers(1, &bfb);
+    MGLsetCurrentContext(a);
+    return done;
+}
+
+// Context A invalidates a shared texture's attachment, with no pass open.
+// Context B then clears the texture; A waits on B's fence and re-attaches the
+// texture, which makes B's contents visible in A (GL 4.6 5.3.3 rule 4): by
+// binding the texture, or by binding the framebuffer it is attached to, which
+// re-attaches what that holds (5.3.2). The next pass in A loads them.
+GPU_TEST(invalidation, a_texture_bind_shows_another_contexts_writes_despite_an_invalidation)
+{
+    InvKit k;
+    static const GLenum colour0 = GL_COLOR_ATTACHMENT0;
+    static const char *const how[2] = { "binding the texture", "binding its framebuffer" };
+    GLMContext a, b;
+    GLsync done;
+
+    if (!mgl_run_in_child("invalidation.a_texture_bind_shows_another_contexts_writes_despite_an_invalidation",
+                          kLoadPoisonEnv))
+        return;
+    if (!invKitMake(&k)) { CHECK(0); return; }
+    invKitExpectFill(&k);
+
+    a = MGLgetCurrentContext();
+    b = invKitCompany();
+    CHECK(b);
+    if (!b) { invKitFree(&k); return; }
+
+    for (int mode = 0; mode < 2; mode++)
+    {
+        GLubyte c[4];
+
+        glFinish();
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &colour0);
+        done = invKitClearElsewhere(a, b, k.tex[0], mode ? 0 : 1, mode ? 1 : 0, 0);
+
+        glWaitSync(done, 0, GL_TIMEOUT_IGNORED);
+        glDeleteSync(done);
+        if (mode == 0)
+            glBindTexture(GL_TEXTURE_2D, k.tex[0]);
+        else
+            glBindFramebuffer(GL_FRAMEBUFFER, k.fbo);
+        invKitTouch(&k);
+        invKitLeave(&k);
+
+        invKitColour(&k, 0, FW / 2, c);
+        CHECK_MSG(mode ? NEAR8(c, 0, 255, 0) : NEAR8(c, 255, 0, 0),
+                  "another context's clear, after %s: %d,%d,%d", how[mode], c[0], c[1], c[2]);
+    }
+
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    invKitFree(&k);
+}
+
+// A bind of something not attached keeps a waiting invalidation, alone and in
+// a share group that has had a second context (where binds are noted); alone,
+// so does a bind of the framebuffer itself
+GPU_TEST(invalidation, a_bind_of_something_else_keeps_an_invalidation)
+{
+    InvKit k;
+    static const GLenum colour0 = GL_COLOR_ATTACHMENT0;
+    GLMContext a, b = NULL;
+
+    if (!mgl_run_in_child("invalidation.a_bind_of_something_else_keeps_an_invalidation", kLoadPoisonEnv))
+        return;
+    if (!invKitMake(&k)) { CHECK(0); return; }
+    invKitExpectFill(&k);
+    a = MGLgetCurrentContext();
+
+    for (int company = 0; company < 2; company++)
+    {
+        GLuint before;
+
+        if (company)
+        {
+            b = invKitCompany();
+            CHECK(b);
+            if (!b) break;
+        }
+
+        glFinish();
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &colour0);
+        glBindTexture(GL_TEXTURE_2D, k.other_tex);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        // alone, even a re-bind of the framebuffer keeps it: there is no
+        // other context whose changes it could show
+        if (!company)
+            glBindFramebuffer(GL_FRAMEBUFFER, k.fbo);
+        before = invalidatedLoads();
+        invKitTouch(&k);
+        CHECK_MSG(invalidatedLoads() - before == 1, "%s: %u loads skipped after an unrelated bind, want 1",
+                  company ? "with a second context in the share group" : "alone", invalidatedLoads() - before);
+        invKitLeave(&k);
+        INV_COLOUR(&k, 0, FW / 2, 255, 0, 255, "the invalidated attachment, loaded");
+        invKitSeed(&k);
+        invKitTouch(&k);
+        invKitLeave(&k);
+    }
+
+    if (b)
+        destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    invKitFree(&k);
+}
+
+// The usual frame: Y's pass still open, bind X, invalidate X, bind a
+// material, draw X. Y's pass ends at the invalidation instead of at X's first
+// draw, so no pass is added, and X's pass does not load what was named.
+GPU_TEST(invalidation, an_invalidation_after_binding_away_from_an_open_pass_acts)
+{
+    InvKit k;
+    static const GLenum names[2] = { GL_COLOR_ATTACHMENT0, GL_DEPTH_ATTACHMENT };
+    GLuint loads, passes, now;
+
+    if (!invKitMake(&k)) { CHECK(0); return; }
+
+    loads = invalidatedLoads();
+    MGLget(NULL, MGL_STAT_RENDER_PASSES, &passes);
+    glBindFramebuffer(GL_FRAMEBUFFER, k.other);
+    invKitDraw(&k, 1, 1, 1, false);
+    glBindFramebuffer(GL_FRAMEBUFFER, k.fbo);
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, names);
+    glBindTexture(GL_TEXTURE_2D, k.other_tex);
+    invKitDraw(&k, 1, 0, 0, false);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glFinish();
+    MGLget(NULL, MGL_STAT_RENDER_PASSES, &now);
+
+    CHECK_MSG(invalidatedLoads() - loads == 2, "%u loads skipped, want colour 0 and depth",
+              invalidatedLoads() - loads);
+    CHECK_MSG(now - passes == 2, "%u passes, want Y's and X's", now - passes);
+    INV_COLOUR(&k, 0, FW / 2, 255, 0, 0, "drawn after the invalidation");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    invKitFree(&k);
+}

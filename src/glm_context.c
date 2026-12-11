@@ -32,6 +32,8 @@
 #include "MGLRenderer.h"
 #include "error.h"
 #include "mgl_log.h"
+
+GLuint64 mgl_bind_clock;
 #include "mgl_es.h"
 #include "programs.h"
 #include "shaders.h"
@@ -126,6 +128,9 @@ static MGLShareGroup *joinShareGroup(GLMContext ctx, GLMContext share)
 
     // a context on its own skips the locking; from the second one on, the
     // tables can be used from several threads at once
+    if (g->context_count >= 2)
+        __atomic_store_n(&g->has_had_company, true, __ATOMIC_RELAXED);
+
     if (g->context_count == 2)
     {
         HashTable *tables[] = { &g->buffer_table, &g->texture_table, &g->shader_table,
@@ -752,6 +757,7 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
             break;
         case MGL_STAT_FRAMES_UPSCALED: *data = ctx->stats.frames_upscaled; break;
         case MGL_STAT_UPSCALERS_MADE: *data = ctx->stats.upscalers_made; break;
+        case MGL_STAT_INVALIDATED_LOADS: *data = ctx->stats.invalidated_loads; break;
 
         default:
             // MGLget is an MGL entry point, not GL, so there is no error to set

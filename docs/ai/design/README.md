@@ -22,6 +22,7 @@ The form that worked: goal and why; what depends on what; the files it touches (
 | `s9-copy-buffer-sub-data-on-the-gpu.md` | `glCopyBufferSubData` recorded as a GPU blit in command order instead of waiting for the GPU |
 | `b9-front-and-back-draws.md` | Draws under `GL_FRONT_AND_BACK` / `GL_LEFT` write both window buffers (GL 4.6 §17.4.1) |
 | `w1-window-buffers.md` | What the window costs the GPU each frame: the back buffer after a swap (`MGL_SWAP_UNDEFINED`, invalidation and whole-window blits skip the copy of the frame shown), layer opacity, and why the present copy stays |
+| `g1-store-actions.md` | Store actions decided at pass end: built, measured, removed (DontCare contents are undefined; no gain on M1 Pro); fixes to `glInvalidateFramebuffer`'s next-pass DontCare load (draw buffers vs attachments, the binding vs the open pass, MGL's own passes, new attachments; the window and the sub forms); image stores into attachments (pre-existing, unfixed) |
 
 ## What later changes superseded
 

@@ -458,6 +458,11 @@ static bool bufferShadowable(Program *p)
 @implementation MGLGsIndexList
 @end
 
+// An attachment of a GL pass, for an invalidation waiting on it: colour slot i
+// is bit i, then depth and stencil
+#define MGL_PASS_DEPTH   (1u << 8)
+#define MGL_PASS_STENCIL (1u << 9)
+
 // the most index lists kept, and the most bytes they hold between them
 #define MGL_GS_INDEX_LISTS_KEPT 32
 #define MGL_GS_INDEX_BYTES_KEPT ((NSUInteger)64 << 20)
@@ -554,8 +559,13 @@ static bool bufferShadowable(Program *p)
     NSMutableDictionary<NSData *, id<MTLBuffer>> *_clearSources;
     NSMutableDictionary<NSData *, id<MTLDepthStencilState>> *_depthStencilStates;
     // attachments glInvalidateFramebuffer said need not be loaded, for the
-    // next pass on that framebuffer if nothing writes textures first
+    // next pass on that framebuffer if nothing writes textures first; the
+    // window is NULL, so _invalidPending says whether there is one. See
+    // invalidateAttachments and docs/ai/design/g1-store-actions.md.
     Framebuffer *_invalidFbo;
+    bool _invalidPending;
+    // mglBindClockNow() when it was made: binds after it spare what they bound
+    GLuint64 _invalidSince;
     // a remade texture keeps its GPU contents; only at GL-call time, never
     // while a draw is being set up
     bool _keepContents;
@@ -8272,9 +8282,12 @@ static MTLTextureType viewTextureType(GLenum target)
 {
     ctx->stats.gpu_waits += (GLuint)waitForOtherUploads(_commandQueue);
 
-    // an upload gives the texture contents an invalidated attachment would lose
+    // An upload gives the texture contents an invalidated attachment would
+    // lose. A backstop: every upload path known drops a waiting invalidation
+    // before this (an encoder wrapper, or new attachments), and knocking it
+    // out changed nothing a review could reach.
     if (tex && (tex->dirty_bits & (DIRTY_TEXTURE_DATA | DIRTY_TEXTURE_LEVEL)))
-        _invalidFbo = NULL;
+        _invalidPending = false;
 
     // A texture with no storage is an ordinary thing to find bound to a unit
     // the shader never reads. Metal cannot make one, but saying so on every
@@ -9811,17 +9824,32 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
     _renderPassDescriptor.depthAttachment.storeAction = MTLStoreActionStore;
     _renderPassDescriptor.stencilAttachment.storeAction = MTLStoreActionStore;
 
-    if (_invalidFbo && _invalidFbo == ctx->state.framebuffer)
+    // what an invalidation named need not be loaded (GL 4.6 17.4.4), unless
+    // it was bound since, which makes what another context of the share group
+    // changed in it visible here (5.3.3 rule 4)
+    if (_invalidPending && _invalidFbo == ctx->state.framebuffer)
     {
+        uint32_t bits = [self passBitsNamedBy: _invalidMask framebuffer: _invalidFbo];
+
+        if (_invalidFbo)
+            bits &= ~[self passBitsBoundSince: _invalidSince framebuffer: _invalidFbo];
+        MTLRenderPassAttachmentDescriptor *a[MAX_COLOR_ATTACHMENTS + 2];
+        uint32_t bit[MAX_COLOR_ATTACHMENTS + 2];
+        int n = 0;
+
         for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
-            if ((_invalidMask & (1u << i)) && _renderPassDescriptor.colorAttachments[i].loadAction == MTLLoadActionLoad)
-                _renderPassDescriptor.colorAttachments[i].loadAction = MTLLoadActionDontCare;
-        if ((_invalidMask & MGL_INVALIDATE_DEPTH) && _renderPassDescriptor.depthAttachment.loadAction == MTLLoadActionLoad)
-            _renderPassDescriptor.depthAttachment.loadAction = MTLLoadActionDontCare;
-        if ((_invalidMask & MGL_INVALIDATE_STENCIL) && _renderPassDescriptor.stencilAttachment.loadAction == MTLLoadActionLoad)
-            _renderPassDescriptor.stencilAttachment.loadAction = MTLLoadActionDontCare;
+            a[n] = _renderPassDescriptor.colorAttachments[i], bit[n++] = 1u << i;
+        a[n] = _renderPassDescriptor.depthAttachment, bit[n++] = MGL_PASS_DEPTH;
+        a[n] = _renderPassDescriptor.stencilAttachment, bit[n++] = MGL_PASS_STENCIL;
+
+        for (int i = 0; i < n; i++)
+            if ((bits & bit[i]) && a[i].loadAction == MTLLoadActionLoad)
+            {
+                a[i].loadAction = MTLLoadActionDontCare;
+                ctx->stats.invalidated_loads++;
+            }
     }
-    _invalidFbo = NULL;
+    _invalidPending = false;
 
     // create a render encoder from the renderpass descriptor
     // CRITICAL SAFETY: Validate inputs before creating render encoder
@@ -15014,10 +15042,14 @@ static MTLTextureType sparseTextureType(GLenum target)
 // (mglEncoderLabel), unless MGL_LABEL_ENCODERS=0.
 - (id<MTLBlitCommandEncoder>) blitEncoderFor: (const void *) caller
 {
+    id<MTLCommandBuffer> cb = [self idleCommandBuffer];
     id<MTLBlitCommandEncoder> enc;
 
-    _invalidFbo = NULL;
-    enc = [[self idleCommandBuffer] blitCommandEncoder];
+    // the blit may write an invalidated attachment, which the next GL pass
+    // must then load
+    _invalidPending = false;
+
+    enc = [cb blitCommandEncoder];
     if (enc && mglLabelEncoders())
         enc.label = mglEncoderLabel(caller, "blit");
     return enc;
@@ -15041,8 +15073,14 @@ static MTLTextureType sparseTextureType(GLenum target)
 // newBlitEncoderLeavingClears; the caller applies them if the pass needs them.
 - (id<MTLRenderCommandEncoder>) newPassEncoder: (MTLRenderPassDescriptor *) pass
 {
-    id<MTLRenderCommandEncoder> enc = [[self idleCommandBuffer] renderCommandEncoderWithDescriptor: pass];
+    id<MTLCommandBuffer> cb = [self idleCommandBuffer];
+    id<MTLRenderCommandEncoder> enc;
 
+    // the pass may write an invalidated attachment, which the next GL pass
+    // must then load
+    _invalidPending = false;
+
+    enc = [cb renderCommandEncoderWithDescriptor: pass];
     if (enc && mglLabelEncoders())
         enc.label = mglEncoderLabel(__builtin_return_address(0), "pass");
     return enc;
@@ -15052,8 +15090,14 @@ static MTLTextureType sparseTextureType(GLenum target)
 // liveComputeEncoder keeps open for dispatches. Waiting clears stay waiting.
 - (id<MTLComputeCommandEncoder>) newComputeEncoderLeavingClears
 {
-    id<MTLComputeCommandEncoder> enc = [[self idleCommandBuffer] computeCommandEncoder];
+    id<MTLCommandBuffer> cb = [self idleCommandBuffer];
+    id<MTLComputeCommandEncoder> enc;
 
+    // the dispatch may write an invalidated attachment, which the next GL
+    // pass must then load
+    _invalidPending = false;
+
+    enc = [cb computeCommandEncoder];
     if (enc && mglLabelEncoders())
         enc.label = mglEncoderLabel(__builtin_return_address(0), "compute");
     return enc;
@@ -15612,10 +15656,10 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
     // may have committed the one above
     [self applyPendingClears];
 
-    _invalidFbo = NULL;
     _currentComputeEncoder = [[self idleCommandBuffer] computeCommandEncoder];
     if (_currentComputeEncoder && mglLabelEncoders())
         _currentComputeEncoder.label = @"GL dispatches";
+    _invalidPending = false;
     _computeWaited = [self waitForBarrier: _currentComputeEncoder render: nil];
 
     if (mglDebugCompute())
@@ -15789,6 +15833,84 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         if (log != stderr)
             fflush(log);
     }
+}
+
+// The attachments of the pass _renderPassDescriptor describes on fb that an
+// invalidation mask (MGL_INVALIDATE_*) names. A framebuffer object's colour
+// attachment n is whichever draw buffer selects it; the window's buffers are
+// matched by texture, COLOR being BACK, or FRONT single-buffered (17.4.4).
+- (uint32_t) passBitsNamedBy: (GLuint) mask framebuffer: (Framebuffer *) fb
+{
+    uint32_t bits = 0;
+    GLuint m = mask;
+
+    if (fb == NULL && (m & MGL_INVALIDATE_COLOR))
+        m |= ctx->present_on_flush ? MGL_INVALIDATE_FRONT : MGL_INVALIDATE_BACK;
+
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+    {
+        id<MTLTexture> t = _renderPassDescriptor.colorAttachments[i].texture;
+
+        if (t == nil)
+            continue;
+
+        if (fb)
+        {
+            FBOAttachment *a = i < STATE(max_color_attachments) ? drawSlot(fb, i) : NULL;
+
+            if (a && (m & (1u << (a - fb->color_attachments))))
+                bits |= 1u << i;
+        }
+        else if (((m & MGL_INVALIDATE_BACK) && t == _drawBuffers[_BACK].drawbuffer) ||
+                 ((m & MGL_INVALIDATE_FRONT) && t == _drawBuffers[_FRONT].drawbuffer))
+            bits |= 1u << i;
+    }
+
+    if ((m & MGL_INVALIDATE_DEPTH) && _renderPassDescriptor.depthAttachment.texture)
+        bits |= MGL_PASS_DEPTH;
+    if ((m & MGL_INVALIDATE_STENCIL) && _renderPassDescriptor.stencilAttachment.texture)
+        bits |= MGL_PASS_STENCIL;
+
+    return bits;
+}
+
+// Whether an attachment's image was bound since a bind-clock time
+static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
+{
+    if (a->textarget == GL_RENDERBUFFER)
+        return a->buf.rbo && (a->buf.rbo->bound_at > since || (a->buf.rbo->tex && a->buf.rbo->tex->bound_at > since));
+
+    return a->buf.tex && a->buf.tex->bound_at > since;
+}
+
+// The attachments of the pass _renderPassDescriptor describes on fb whose
+// image, or fb itself, was bound since a bind-clock time (5.3.3 rule 4)
+- (uint32_t) passBitsBoundSince: (GLuint64) since framebuffer: (Framebuffer *) fb
+{
+    uint32_t bits = 0;
+
+    if (fb->bound_at > since)
+        return ~0u;
+
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+    {
+        FBOAttachment *a;
+
+        if (_renderPassDescriptor.colorAttachments[i].texture == nil)
+            continue;
+
+        a = i < STATE(max_color_attachments) ? drawSlot(fb, i) : NULL;
+
+        if (a && attachmentBoundSince(a, since))
+            bits |= 1u << i;
+    }
+
+    if (attachmentBoundSince(&fb->depth, since))
+        bits |= MGL_PASS_DEPTH;
+    if (attachmentBoundSince(&fb->stencil, since))
+        bits |= MGL_PASS_STENCIL;
+
+    return bits;
 }
 
 - (void) endRenderEncoding
@@ -16397,6 +16519,10 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
                 if (ctx->state.framebuffer->dirty_bits & DIRTY_FBO_BINDING)
                 {
                     attachments_changed = true;
+                    // an invalidation named the images attached before, by
+                    // attachment and draw buffer
+                    if (_invalidFbo == ctx->state.framebuffer)
+                        _invalidPending = false;
                     RETURN_FALSE_ON_FAILURE([self bindFramebufferAttachmentTextures]);
 
                     // Additional validation after binding
@@ -18376,7 +18502,13 @@ static void addSpare(NSMutableArray<id<MTLTexture>> *pool, id<MTLTexture> t)
         {
             usesBack = true;
             if (undefined && a.loadAction == MTLLoadActionLoad)
+            {
                 a.loadAction = MTLLoadActionDontCare;
+                // glInvalidate*Framebuffer's, as the counter says; not
+                // MGL_SWAP_UNDEFINED's
+                if (_backInvalid)
+                    ctx->stats.invalidated_loads++;
+            }
             clearsBack = a.loadAction != MTLLoadActionLoad;
         }
     }
@@ -18434,6 +18566,11 @@ static void addSpare(NSMutableArray<id<MTLTexture>> *pool, id<MTLTexture> t)
 
     if (next == nil)
         return;
+
+    // an invalidation of the window named the buffers before the swap; the
+    // frame shown is restored into the new BACK as usual
+    if (_invalidPending && _invalidFbo == NULL)
+        _invalidPending = false;
 
     _drawBuffers[_BACK].drawbuffer = next;
     _drawBuffers[_BACK].width = (GLuint)next.width;
@@ -20691,27 +20828,127 @@ static NSUInteger regionSlice(Texture *tex, GLuint face, size_t y, size_t z, siz
     _backInvalid = true;
 }
 
-- (void) invalidateAttachments: (Framebuffer *) fbo mask: (GLuint) mask
+// Whether the area x, y, w, h covers all of a framebuffer object's
+// attachment, by the size of its image
+static bool areaCoversAttachment(FBOAttachment *a, int64_t x, int64_t y, int64_t w, int64_t h)
 {
-    // a pass already open on it has chosen how it loads
-    bool open = _currentRenderEncoder && ctx->state.framebuffer == fbo;
+    Texture *tex = a->textarget == GL_RENDERBUFFER ? (a->buf.rbo ? a->buf.rbo->tex : NULL) : a->buf.tex;
+    GLuint face = 0;
 
-    // the window: colour bit 0 is its back buffer; the hook decides from the
-    // open pass itself
-    if (fbo == NULL)
-    {
-        if (mask & 1u)
-            [self noteBackInvalidated];
-        return;
-    }
+    if (a->textarget >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && a->textarget <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z)
+        face = a->textarget - GL_TEXTURE_CUBE_MAP_POSITIVE_X;
 
-    _invalidFbo = open ? NULL : fbo;
-    _invalidMask = mask;
+    if (tex == NULL || tex->faces[face].levels == NULL || a->level >= tex->mipmap_levels)
+        return false;
+
+    return x <= 0 && y <= 0 && x + w >= (int64_t)tex->faces[face].levels[a->level].width &&
+           y + h >= (int64_t)tex->faces[face].levels[a->level].height;
 }
 
-void mtlInvalidateAttachments(GLMContext glm_ctx, Framebuffer *fbo, GLuint mask)
+// GL 4.6 17.4.4: the contents named need not be kept. Every pass stores what
+// it has, so the only use made of it is that the next pass on fbo does not
+// load an attachment named whole. That must not cover a draw made after the
+// invalidation, so it waits only on a pass not yet open:
+//  - a draw now would go on in the open pass, whatever framebuffer that pass
+//    is on (the draw framebuffer is the pass's, and on the window so is the
+//    draw buffer): ignored, which GL allows. Acting on it would need to know
+//    whether anything draws after it. When the pass is on another
+//    framebuffer that may hold the same images, its later draws are kept.
+//    (New attachments of the draw framebuffer not yet taken up are not
+//    looked at: the invalidation is ignored then, which is safe);
+//  - otherwise the open pass, if any, ends here, as it would at the next
+//    draw, and the invalidation waits for the next pass. "Bind X;
+//    invalidate X; draw X" with Y's pass still open is the usual frame.
+//    Ending the pass here also keeps a rebinding of a framebuffer from
+//    carrying later draws into the old pass, which the invalidation would
+//    then discard at the next one.
+// Which pass is open is asked of the encoder, never of the bindings: an
+// invalidation may come through the read binding or by name. A waiting
+// invalidation named the images attached when it was made: the next draw
+// drops it if it takes up new attachments or draw buffers (processGLState),
+// a swap drops the window's (turnBackToFront:), and an attachment bound
+// since, or its framebuffer, is loaded after all (passBitsBoundSince:).
+- (void) invalidateAttachments: (Framebuffer *) fbo mask: (GLuint) mask x: (GLint) x y: (GLint) y w: (GLsizei) w h: (GLsizei) h
 {
-    [(__bridge id) glm_ctx->mtl_funcs.mtlObj invalidateAttachments: fbo mask: mask];
+    bool back = false;
+
+    if (fbo)
+    {
+        for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+            if ((mask & (1u << i)) && !areaCoversAttachment(&fbo->color_attachments[i], x, y, w, h))
+                mask &= ~(1u << i);
+        if ((mask & MGL_INVALIDATE_DEPTH) && !areaCoversAttachment(&fbo->depth, x, y, w, h))
+            mask &= ~MGL_INVALIDATE_DEPTH;
+        if ((mask & MGL_INVALIDATE_STENCIL) && !areaCoversAttachment(&fbo->stencil, x, y, w, h))
+            mask &= ~MGL_INVALIDATE_STENCIL;
+    }
+    else
+    {
+        // the window's buffers are all its size
+        id<MTLTexture> t = _drawBuffers[_BACK].drawbuffer ?: _drawBuffers[_FRONT].drawbuffer;
+
+        if (t == nil || x > 0 || y > 0 || (int64_t)x + w < (int64_t)t.width || (int64_t)y + h < (int64_t)t.height)
+            mask = 0;
+
+        // BACK's colour, named whole (COLOR is BACK double-buffered, FRONT
+        // single-buffered, 17.4.4; a single-buffered window has no BACK to
+        // name), is the window's own: noteBackInvalidated below, whose flag a
+        // swap resets and a pass or blit into BACK clears. It leaves mask, so
+        // BACK has that one mechanism; FRONT, DEPTH and STENCIL stay here.
+        // Never for DEPTH, STENCIL or FRONT alone: the flag makes BACK
+        // undefined until it is written or swapped, which would discard the
+        // frame drawn so far (a_window_depth_invalidation_keeps_the_colour).
+        if (!ctx->present_on_flush)
+        {
+            back = (mask & (MGL_INVALIDATE_BACK | MGL_INVALIDATE_COLOR)) != 0;
+            mask &= ~(MGL_INVALIDATE_BACK | MGL_INVALIDATE_COLOR);
+        }
+        else
+            mask &= ~MGL_INVALIDATE_BACK;
+    }
+
+    if (mask == 0 && !back)
+        return;
+
+    // After the open pass is settled, so that the window's pass, open while
+    // no draw would continue it (an FBO bound for drawing), has ended and BACK
+    // is recorded; while a draw would continue a pass, the hook decides from
+    // that pass itself, as it ignores only a pass drawing into BACK.
+    if (_currentRenderEncoder)
+    {
+        bool continues = ctx->state.framebuffer == _encoderFramebuffer &&
+                         !(_encoderFramebuffer == NULL && STATE(default_draw_buffer) != _passDefaultDrawBuffer);
+
+        if (continues)
+        {
+            if (back)
+                [self noteBackInvalidated];
+            return;
+        }
+
+        [self endRenderEncoding];
+    }
+
+    if (back)
+        [self noteBackInvalidated];
+    if (mask == 0)
+        return;
+
+    // a second invalidation of the same framebuffer adds to the first, which
+    // keeps the first's time: a bind between them spares what it bound
+    if (!(_invalidPending && _invalidFbo == fbo))
+    {
+        _invalidMask = 0;
+        _invalidSince = mglBindClockNow();
+    }
+    _invalidFbo = fbo;
+    _invalidMask |= mask;
+    _invalidPending = true;
+}
+
+void mtlInvalidateAttachments(GLMContext glm_ctx, Framebuffer *fbo, GLuint mask, GLint x, GLint y, GLsizei w, GLsizei h)
+{
+    [(__bridge id) glm_ctx->mtl_funcs.mtlObj invalidateAttachments: fbo mask: mask x: x y: y w: w h: h];
 }
 
 bool mtlClearTexRegion(GLMContext glm_ctx, Texture *tex, GLuint face, GLuint level,

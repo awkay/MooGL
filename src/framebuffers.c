@@ -331,6 +331,11 @@ void mglBindFramebuffer(GLMContext ctx, GLenum target, GLuint framebuffer)
     {
         ptr = getFramebuffer(ctx, framebuffer);
         MGL_INFO("MGL: glBindFramebuffer target=%x fbo=%u ptr=%p\n", target, framebuffer, ptr);
+
+        // re-attaches what it holds, which may make another context's
+        // changes to it visible (5.3.2, 5.3.3 rule 4)
+        if (ptr)
+            mglNoteBind(ctx, &ptr->bound_at);
     }
     else
     {
@@ -673,6 +678,9 @@ void mglBindRenderbuffer(GLMContext ctx, GLenum target, GLuint renderbuffer)
         ptr = getRenderbuffer(ctx, renderbuffer);
 
         ERROR_CHECK_RETURN(ptr, GL_INVALID_OPERATION);
+
+        // may make another context's changes visible (5.3.3 rule 4)
+        mglNoteBind(ctx, &ptr->bound_at);
     }
     else
     {
@@ -2031,33 +2039,37 @@ static GLenum invalidateError(GLMContext ctx, Framebuffer *fbo, GLsizei n, const
     return GL_NO_ERROR;
 }
 
-// which attachments a whole-framebuffer invalidate names, for the next pass
-static void invalidateAttachments(GLMContext ctx, Framebuffer *fbo, GLsizei n, const GLenum *attachments)
+// The attachments an invalidate names, and the area, for the backend: the
+// next pass on fbo need not load what is wholly invalidated (GL 4.6 17.4.4).
+// Names fbo lacks are ignored.
+static void invalidateAttachments(GLMContext ctx, Framebuffer *fbo, GLsizei n, const GLenum *attachments,
+                                  GLint x, GLint y, GLsizei width, GLsizei height)
 {
     GLuint mask = 0;
 
     if (ctx->mtl_funcs.mtlInvalidateAttachments == NULL)
         return;
 
-    // the window: COLOR is BACK_LEFT when it is double-buffered (GL 4.6
-    // 17.4.4); only its back buffer, colour bit 0, is dropped: FRONT is the
-    // frame shown
-    if (fbo == NULL)
-    {
-        for (GLsizei i = 0; i < n && !ctx->present_on_flush; i++)
-            if (attachments[i] == GL_COLOR || attachments[i] == GL_BACK_LEFT)
-                mask |= 1u;
-
-        if (mask)
-            ctx->mtl_funcs.mtlInvalidateAttachments(ctx, NULL, mask);
-        return;
-    }
-
     for (GLsizei i = 0; i < n; i++)
     {
         GLenum a = attachments[i];
 
-        if (a >= GL_COLOR_ATTACHMENT0 && a < GL_COLOR_ATTACHMENT0 + MAX_COLOR_ATTACHMENTS)
+        if (fbo == NULL)
+        {
+            // the window: COLOR, the left buffers, DEPTH and STENCIL; it has
+            // no right buffers, so those name nothing
+            if (a == GL_COLOR)
+                mask |= MGL_INVALIDATE_COLOR;
+            else if (a == GL_FRONT_LEFT)
+                mask |= MGL_INVALIDATE_FRONT;
+            else if (a == GL_BACK_LEFT)
+                mask |= MGL_INVALIDATE_BACK;
+            else if (a == GL_DEPTH)
+                mask |= MGL_INVALIDATE_DEPTH;
+            else if (a == GL_STENCIL)
+                mask |= MGL_INVALIDATE_STENCIL;
+        }
+        else if (a >= GL_COLOR_ATTACHMENT0 && a < GL_COLOR_ATTACHMENT0 + MAX_COLOR_ATTACHMENTS)
             mask |= 1u << (a - GL_COLOR_ATTACHMENT0);
         else if (a == GL_DEPTH_ATTACHMENT)
             mask |= MGL_INVALIDATE_DEPTH;
@@ -2068,7 +2080,7 @@ static void invalidateAttachments(GLMContext ctx, Framebuffer *fbo, GLsizei n, c
     }
 
     if (mask)
-        ctx->mtl_funcs.mtlInvalidateAttachments(ctx, fbo, mask);
+        ctx->mtl_funcs.mtlInvalidateAttachments(ctx, fbo, mask, x, y, width, height);
 }
 
 void mglInvalidateFramebuffer(GLMContext ctx, GLenum target, GLsizei numAttachments, const GLenum *attachments)
@@ -2083,7 +2095,8 @@ void mglInvalidateFramebuffer(GLMContext ctx, GLenum target, GLsizei numAttachme
     GLenum err = invalidateError(ctx, fbo, numAttachments, attachments);
     ERROR_CHECK_RETURN(err == GL_NO_ERROR, err);
 
-    invalidateAttachments(ctx, fbo, numAttachments, attachments);
+    // GL 4.6 17.4.4: the area is the largest viewport, which no image exceeds
+    invalidateAttachments(ctx, fbo, numAttachments, attachments, 0, 0, INT32_MAX, INT32_MAX);
 }
 
 void mglInvalidateSubFramebuffer(GLMContext ctx, GLenum target, GLsizei numAttachments, const GLenum *attachments, GLint x, GLint y, GLsizei width, GLsizei height)
@@ -2098,6 +2111,10 @@ void mglInvalidateSubFramebuffer(GLMContext ctx, GLenum target, GLsizei numAttac
 
     GLenum err = invalidateError(ctx, fbo, numAttachments, attachments);
     ERROR_CHECK_RETURN(err == GL_NO_ERROR, err);
+
+    // only an attachment the area covers whole is acted on; the rest of the
+    // area may be kept, which GL allows (17.4.4: "need not preserve")
+    invalidateAttachments(ctx, fbo, numAttachments, attachments, x, y, width, height);
 }
 
 // implemented in draw_buffers.c
@@ -2271,7 +2288,7 @@ void mglInvalidateNamedFramebufferData(GLMContext ctx, GLuint framebuffer, GLsiz
     GLenum err = invalidateError(ctx, fbo, numAttachments, attachments);
     ERROR_CHECK_RETURN(err == GL_NO_ERROR, err);
 
-    invalidateAttachments(ctx, fbo, numAttachments, attachments);
+    invalidateAttachments(ctx, fbo, numAttachments, attachments, 0, 0, INT32_MAX, INT32_MAX);
 }
 
 void mglInvalidateNamedFramebufferSubData(GLMContext ctx, GLuint framebuffer, GLsizei numAttachments, const GLenum *attachments, GLint x, GLint y, GLsizei width, GLsizei height)
@@ -2287,6 +2304,10 @@ void mglInvalidateNamedFramebufferSubData(GLMContext ctx, GLuint framebuffer, GL
 
     GLenum err = invalidateError(ctx, fbo, numAttachments, attachments);
     ERROR_CHECK_RETURN(err == GL_NO_ERROR, err);
+
+    // only an attachment the area covers whole is acted on; the rest of the
+    // area may be kept, which GL allows (17.4.4: "need not preserve")
+    invalidateAttachments(ctx, fbo, numAttachments, attachments, x, y, width, height);
 }
 
 void mglClearNamedFramebufferiv(GLMContext ctx, GLuint framebuffer, GLenum buffer, GLint drawbuffer, const GLint *value)

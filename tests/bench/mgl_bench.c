@@ -71,6 +71,9 @@ extern const BenchScenario bench_sprite_batch_ring;
 extern const BenchScenario bench_redundant_state;
 extern const BenchScenario bench_uniform_location_lookup;
 extern const BenchScenario bench_clear_mid_pass;
+extern const BenchScenario bench_post_chain_depth_attached;
+extern const BenchScenario bench_post_chain_no_depth;
+extern const BenchScenario bench_invalidate_depth_then_switch;
 extern const BenchScenario bench_game_frame;
 extern const BenchScenario bench_game_frame_ranged;
 extern const BenchScenario bench_gpu_fill_2560_x1;
@@ -118,6 +121,9 @@ static const BenchScenario *const kScenarios[] = {
     &bench_redundant_state,
     &bench_uniform_location_lookup,
     &bench_clear_mid_pass,
+    &bench_post_chain_depth_attached,
+    &bench_post_chain_no_depth,
+    &bench_invalidate_depth_then_switch,
     &bench_game_frame,
     &bench_game_frame_ranged,
     &bench_gpu_fill_2560_x1,
@@ -173,6 +179,7 @@ static const struct { GLenum id; const char *name; } kStats[] = {
     { MGL_STAT_GS_INDEX_LISTS, "gs_index_lists" },
     { MGL_STAT_FRAMES_UPSCALED, "frames_upscaled" },
     { MGL_STAT_UPSCALERS_MADE, "upscalers_made" },
+    { MGL_STAT_INVALIDATED_LOADS, "invalidated_loads" },
     { MGL_STAT_GPU_UNION_NS, "gpu_union_ns" },
 };
 
