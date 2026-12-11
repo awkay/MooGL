@@ -587,6 +587,24 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
         case MGL_STAT_TEXTURE_REFILLS: *data = ctx->stats.texture_refills; break;
         case MGL_STAT_RESTART_INDICES_SCANNED: *data = ctx->stats.restart_indices_scanned; break;
         case MGL_STAT_GS_INDEX_LISTS: *data = ctx->stats.gs_index_lists; break;
+        case MGL_STAT_GPU_NS:
+        case MGL_STAT_GPU_UNION_NS:
+            // Kept by the renderer, whose completed handlers add each command
+            // buffer's time on Metal's thread. The read waits until every
+            // buffer committed before it has added its time, so glFinish then
+            // MGLget sees all the work sent before the glFinish. Without the
+            // glFinish it waits for the committed work to finish on the GPU;
+            // work not yet committed is not counted.
+            if (ctx->mtl_funcs.mtlObj)
+            {
+                uint64_t busy = 0, uni = 0;
+
+                mtlGPUTime(ctx->mtl_funcs.mtlObj, &busy, &uni);
+                ctx->stats.gpu_ns = (GLuint) busy;
+                ctx->stats.gpu_union_ns = (GLuint) uni;
+            }
+            *data = param == MGL_STAT_GPU_NS ? ctx->stats.gpu_ns : ctx->stats.gpu_union_ns;
+            break;
 
         default:
             // MGLget is an MGL entry point, not GL, so there is no error to set

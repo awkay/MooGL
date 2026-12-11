@@ -52,6 +52,8 @@ enum {
     MGL_STAT_TEXTURE_REFILLS,       // Metal textures made and filled again from the whole CPU copy
     MGL_STAT_RESTART_INDICES_SCANNED, // indices read on the CPU to find out whether a list holds the restart index
     MGL_STAT_GS_INDEX_LISTS,        // index lists a geometry draw built from its indices on the CPU
+    MGL_STAT_GPU_NS,                // GPU time of the committed command buffers, summed, in ns (low 32 bits: take differences as GLuint)
+    MGL_STAT_GPU_UNION_NS,          // the same as the union of their GPU intervals: time the GPU was busy, overlaps counted once
 
     // test-only switches, for MGLset
     MGL_TEST_POISON_TEX_PARAMS      // nonzero: the texture parameters a stage is sent are followed by 0xFF bytes

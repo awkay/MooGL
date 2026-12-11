@@ -503,6 +503,15 @@ static bool bufferShadowable(Program *p)
     // command buffer completion handlers that may still touch ctx
     int _handlersInFlight;
 
+    // GPU time of the command buffers this renderer committed
+    // (MGL_STAT_GPU_NS, MGL_STAT_GPU_UNION_NS): written by completed handlers
+    // on Metal's thread under _gpuTimeLock; see addGPUTimeOf: and gpuTime:
+    os_unfair_lock _gpuTimeLock;
+    uint64_t _gpuBusyNs;            // sum of GPUEndTime - GPUStartTime
+    uint64_t _gpuUnionNs;           // length of the union of those intervals
+    CFTimeInterval _gpuUnionEnd;    // latest end in the union so far
+    int _gpuTimesOwed;              // committed buffers whose time is not added yet
+
     id<MTLDevice> _device;
 
     // bytes a pixel in the level being uploaded, since padded rows hide it,
@@ -4277,6 +4286,7 @@ static bool levelFitsMetal(id<MTLTexture> texture, const Texture *tex, NSUIntege
 
                                     // Commit and wait for the dedicated emergency command buffer
                                     ctx->stats.commits++;
+                                    [self timeOnGPU: emergencyCommandBuffer];
                                     [emergencyCommandBuffer commit];
                                     _lastCommitted = emergencyCommandBuffer;
                                     if (emergencyCommandBuffer.status < MTLCommandBufferStatusCompleted)
@@ -5344,6 +5354,7 @@ static bool textureReadyForCast(id<MTLTexture> t, MTLPixelFormat atomic)
 
     [blit endEncoding];
     ctx->stats.commits++;
+    [self timeOnGPU: cmd];
     [cmd commit];
     _lastCommitted = cmd;
     if (cmd.status < MTLCommandBufferStatusCompleted)
@@ -6142,6 +6153,7 @@ static bool mtlFormatIsStencil(MTLPixelFormat f)
         return;
 
     ctx->stats.commits++;
+    [self timeOnGPU: cb];
     [cb commit];
     _lastCommitted = cb;
 }
@@ -7232,6 +7244,7 @@ static void splitDepthStencilRow(const uint8_t *in, NSUInteger bpp, bool to_floa
     [blit endEncoding];
 
     ctx->stats.commits++;
+    [self timeOnGPU: cmd];
     [cmd commit];
     _lastCommitted = cmd;
     if (cmd.status < MTLCommandBufferStatusCompleted)
@@ -7452,9 +7465,12 @@ static const char *uploadMSL =
 // Later work on this queue runs after it, so nothing waits for it here
 - (void) commitUpload: (id<MTLCommandBuffer>) cmd
 {
+    if (cmd)
+        __atomic_add_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELAXED);
     [cmd addCompletedHandler: ^(id<MTLCommandBuffer> done) {
         if (done.error)
             MGL_NSERR(@"MGL Error: texture upload failed: %@", done.error);
+        [self addGPUTimeOf: done owed: true];
     }];
     ctx->stats.commits++;
     [cmd commit];
@@ -10201,6 +10217,7 @@ static char clearColorKind(MTLPixelFormat f)
 
         [s encodeSignalEvent: _currentEvent value: _pendingSignalValue];
         ctx->stats.commits++;
+        [self timeOnGPU: s];
         [s commit];
         _lastCommitted = s;
         _pendingSignalValue = 0;
@@ -10558,6 +10575,7 @@ static int blitIntegerKind(MTLPixelFormat f)
             if (mtl_type == MTLTextureType2DMultisampleArray)
                 pass.renderTargetArrayLength = 1;
             [[cb renderCommandEncoderWithDescriptor: pass] endEncoding];
+            [self timeOnGPU: cb];
             [cb commit];
             _lastCommitted = cb;
         }
@@ -10574,6 +10592,7 @@ static int blitIntegerKind(MTLPixelFormat f)
                           sourceSize: MTLSizeMake(1, 1, 1) toTexture: tex destinationSlice: f
                     destinationLevel: 0 destinationOrigin: MTLOriginMake(0, 0, 0)];
             [blit endEncoding];
+            [self timeOnGPU: cb];
             [cb commit];
         }
         else if (tex)
@@ -17105,6 +17124,15 @@ void mtlContextGone(void *obj)
     }
 }
 
+// MGLget's MGL_STAT_GPU_NS and MGL_STAT_GPU_UNION_NS: waits for the time of
+// every buffer committed so far (see gpuTime:union:)
+void mtlGPUTime(void *obj, uint64_t *busy, uint64_t *uni)
+{
+    @autoreleasepool {
+        [(__bridge MGLRenderer *)obj gpuTime: busy union: uni];
+    }
+}
+
 // one of the references the renderer handed the context, given back as the
 // context goes
 void mtlReleaseRetained(void *obj)
@@ -17924,10 +17952,12 @@ static const char *presentMSL =
             [enc drawPrimitives: MTLPrimitiveTypeTriangle vertexStart: 0 vertexCount: 3];
             [enc endEncoding];
             [cb presentDrawable: d];
+            __atomic_add_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELAXED);
             [cb addCompletedHandler: ^(id<MTLCommandBuffer> done) {
                 os_unfair_lock_lock(&self->_presentLock);
                 addSpare(pool, t);
                 os_unfair_lock_unlock(&self->_presentLock);
+                [self addGPUTimeOf: done owed: true];
             }];
             [cb commit];
         }
@@ -22211,6 +22241,7 @@ static CGFloat viewScale(NSView *view)
 
                 [self sealCurrentCommandBuffer];
                 ctx->stats.commits++;
+                [self timeOnGPU: _currentCommandBuffer];
                 [_currentCommandBuffer commit];
             }
 
@@ -22294,6 +22325,91 @@ static CGFloat viewScale(NSView *view)
     ctx->work_since_commit = 0;
 }
 
+// GPU time (MGL_STAT_GPU_NS and MGL_STAT_GPU_UNION_NS). Every command buffer
+// this renderer commits is counted: those of commitCommandBufferWithAGXRecovery
+// (the frame's work), and the side buffers of uploads, texture remakes, zero
+// fills, fence signals and the present copy, each of which calls timeOnGPU:
+// (or adds its time from a handler it already has) just before its commit.
+//
+// A buffer's time is GPUEndTime - GPUStartTime, which Metal sets before its
+// completed handlers run. Buffers can overlap on the GPU (the next one starts
+// before the last one ends), so the sum can exceed the wall time the GPU was
+// busy; the union of the intervals cannot. The union is kept by extending the
+// latest end seen: exact when buffers complete in the order they started,
+// which holds for one queue; a buffer completing out of that order (another
+// context's queue, the present copy) adds only its part past the latest end.
+//
+// _gpuTimesOwed counts buffers committed whose handler has not added its time
+// yet; it goes up on the committing thread before the commit and down in the
+// handler after the time is added. gpuTime: waits for it to reach zero, which
+// is what lets glFinish followed by MGLget see every buffer committed before
+// it: glFinish waits until the last buffer has completed, but Metal does not
+// promise that a buffer's completed handlers have run when waitUntilCompleted
+// returns, so the read itself waits for them.
+- (void) addGPUTimeOf: (id<MTLCommandBuffer>) cb owed: (bool) owed
+{
+    CFTimeInterval start = cb.GPUStartTime, end = cb.GPUEndTime;
+
+    // a buffer that failed or did nothing on the GPU reports zeros
+    if (start > 0 && end > start)
+    {
+        os_unfair_lock_lock(&_gpuTimeLock);
+        _gpuBusyNs += (uint64_t) llround((end - start) * 1e9);
+        if (end > _gpuUnionEnd)
+        {
+            _gpuUnionNs += (uint64_t) llround((end - (start > _gpuUnionEnd ? start : _gpuUnionEnd)) * 1e9);
+            _gpuUnionEnd = end;
+        }
+        os_unfair_lock_unlock(&_gpuTimeLock);
+    }
+    if (owed)
+        __atomic_sub_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELEASE);
+}
+
+// For a buffer about to be committed that has no completed handler of its own
+- (void) timeOnGPU: (id<MTLCommandBuffer>) cb
+{
+    // a side path can reach its commit with no buffer (no queue yet); a
+    // message to nil does nothing, so nothing is owed for it
+    if (cb == nil)
+        return;
+    __atomic_add_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELAXED);
+    [cb addCompletedHandler: ^(id<MTLCommandBuffer> done) {
+        [self addGPUTimeOf: done owed: true];
+    }];
+}
+
+// The totals so far, once every buffer committed before this call has added
+// its time. A buffer still running is waited for; a GPU fault could leave one
+// hanging, so the wait gives up after two seconds, as contextGone's does.
+- (void) gpuTime: (uint64_t *) busy union: (uint64_t *) uni
+{
+    uint64_t give_up = 0;
+
+    for (int i = 0; __atomic_load_n(&_gpuTimesOwed, __ATOMIC_ACQUIRE) > 0; i++)
+    {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+        if (give_up == 0)
+            give_up = now + 2000000000ull;
+        else if (now > give_up)
+        {
+            MGL_NSERR(@"MGL WARNING: GPU time read gave up waiting for %d command buffers",
+                      __atomic_load_n(&_gpuTimesOwed, __ATOMIC_ACQUIRE));
+            break;
+        }
+        if (i < 64)
+            sched_yield();
+        else
+            usleep(50);
+    }
+
+    os_unfair_lock_lock(&_gpuTimeLock);
+    *busy = _gpuBusyNs;
+    *uni = _gpuUnionNs;
+    os_unfair_lock_unlock(&_gpuTimeLock);
+}
+
 // Every commit of the current command buffer outside flushCommandBuffer goes
 // through here: fences sealed, scratch tied to it, counted, AGX handler added.
 - (void) commitCurrentCommandBuffer
@@ -22342,12 +22458,16 @@ static CGFloat viewScale(NSView *view)
     // contextGone waits for the count to reach zero before freeing the
     // context, and forgets it (ctx = NULL) once that wait is over or given up
     __atomic_add_fetch(&_handlersInFlight, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELAXED);
     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
         GLMContext doneCtx = __atomic_load_n(&blockSelf->ctx, __ATOMIC_ACQUIRE);
+        bool first = __atomic_exchange_n(&released, 1, __ATOMIC_ACQ_REL) == 0;
 
         if (doneCtx)
             mglNoteIdleEpoch(doneCtx, doneEpoch);
-        if (__atomic_exchange_n(&released, 1, __ATOMIC_ACQ_REL) == 0)
+        // its GPU time is added before the counts let go of it
+        [blockSelf addGPUTimeOf: buffer owed: first];
+        if (first)
             __atomic_sub_fetch(&blockSelf->_handlersInFlight, 1, __ATOMIC_RELEASE);
 
         if (buffer.error) {
@@ -22394,7 +22514,10 @@ static CGFloat viewScale(NSView *view)
 
         // the handler of a buffer that was never committed will not run
         if (__atomic_exchange_n(&released, 1, __ATOMIC_ACQ_REL) == 0)
+        {
             __atomic_sub_fetch(&_handlersInFlight, 1, __ATOMIC_RELEASE);
+            __atomic_sub_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELEASE);
+        }
 
         // AGX-specific recovery for commit failures
         if ([[exception name] containsString:@"CommandBuffer"] ||

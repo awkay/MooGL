@@ -1044,6 +1044,7 @@ void  mglForgetObjectLabel(GLMContext ctx, GLenum identifier, GLuint name, const
 void  mglForgetContextLabels(GLMContext ctx);
 void  mtlReleaseRetained(void *obj);
 void  mtlContextGone(void *obj);
+void  mtlGPUTime(void *obj, uint64_t *busy, uint64_t *uni);
 void  mglSweepRetiredTextures(GLMContext ctx);
 void  mglSweepRetiredRenderbuffers(GLMContext ctx);
 void  mglFreeTextureObject(GLMContext ctx, Texture *tex);
@@ -2298,6 +2299,8 @@ typedef struct GLMContextRec_t {
         GLuint texture_refills;
         GLuint restart_indices_scanned;
         GLuint gs_index_lists;
+        GLuint gpu_ns;              // low 32 bits, filled in by MGLget from the renderer
+        GLuint gpu_union_ns;
     } stats;
 
     void (* error_func)(GLMContext ctx, const char *func, GLenum type);
@@ -2370,6 +2373,8 @@ enum {
     MGL_STAT_TEXTURE_REFILLS,       // Metal textures made and filled again from the whole CPU copy
     MGL_STAT_RESTART_INDICES_SCANNED, // indices read on the CPU to find out whether a list holds the restart index
     MGL_STAT_GS_INDEX_LISTS,        // index lists a geometry draw built from its indices on the CPU
+    MGL_STAT_GPU_NS,                // GPU time of the committed command buffers, summed, in ns (low 32 bits: take differences as GLuint)
+    MGL_STAT_GPU_UNION_NS,          // the same as the union of their GPU intervals: time the GPU was busy, overlaps counted once
 
     // test-only switches, for MGLset
     MGL_TEST_POISON_TEX_PARAMS      // nonzero: the texture parameters a stage is sent are followed by 0xFF bytes

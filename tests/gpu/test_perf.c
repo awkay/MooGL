@@ -3595,3 +3595,85 @@ GPU_TEST(perf, a_clear_before_a_gpu_copy_joins_the_next_pass)
     glDeleteBuffers(1, &vbo);
     mgl_target_destroy(&t);
 }
+
+/* ---------- GPU time ---------- */
+
+static const char *FS_SLOW =
+    "#version 460 core\n"
+    "uniform int iters;\n"
+    "layout(location = 0) out vec4 frag;\n"
+    "void main()\n"
+    "{\n"
+    "    float a = gl_FragCoord.x * 0.001;\n"
+    "    for (int i = 0; i < iters; i++)\n"
+    "        a = fract(sin(a * 1.37 + gl_FragCoord.y * 0.01 + float(i)) * 43758.5);\n"
+    "    frag = vec4(a, 0.0, 0.0, 1.0);\n"
+    "}\n";
+
+// MGL_STAT_GPU_NS and MGL_STAT_GPU_UNION_NS add up the GPU time of every
+// command buffer committed; after glFinish the read sees all of them. They
+// did not exist: MGLget left the value untouched, so the large fill read 0.
+GPU_TEST(perf, gpu_time_grows_with_the_work_drawn)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao, vbo, busy0, uni0, busy, uni, empty_busy;
+    uint64_t w0, w1;
+
+    if (!mgl_target_create(&t, 2048, 2048, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_SLOW, log, sizeof log);
+    CHECK_MSG(p, "did not build: %s", log);
+    if (!p)
+    {
+        mgl_target_destroy(&t);
+        return;
+    }
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glViewport(0, 0, 2048, 2048);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glUniform1i(glGetUniformLocation(p, "iters"), 64);
+    glFinish();
+
+    // nothing sent: nothing counted, and after glFinish the read has nothing
+    // to wait for (a buffer counted as owed that never runs made every read
+    // wait two seconds)
+    w0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    busy0 = stat(MGL_STAT_GPU_NS);
+    uni0 = stat(MGL_STAT_GPU_UNION_NS);
+    w1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    CHECK_MSG(w1 - w0 < 200000000ull, "reading GPU time after glFinish took %llu ms",
+              (unsigned long long)((w1 - w0) / 1000000));
+    glFinish();
+    empty_busy = stat(MGL_STAT_GPU_NS) - busy0;
+    CHECK_EQ_UINT(empty_busy, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_GPU_UNION_NS) - uni0, 0);
+
+    // 8 full-target passes of 64 iterations at 2048x2048: 2.1 billion
+    // iterations, several milliseconds on an M1; 1 ms is far below it
+    busy0 = stat(MGL_STAT_GPU_NS);
+    uni0 = stat(MGL_STAT_GPU_UNION_NS);
+    w0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (int i = 0; i < 8; i++)
+    {
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glFlush();      // one command buffer each, so the union has several to join
+    }
+    glFinish();
+    w1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    busy = stat(MGL_STAT_GPU_NS) - busy0;
+    uni = stat(MGL_STAT_GPU_UNION_NS) - uni0;
+
+    CHECK_MSG(uni >= 1000000, "8 large fills took %u ns of GPU time, want at least 1 ms", uni);
+    CHECK_MSG(uni <= busy, "union %u ns is more than the sum %u ns", uni, busy);
+    // the GPU ran inside the span from the first draw to glFinish's return
+    CHECK_MSG(uni <= w1 - w0, "union %u ns is more than the %llu ns wall span",
+              uni, (unsigned long long)(w1 - w0));
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
