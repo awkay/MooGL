@@ -15,6 +15,7 @@
 #include "MGLContext.h"
 #include "mgl_compat.h"
 #include "legacy_gl.h"
+#include <ctype.h>
 #include <dirent.h>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -3304,6 +3305,113 @@ static void *drawThroughRelinks(void *arg)
     return NULL;
 }
 
+// Two contexts on two threads writing the same uniforms of one program at
+// once, every write the first to that uniform's storage. The values are the
+// application's race (GL 4.6 7.10: uniforms are program state; 5.3.3 rule 3),
+// but neither write may crash: before, each made the storage lazily, so one
+// copied into bytes the other was still allocating, or had replaced.
+enum { FIRST_WRITE_PROGRAMS = 600, FIRST_WRITE_UNIFORMS = 128 };
+
+typedef struct {
+    GLMContext ctx;
+    const GLuint *progs;
+    const GLint (*locs)[FIRST_WRITE_UNIFORMS];
+    volatile int *arrived;
+    GLenum error;
+} FirstWriter;
+
+static void *firstWrites(void *arg)
+{
+    FirstWriter *w = (FirstWriter *)arg;
+
+    MGLsetCurrentContext(w->ctx);
+    for (int i = 0; i < FIRST_WRITE_PROGRAMS; i++)
+    {
+        // both threads start on program i together
+        __atomic_add_fetch(w->arrived, 1, __ATOMIC_ACQ_REL);
+        while (__atomic_load_n(w->arrived, __ATOMIC_ACQUIRE) < 2 * (i + 1))
+            ;
+        for (int u = 0; u < FIRST_WRITE_UNIFORMS; u++)
+            glProgramUniform1f(w->progs[i], w->locs[i][u], (float)u);
+    }
+    w->error = mgl_drain_errors();
+    glFinish();
+    MGLsetCurrentContext(NULL);
+    return NULL;
+}
+
+GPU_TEST(shared_contexts, two_contexts_writing_a_uniform_first_at_once_do_not_crash)
+{
+    GLMContext h = MGLgetCurrentContext(), b, c;
+    static GLuint progs[FIRST_WRITE_PROGRAMS];
+    static GLint locs[FIRST_WRITE_PROGRAMS][FIRST_WRITE_UNIFORMS];
+    char *fs_src, name[16];
+    GLuint vs, fs;
+    FirstWriter w[2];
+    pthread_t th[2];
+    volatile int arrived = 0;
+    int n = 0;
+
+    if (!mgl_run_in_child("shared_contexts.two_contexts_writing_a_uniform_first_at_once_do_not_crash", NULL))
+        return;
+
+    b = newContext(h);
+    c = newContext(h);
+    CHECK(b && c);
+    if (!b || !c)
+        return;
+
+    fs_src = (char *)malloc(16384);
+    CHECK(fs_src != NULL);
+    if (!fs_src)
+        return;
+    n = snprintf(fs_src, 16384, "#version 410\n");
+    for (int u = 0; u < FIRST_WRITE_UNIFORMS; u++)
+        n += snprintf(fs_src + n, 16384 - n, "uniform float u%d;\n", u);
+    n += snprintf(fs_src + n, 16384 - n, "out vec4 o;\nvoid main() { o = vec4(0.0");
+    for (int u = 0; u < FIRST_WRITE_UNIFORMS; u++)
+        n += snprintf(fs_src + n, 16384 - n, " + u%d", u);
+    snprintf(fs_src + n, 16384 - n, "); }\n");
+
+    vs = compiled(GL_VERTEX_SHADER, VS);
+    fs = compiled(GL_FRAGMENT_SHADER, fs_src);
+    free(fs_src);
+    for (int i = 0; i < FIRST_WRITE_PROGRAMS; i++)
+    {
+        progs[i] = glCreateProgram();
+        glAttachShader(progs[i], vs);
+        glAttachShader(progs[i], fs);
+        glLinkProgram(progs[i]);
+        for (int u = 0; u < FIRST_WRITE_UNIFORMS; u++)
+        {
+            snprintf(name, sizeof name, "u%d", u);
+            locs[i][u] = glGetUniformLocation(progs[i], name);
+        }
+    }
+    CHECK(locs[0][0] >= 0 && locs[FIRST_WRITE_PROGRAMS - 1][FIRST_WRITE_UNIFORMS - 1] >= 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glFinish();
+
+    w[0] = (FirstWriter){ b, progs, locs, &arrived, 0 };
+    w[1] = (FirstWriter){ c, progs, locs, &arrived, 0 };
+    for (int t = 0; t < 2; t++)
+        pthread_create(&th[t], NULL, firstWrites, &w[t]);
+    for (int t = 0; t < 2; t++)
+        pthread_join(th[t], NULL);
+    CHECK_EQ_UINT(w[0].error, GL_NO_ERROR);
+    CHECK_EQ_UINT(w[1].error, GL_NO_ERROR);
+
+    MGLsetCurrentContext(h);
+    for (int i = 0; i < FIRST_WRITE_PROGRAMS; i++)
+        glDeleteProgram(progs[i]);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    glFinish();
+    destroyGLMContext(b);
+    destroyGLMContext(c);
+    MGLsetCurrentContext(h);
+}
+
 // One context draws a program on its own thread without binding it again
 // while another relinks it, red and green in turn, as fast as it can. Before,
 // each relink rewrote the program the drawing thread was reading and freed
@@ -3375,7 +3483,9 @@ GPU_TEST(shared_contexts, every_program_field_says_whose_it_is)
     const char *me = __FILE__, *cut = strstr(me, "tests/gpu/");
     FILE *f;
     char line[1024];
-    int depth = 0, fields = 0, in = 0;
+    int depth = 0, fields = 0, in = 0, block = 0, block_fields = 0;
+    char *header = NULL;
+    size_t header_len = 0;
 
     snprintf(path, sizeof path, "%.*sinclude/glm_context.h", cut ? (int)(cut - me) : 0, me);
     f = fopen(path, "r");
@@ -3383,7 +3493,15 @@ GPU_TEST(shared_contexts, every_program_field_says_whose_it_is)
     if (!f)
         return;
 
-    while (fgets(line, sizeof line, f))
+    // the whole header, for the per-draw block's assertions after the struct
+    fseek(f, 0, SEEK_END);
+    header_len = (size_t)ftell(f);
+    fseek(f, 0, SEEK_SET);
+    header = (char *)calloc(1, header_len + 1);
+    CHECK(header && fread(header, 1, header_len, f) == header_len);
+    fseek(f, 0, SEEK_SET);
+
+    while (header && fgets(line, sizeof line, f))
     {
         if (!in)
         {
@@ -3404,15 +3522,45 @@ GPU_TEST(shared_contexts, every_program_field_says_whose_it_is)
         for (char *p = code; *p; p++)
             depth += (*p == '{') - (*p == '}');
 
+        // the per-draw block is the struct's first fields; each one is held
+        // after the one before it by an assertion after the struct
+        if (strstr(line, "// THE PER-DRAW BLOCK"))
+        {
+            CHECK_MSG(fields == 0, "Program's per-draw block does not come first (%d fields before it)", fields);
+            block = 1;
+        }
+        if (strstr(line, "END OF THE PER-DRAW BLOCK"))
+            block = 0;
+
         if (depth == 1 && strchr(code, ';'))
         {
             fields++;
             CHECK_MSG(comment && (strstr(comment, "@program") || strstr(comment, "@link") || strstr(comment, "@struct")),
                       "Program field without @program, @link or @struct: %s", line);
+
+            if (block)
+            {
+                // the field's name: the last word before ';' or its first '['
+                char *stop = strchr(code, '[') ? strchr(code, '[') : strchr(code, ';');
+                char *name = stop, held[160];
+
+                while (name > code && (isalnum((unsigned char)name[-1]) || name[-1] == '_'))
+                    name--;
+                block_fields++;
+                if (block_fields == 1)
+                    snprintf(held, sizeof held, "offsetof(Program, %.*s) == 0", (int)(stop - name), name);
+                else
+                    snprintf(held, sizeof held, "MGL_PER_DRAW_FIELD(%.*s, ", (int)(stop - name), name);
+                CHECK_MSG(strstr(header, held) != NULL,
+                          "Program's per-draw block: no assertion holds %.*s in place (want \"%s\")",
+                          (int)(stop - name), name, held);
+            }
         }
     }
     fclose(f);
+    free(header);
     CHECK_MSG(fields > 50, "found only %d Program fields in %s", fields, path);
+    CHECK_MSG(block_fields > 20, "found only %d fields in Program's per-draw block", block_fields);
 }
 
 static const char *FS_STORAGE =
@@ -4280,7 +4428,166 @@ GPU_TEST(shared_contexts, no_internal_call_finds_a_program_by_a_structs_name)
 #ifdef MGL_COMPAT_PROFILE
 extern void glAlphaFunc(GLenum func, GLfloat ref);
 #define MGL_ALPHA_TEST 0x0BC0
+
 // newCompatContext is defined above, with the alpha-test tests
+
+// The alpha test is each context's own state (GL 4.6 compatibility 17.3.4),
+// reaching a program both contexts draw with as a uniform the driver writes.
+// One thread alternates draws between a context passing alpha 0.75 (GREATER
+// 0.5) and one failing it (LESS 0.5): each must apply its own function.
+// A guard: on one thread every draw writes its context's value before it is
+// encoded, so this passed before the driver's uniforms moved into each
+// context; it holds the per-context storage to the same rule.
+GPU_TEST(shared_contexts, two_contexts_drawing_one_program_each_apply_their_own_alpha_test)
+{
+    static const char *FS_ALPHA =
+        "#version 410\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(1.0, 0.0, 0.0, 0.75); }\n";
+    GLMContext was = MGLgetCurrentContext();
+    GLMContext a = newCompatContext(NULL), b = a ? newCompatContext(a) : NULL;
+    RelinkKit ka, kb;
+    GLuint vs, fs, prog = 0;
+    unsigned char c[4];
+
+    CHECK(a != NULL && b != NULL);
+    if (!a || !b)
+        goto out;
+
+    MGLsetCurrentContext(a);
+    vs = compiled(GL_VERTEX_SHADER, VS);
+    prog = relinkable(vs, FS_ALPHA, &fs, false);
+    CHECK(prog != 0);
+    if (!prog)
+        goto out;
+
+    relinkKit(&ka);
+    glUseProgram(prog);
+    glEnable(MGL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, 0.5f);
+
+    MGLsetCurrentContext(b);
+    relinkKit(&kb);
+    glUseProgram(prog);
+    glEnable(MGL_ALPHA_TEST);
+    glAlphaFunc(GL_LESS, 0.5f);
+
+    for (int round = 0; round < 4; round++)
+    {
+        MGLsetCurrentContext(a);
+        relinkDraw(&ka, c);
+        CHECK_MSG(isColour(c, 255, 0, 0), "round %d: a (GREATER 0.5) drew %d,%d,%d, want red", round, c[0], c[1], c[2]);
+
+        MGLsetCurrentContext(b);
+        relinkDraw(&kb, c);
+        // the clear (black) survives a fragment the test discards
+        CHECK_MSG(isColour(c, 0, 0, 0), "round %d: b (LESS 0.5) drew %d,%d,%d, want nothing drawn", round, c[0], c[1], c[2]);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    relinkKitFree(&kb);
+    glFinish();
+    MGLsetCurrentContext(a);
+    glUseProgram(0);
+    relinkKitFree(&ka);
+    glFinish();
+    glDeleteProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+
+out:
+    if (b) destroyGLMContext(b);
+    if (a) destroyGLMContext(a);
+    MGLsetCurrentContext(was);
+}
+// One thread: a draws with the alpha test failing its fragments (LESS 0.5
+// against alpha 0.75), b draws the same program with the test off, and a
+// draws again with the test off, which must land. A guard: it passed with the
+// driver's uniforms in the program too, where b's write of "off" also set the
+// last value a's write is skipped against and b's send consumed the dirty
+// bits, because the bind serial b's send moved still had a send its own copy.
+// It keeps that true of the per-context last values (driverUniformWrite).
+GPU_TEST(shared_contexts, a_driver_uniform_another_context_wrote_is_sent_again_by_this_one)
+{
+    static const char *FS_ALPHA =
+        "#version 410\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(1.0, 0.0, 0.0, 0.75); }\n";
+    GLMContext was = MGLgetCurrentContext();
+    GLMContext a = newCompatContext(NULL), b = a ? newCompatContext(a) : NULL;
+    RelinkKit ka, kb;
+    GLuint vs, fs, prog = 0;
+    unsigned char c[4], *all;
+
+    CHECK(a != NULL && b != NULL);
+    if (!a || !b)
+        goto out;
+
+    MGLsetCurrentContext(a);
+    vs = compiled(GL_VERTEX_SHADER, VS);
+    prog = relinkable(vs, FS_ALPHA, &fs, false);
+    CHECK(prog != 0);
+    if (!prog)
+        goto out;
+
+    MGLsetCurrentContext(b);
+    relinkKit(&kb);
+    glUseProgram(prog);
+    glDisable(MGL_ALPHA_TEST);
+    relinkDraw(&kb, c);
+    CHECK_MSG(isColour(c, 255, 0, 0), "b at first drew %d,%d,%d, want red", c[0], c[1], c[2]);
+
+    MGLsetCurrentContext(a);
+    relinkKit(&ka);
+    mgl_target_bind(&ka.t);
+    glBindVertexArray(ka.vao);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(prog);
+    glEnable(MGL_ALPHA_TEST);
+    glAlphaFunc(GL_LESS, 0.5f);
+    glViewport(0, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    MGLsetCurrentContext(b);
+    relinkDraw(&kb, c);
+    CHECK_MSG(isColour(c, 255, 0, 0), "b between drew %d,%d,%d, want red", c[0], c[1], c[2]);
+
+    MGLsetCurrentContext(a);
+    glDisable(MGL_ALPHA_TEST);
+    glViewport(W / 2, 0, W / 2, H);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    all = mgl_read_rgba8(&ka.t);
+    CHECK(all != NULL);
+    if (all)
+    {
+        mgl_pixel_at(all, &ka.t, W / 4, H / 2, c);
+        CHECK_MSG(isColour(c, 0, 0, 0), "a's draw with LESS drew %d,%d,%d, want nothing", c[0], c[1], c[2]);
+        mgl_pixel_at(all, &ka.t, 3 * W / 4, H / 2, c);
+        CHECK_MSG(isColour(c, 255, 0, 0), "a's draw with the test off drew %d,%d,%d, want red", c[0], c[1], c[2]);
+        free(all);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    relinkKitFree(&ka);
+    glFinish();
+    MGLsetCurrentContext(b);
+    glUseProgram(0);
+    relinkKitFree(&kb);
+    glFinish();
+    MGLsetCurrentContext(a);
+    glDeleteProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+
+out:
+    if (b) destroyGLMContext(b);
+    if (a) destroyGLMContext(a);
+    MGLsetCurrentContext(was);
+}
+
 #endif
 
 #ifdef MGL_COMPAT_PROFILE

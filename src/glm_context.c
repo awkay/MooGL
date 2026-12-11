@@ -242,10 +242,17 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
 
     bzero((void *)ctx, sizeof(GLMContextRec));
 
+    if (!mglMakeDriverStore(ctx))
+    {
+        free(ctx);
+        return NULL;
+    }
+
     ctx->state.share = joinShareGroup(ctx, share);
 
     if (ctx->state.share == NULL)
     {
+        free(ctx->driver_store);
         free(ctx);
         return NULL;
     }
@@ -976,6 +983,11 @@ void destroyGLMContext(GLMContext ctx)
     // still hold them: a deleted one, or one a relink replaced, that only
     // these held goes now
     mglReleasePipelineStages(ctx);
+
+    // the storage of the uniforms the driver writes is this context's own
+    mglFreeDriverStore(ctx);
+    free(ctx->compat_written);
+    ctx->compat_written = NULL;
 
     bool last = leaveShareGroup(ctx);
     MGLShareGroup *group = ctx->state.share;

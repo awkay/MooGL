@@ -2580,7 +2580,13 @@ static void runBytes(id<MTLComputeCommandEncoder> enc, NSUInteger n)
                         GLuint slot_binding = per_element ? res->element_binding[e] : spirv_binding;
                         bool stand_in = false;
 
-                        buf = plain ? plain[slot_binding] : buffers[slot_binding].buf;
+                        // a uniform the driver writes per draw is read from
+                        // this context's storage (mglUniformStorageSlot)
+                        if (plain && spvc_type == SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT && ctx->state.program->driver_ids &&
+                            slot_binding < MAX_UNIFORM_LOCATIONS && ctx->state.program->driver_ids[slot_binding])
+                            buf = *mglUniformStorageSlot(ctx, ctx->state.program, (GLint)slot_binding);
+                        else
+                            buf = plain ? plain[slot_binding] : buffers[slot_binding].buf;
 
                         // a uniform the app never set is not an error in GL
                         if (buf == NULL && spvc_type == SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT)
@@ -13627,22 +13633,26 @@ static const char *mgl_gs_capture_msl =
                      use: ^(id<MTLResource> r) { [enc useResource: r usage: MTLResourceUsageRead]; }];
 }
 
-// whether a stage of the program reads gl_DrawID, worked out once
+// whether a stage of the program reads gl_DrawID, worked out once; two
+// contexts drawing the program may both work it out, to the same answer
 static bool programUsesDrawID(Program *p)
 {
     if (p == NULL)
         return false;
 
-    if (p->uses_draw_id < 0)
+    GLint uses = __atomic_load_n(&p->uses_draw_id, __ATOMIC_RELAXED);
+
+    if (uses < 0)
     {
         const char *msl = p->spirv[_VERTEX_SHADER].msl_str;
         const char *mesh = p->spirv[_MESH_SHADER].msl_str, *task = p->spirv[_TASK_SHADER].msl_str;
 
-        p->uses_draw_id = (msl && strstr(msl, "spvDrawIndex")) || (mesh && strstr(mesh, "spvDrawIndex")) ||
-                          (task && strstr(task, "spvDrawIndex")) ? 1 : 0;
+        uses = (msl && strstr(msl, "spvDrawIndex")) || (mesh && strstr(mesh, "spvDrawIndex")) ||
+               (task && strstr(task, "spvDrawIndex")) ? 1 : 0;
+        __atomic_store_n(&p->uses_draw_id, uses, __ATOMIC_RELAXED);
     }
 
-    return p->uses_draw_id != 0;
+    return uses != 0;
 }
 
 - (void) bindTessVertexBuffersToComputeEncoder: (id<MTLComputeCommandEncoder>) enc
@@ -15809,26 +15819,12 @@ static int formatKind(MTLPixelFormat f)
     return s;
 }
 
-// Whether any stage of the program does image atomics, worked out once per
-// link: it is the one test a draw or dispatch pays for atomicsWereDone
-static bool programImageAtomics(Program *program)
+// Whether any stage of the program does image atomics: the one test a draw or
+// dispatch pays for atomicsWereDone. The link worked it out (noteImageAtomics,
+// program.c) and nothing writes it after, so any context may read it.
+static inline bool programImageAtomics(const Program *program)
 {
-    if (program->image_atomics_for == program->link_serial && program->link_serial)
-        return program->image_atomics;
-
-    GLboolean any = GL_FALSE;
-
-    for (int stage = 0; stage < _MAX_SHADER_TYPES && !any; stage++)
-    {
-        SpirvResourceList *images = &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_STORAGE_IMAGE];
-
-        for (GLuint i = 0; i < images->count && !any; i++)
-            any = images->list[i].atomic;
-    }
-
-    program->image_atomics = any;
-    program->image_atomics_for = program->link_serial;
-    return any;
+    return program->image_atomics;
 }
 
 // whether the current program does atomics on an image unit

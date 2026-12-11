@@ -452,6 +452,8 @@ void mglFreeProgram(GLMContext ctx, Program *ptr)
     mglDropTwins(ctx, ptr);
     free(ptr->wide_line_gs);
     ptr->wide_line_gs = NULL;
+    free(ptr->driver_ids);
+    ptr->driver_ids = NULL;
 
     // no pipeline may go on pointing at it
     for (size_t k = 0; k < STATE(program_pipeline_table).size; k++)
@@ -6809,10 +6811,32 @@ static void dropInactiveStructMembers(Program *pptr)
 
 // What the program interface queries answer from, worked out once the link
 // has succeeded.
+// Whether any stage does image atomics, for the draws that order them
+// (programImageAtomics, MGLRenderer.m). Every link path reflects the program
+// once every stage has been translated, which is what marks an image as used
+// atomically; drawing contexts only read it, so it is never written under
+// one of them.
+static void noteImageAtomics(Program *pptr)
+{
+    GLboolean any = GL_FALSE;
+
+    for (int stage = 0; stage < _MAX_SHADER_TYPES && !any; stage++)
+    {
+        SpirvResourceList *images = &pptr->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_STORAGE_IMAGE];
+
+        for (GLuint i = 0; i < images->count && !any; i++)
+            any = images->list[i].atomic;
+    }
+
+    pptr->image_atomics = any;
+}
+
 static void reflectProgram(GLMContext ctx, Program *pptr)
 {
     void *shaders[_MAX_SHADER_TYPES] = { 0 };
     const char *sources[_MAX_SHADER_TYPES] = { 0 };
+
+    noteImageAtomics(pptr);
 
     mglFreeResourceTable(&pptr->resources);
 
@@ -8157,6 +8181,10 @@ static void linkProgram(GLMContext ctx, GLuint program)
         // the strides its xfb qualifiers give are still the program's to report
         noteShaderCapture(pptr);
         assignUniformLocations(pptr);
+        // it has no driver uniforms of its own; the last link's ids must not
+        // outlive it (mglAssignDriverStorage is not reached from here)
+        free(pptr->driver_ids);
+        pptr->driver_ids = NULL;
         pptr->executable = pptr->executable || pptr->link_status == GL_TRUE;
         pptr->validate_status = pptr->link_status;
         reflectProgram(ctx, pptr);
@@ -8240,6 +8268,9 @@ static void linkProgram(GLMContext ctx, GLuint program)
         pptr->geom.first_loc   = mglFindUniformByName(pptr, "mglGsFirstU");
         pptr->geom.stride_loc  = mglFindUniformByName(pptr, "mglGsStrideU");
         pptr->geom.per_instance_loc = mglFindUniformByName(pptr, "mglGsPerInstanceU");
+
+        // the uniforms the driver writes per draw live in each drawing context
+        mglAssignDriverStorage(pptr);
 
         if (pptr->link_status == GL_TRUE)
         {
@@ -8362,6 +8393,9 @@ static void linkProgram(GLMContext ctx, GLuint program)
     mglCompatForgetBuiltins(pptr);
 #endif
     pptr->tess.patches_loc = mglFindUniformByName(pptr, "mglPatchesU");
+
+    // the uniforms the driver writes per draw live in each drawing context
+    mglAssignDriverStorage(pptr);
 
     // Hand the MSL to Metal now rather than at the first draw. GL callers expect
     // shader problems at link time, and a program that only fails later reports

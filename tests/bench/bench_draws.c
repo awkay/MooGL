@@ -1782,3 +1782,215 @@ const BenchScenario bench_program_relink_every_frame = {
     "one context: the current program's fragment shader recompiled and the program relinked each frame (two sources in turn, from the shader cache), then 200 draws",
     relink_setup, relink_frame, relink_verify, relink_teardown, NULL
 };
+
+/* ---------- draws whose program the driver writes uniforms for before each draw ---------- */
+
+// The geometry, tessellation and transform-feedback emulation, and the alpha
+// test, each have the driver write uniforms of its own before every draw of a
+// program that uses them: these time those draws, nothing else changing.
+enum { EMUL_DRAWS = 500 };
+
+typedef enum { EMUL_GEOMETRY, EMUL_TESS, EMUL_XFB, EMUL_ALPHA_TOGGLE, EMUL_ALPHA_STEADY } EmulKind;
+
+typedef struct {
+    EmulKind kind;
+    const char *vs, *tcs, *tes, *gs, *fs;
+} EmulParam;
+
+typedef struct {
+    const EmulParam *p;
+    BenchTarget t;
+    GLuint vao, vbo, xfb_buf, prog;
+} Emul;
+
+static const char *EMUL_VS =
+    "#version 410 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+static const char *EMUL_FS =
+    "#version 410 core\n"
+    "layout(location = 0) out vec4 frag;\n"
+    "void main() { frag = vec4(0.0, 1.0, 0.0, 0.75); }\n";
+
+static const EmulParam P_EMUL_GEOMETRY = {
+    EMUL_GEOMETRY, NULL, NULL, NULL,
+    "#version 410 core\n"
+    "layout(triangles) in;\n"
+    "layout(triangle_strip, max_vertices = 3) out;\n"
+    "void main() { for (int i = 0; i < 3; i++) { gl_Position = gl_in[i].gl_Position; EmitVertex(); } EndPrimitive(); }\n",
+    NULL
+};
+static const EmulParam P_EMUL_TESS = {
+    EMUL_TESS, NULL,
+    "#version 410 core\n"
+    "layout(vertices = 3) out;\n"
+    "void main() {\n"
+    "    gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;\n"
+    "    if (gl_InvocationID == 0) { gl_TessLevelOuter[0] = 1.0; gl_TessLevelOuter[1] = 1.0;\n"
+    "        gl_TessLevelOuter[2] = 1.0; gl_TessLevelInner[0] = 1.0; }\n"
+    "}\n",
+    "#version 410 core\n"
+    "layout(triangles) in;\n"
+    "void main() { gl_Position = gl_TessCoord.x * gl_in[0].gl_Position + gl_TessCoord.y * gl_in[1].gl_Position +\n"
+    "                            gl_TessCoord.z * gl_in[2].gl_Position; }\n",
+    NULL, NULL
+};
+static const EmulParam P_EMUL_XFB = { EMUL_XFB, NULL, NULL, NULL, NULL, NULL };
+static const EmulParam P_EMUL_ALPHA_TOGGLE = { EMUL_ALPHA_TOGGLE, NULL, NULL, NULL, NULL, NULL };
+static const EmulParam P_EMUL_ALPHA_STEADY = { EMUL_ALPHA_STEADY, NULL, NULL, NULL, NULL, NULL };
+
+static GLuint emulShader(GLuint prog, GLenum type, const char *src)
+{
+    GLuint sh = glCreateShader(type);
+
+    glShaderSource(sh, 1, &src, NULL);
+    glCompileShader(sh);
+    glAttachShader(prog, sh);
+    glDeleteShader(sh);
+    return sh;
+}
+
+static void *emul_setup(const void *param)
+{
+    static const float quad[12] = { -1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1 };
+    const EmulParam *p = param;
+    Emul *s = calloc(1, sizeof *s);
+    GLint ok = 0;
+
+    if (!s || !bench_target(&s->t, 64, 64, 0))
+    {
+        free(s);
+        return NULL;
+    }
+
+    s->p = p;
+    s->prog = glCreateProgram();
+    emulShader(s->prog, GL_VERTEX_SHADER, p->vs ? p->vs : EMUL_VS);
+    if (p->tcs)
+        emulShader(s->prog, GL_TESS_CONTROL_SHADER, p->tcs);
+    if (p->tes)
+        emulShader(s->prog, GL_TESS_EVALUATION_SHADER, p->tes);
+    if (p->gs)
+        emulShader(s->prog, GL_GEOMETRY_SHADER, p->gs);
+    emulShader(s->prog, GL_FRAGMENT_SHADER, p->fs ? p->fs : EMUL_FS);
+    if (p->kind == EMUL_XFB)
+    {
+        static const char *varyings[] = { "gl_Position" };
+
+        glTransformFeedbackVaryings(s->prog, 1, varyings, GL_INTERLEAVED_ATTRIBS);
+    }
+    glLinkProgram(s->prog);
+    glGetProgramiv(s->prog, GL_LINK_STATUS, &ok);
+    if (!ok)
+    {
+        bench_fail("emulated draws: the link failed");
+        glDeleteProgram(s->prog);
+        free(s);
+        return NULL;
+    }
+
+    glGenVertexArrays(1, &s->vao);
+    glBindVertexArray(s->vao);
+    glGenBuffers(1, &s->vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    glEnableVertexAttribArray(0);
+
+    if (p->kind == EMUL_XFB)
+    {
+        glGenBuffers(1, &s->xfb_buf);
+        glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, s->xfb_buf);
+        glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, EMUL_DRAWS * 6 * 4 * sizeof(float), NULL, GL_DYNAMIC_COPY);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, s->xfb_buf);
+    }
+    if (p->kind == EMUL_TESS)
+        glPatchParameteri(GL_PATCH_VERTICES, 3);
+    if (p->kind == EMUL_ALPHA_TOGGLE || p->kind == EMUL_ALPHA_STEADY)
+        glAlphaFunc(GL_GREATER, 0.5f);
+    if (p->kind == EMUL_ALPHA_STEADY)
+        glEnable(GL_ALPHA_TEST);
+
+    glUseProgram(s->prog);
+    return s;
+}
+
+static void emul_frame(void *st, int frame)
+{
+    Emul *s = st;
+    GLenum mode = s->p->kind == EMUL_TESS ? GL_PATCHES : GL_TRIANGLES;
+
+    (void)frame;
+    bench_bind_target(&s->t);
+    glViewport(0, 0, s->t.w, s->t.h);
+    if (s->p->kind == EMUL_XFB)
+        glBeginTransformFeedback(GL_TRIANGLES);
+    for (int i = 0; i < EMUL_DRAWS; i++)
+    {
+        if (s->p->kind == EMUL_ALPHA_TOGGLE)
+        {
+            if (i & 1)
+                glEnable(GL_ALPHA_TEST);
+            else
+                glDisable(GL_ALPHA_TEST);
+        }
+        glDrawArrays(mode, 0, 6);
+    }
+    if (s->p->kind == EMUL_XFB)
+        glEndTransformFeedback();
+}
+
+static int emul_verify(void *st, char *msg, size_t n)
+{
+    Emul *s = st;
+    unsigned char px[4], want[4] = { 0, 255, 0, 191 };
+
+    bench_read(&s->t, 32, 32, px);
+    if (!bench_near(px, want, 2))
+    {
+        snprintf(msg, n, "centre %d,%d,%d,%d, want %d,%d,%d,%d", px[0], px[1], px[2], px[3],
+                 want[0], want[1], want[2], want[3]);
+        return 0;
+    }
+    return 1;
+}
+
+static void emul_teardown(void *st)
+{
+    Emul *s = st;
+
+    glUseProgram(0);
+    glDisable(GL_ALPHA_TEST);
+    glDeleteProgram(s->prog);
+    glDeleteVertexArrays(1, &s->vao);
+    glDeleteBuffers(1, &s->vbo);
+    if (s->xfb_buf)
+        glDeleteBuffers(1, &s->xfb_buf);
+    free(s);
+}
+
+const BenchScenario bench_draws_geometry_shader = {
+    "draws_geometry_shader",
+    "500 identical draws of a program with a pass-through geometry shader (the geometry emulation's per-draw uniforms)",
+    emul_setup, emul_frame, emul_verify, emul_teardown, &P_EMUL_GEOMETRY
+};
+const BenchScenario bench_draws_tessellation = {
+    "draws_tessellation",
+    "500 identical draws of 2 triangle patches through a pass-through tessellation pair (the tessellation emulation's per-draw uniforms)",
+    emul_setup, emul_frame, emul_verify, emul_teardown, &P_EMUL_TESS
+};
+const BenchScenario bench_draws_transform_feedback = {
+    "draws_transform_feedback",
+    "500 identical draws inside one glBeginTransformFeedback capturing gl_Position (the feedback emulation's per-draw uniforms)",
+    emul_setup, emul_frame, emul_verify, emul_teardown, &P_EMUL_XFB
+};
+const BenchScenario bench_draws_alpha_toggle = {
+    "draws_alpha_toggle",
+    "500 draws of one GLSL program, GL_ALPHA_TEST enabled and disabled between them (the alpha test's driver uniforms change every draw)",
+    emul_setup, emul_frame, emul_verify, emul_teardown, &P_EMUL_ALPHA_TOGGLE
+};
+const BenchScenario bench_draws_alpha_steady = {
+    "draws_alpha_steady",
+    "500 identical draws of one GLSL program with GL_ALPHA_TEST on and unchanged (the alpha test's driver uniforms, written once)",
+    emul_setup, emul_frame, emul_verify, emul_teardown, &P_EMUL_ALPHA_STEADY
+};

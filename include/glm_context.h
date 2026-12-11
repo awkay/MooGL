@@ -1398,8 +1398,84 @@ typedef struct Program_t {
     // (made with them, or given them then); @link: what that link made, which
     // stays with the old struct for as long as a context draws with it; @struct:
     // each struct's own bookkeeping.
+    //
+    // THE PER-DRAW BLOCK. A draw reads these (processGLState and the draw
+    // entry points, MGLRenderer.m; the driver uniform writes, uniforms.c), so
+    // they come first, in this order, chosen once: a field added or removed
+    // anywhere after the block cannot move one of them, which has cost draws
+    // up to 6% twice. The assertions after the struct (MGL_PER_DRAW_FIELD)
+    // hold each to directly after the one before; a field joins the block
+    // only with a line there, and shared_contexts.every_program_field_says_
+    // whose_it_is checks that every field in it has one. Big arrays last:
+    // only their first members, or a few elements, are read per draw.
     GLuint dirty_bits;  // @struct
     GLuint name;  // @program
+    GLuint  link_serial;  // @link
+    // moves with every link and every glUniformBlockBinding or
+    // glShaderStorageBlockBinding, in any context of the share group, to a
+    // number no other has had (mglNextMapsSerial): the renderer's buffer maps
+    // for the program are current while it matches
+    GLuint  maps_serial;  // @link
+    // does the vertex stage read gl_DrawID; -1 until the first draw asks
+    GLint   uses_draw_id;  // @link
+    GLint   uses_point_coord;  // @link
+    // where the rewritten gl_NumSamples lives, or -1 when the shader never asked
+    GLint num_samples_loc;  // @link
+    GLint indexed_draw_loc;     // mglIndexedDraw, -1 when gl_BaseVertex is unused @link
+    GLint sample_mask_off_loc;  // @link
+    GLint depth_range_loc;  // @link
+    // the alpha test's two (MGL_COMPAT_PROFILE builds only set them)
+    GLint alpha_func_loc;  // @link
+    GLint alpha_ref_loc;  // @link
+    // The uniforms the driver writes at draw time (alpha test, depth range,
+    // gl_NumSamples, the feedback, geometry, tessellation and mesh emulation,
+    // the compatibility built-ins): per location, the id of the context
+    // storage they live in (mglUniformStorageSlot, uniforms.c), 0 for the
+    // program's own. NULL when the link made none. They are each context's
+    // state, so two contexts drawing the program write their own.
+    GLushort *driver_ids;  // @link
+    // where the old built-in uniforms (gl_ModelViewMatrix and the rest) live
+    // in this program, found at the first draw after a link (compatibility
+    // contexts; NULL in the others)
+    void *compat_cache;  // @link
+    // per location, where its uniform sits in spirv_resources_list (as list
+    // indices, never pointers). Dropped by mglForgetUniformSlots whenever
+    // those lists change and built again (mglBuildUniformSlots) once they
+    // have, never lazily from a draw; without one the lookups scan.
+    struct MglUniformSlot_t *uniform_slots;  // @link
+    GLint uniform_slot_count;  // @link
+    GLboolean uniform_slots_built;  // @link
+    // a link has succeeded at least once, so there is something to run
+    GLboolean executable;  // @link
+    // the geometry stage takes a different primitive than tessellation makes:
+    // it links, but GL refuses to draw with it
+    GLboolean tess_geom_mismatch;  // @link
+    // whether any stage does image atomics: written at the end of a link,
+    // which translated every stage, and only read after (a draw orders the
+    // atomics of such a program, MGLRenderer.m)
+    GLboolean image_atomics;  // @link
+    // gl_CullDistance drops whole primitives, which Metal cannot do; the
+    // program draws through a copy with a geometry stage, which does
+    CullInfo cull;  // @link
+    TessInfo tess;  // @link
+    CaptureInfo xfb;  // @link
+    Spirv spirv[_MAX_SHADER_TYPES];  // @link
+    MglBindlessSets bindless[_MAX_SHADER_TYPES];  // @link
+    // entries in a stage's texture argument buffer, 0 when it binds directly
+    GLuint tex_table[_MAX_SHADER_TYPES];  // @link
+    // GL's view of the program's resources, for the interface queries
+    MglResourceTable resources;  // @link
+    // indexed by the SPIRV-Cross resource enum, whose highest value has grown
+    // over time; sized to cover it rather than to MGL's own shorter list
+    SpirvResourceList spirv_resources_list[_MAX_SHADER_TYPES][MAX_SPVC_RESOURCE_TYPES];  // @link
+    // a geometry shader becomes a compute pass plus a generated vertex shader
+    // (a draw reads compute_src, its first fields)
+    GeometryInfo geom;  // @link
+    // uniform values belong to the program, not the context (a draw reads
+    // elem_size when it writes a driver uniform)
+    UniformConstants uniform_constants;  // @link
+    // END OF THE PER-DRAW BLOCK
+    //
     int refcount;  // @struct
     GLboolean delete_status;  // @program
     Shader *shader_slots[_MAX_SHADER_TYPES];  // @program
@@ -1412,23 +1488,11 @@ typedef struct Program_t {
     // gets its own copies. kept_glsl is borrowed by linked_glsl_program.
     glslang_shader_t *link_glsl[_MAX_SHADER_TYPES][1 + MGL_STAGE_EXTRA_UNITS];  // @link
     glslang_shader_t *kept_glsl[_MAX_SHADER_TYPES][1 + MGL_STAGE_EXTRA_UNITS];  // @link
-    // a link has succeeded at least once, so there is something to run
-    GLboolean executable;  // @link
     GLuint pipeline_refs;   // stages of program pipeline objects naming it, bound or not @struct
     GLuint links_made;              // stages linked, from glslang or the shader cache @link
     // the shader cache has all this link needs, so glslang is not run (program.c)
     GLboolean link_from_cache;  // @link
     char cache_key[65];             // the link's key in the shader cache, empty when it has none @link
-    // the geometry stage takes a different primitive than tessellation makes:
-    // it links, but GL refuses to draw with it
-    GLboolean tess_geom_mismatch;  // @link
-    Spirv spirv[_MAX_SHADER_TYPES];  // @link
-    // indexed by the SPIRV-Cross resource enum, whose highest value has grown
-    // over time; sized to cover it rather than to MGL's own shorter list
-    SpirvResourceList spirv_resources_list[_MAX_SHADER_TYPES][MAX_SPVC_RESOURCE_TYPES];  // @link
-    MglBindlessSets bindless[_MAX_SHADER_TYPES];  // @link
-    // entries in a stage's texture argument buffer, 0 when it binds directly
-    GLuint tex_table[_MAX_SHADER_TYPES];  // @link
     // the uniforms declared inside uniform blocks, which GL lists as active
     // uniforms in their own right
     SpirvResourceList block_uniforms[_MAX_SHADER_TYPES];  // @link
@@ -1441,46 +1505,16 @@ typedef struct Program_t {
     GLboolean link_status;  // @program
     GLboolean validate_status;  // @program
     char *log;  // @program
-    // uniform values belong to the program, not the context
-    UniformConstants uniform_constants;  // @link
     GLboolean separable;  // @program
     GLboolean binary_retrievable_hint;  // @program
-    // where the rewritten gl_NumSamples lives, or -1 when the shader never asked
-    GLint num_samples_loc;  // @link
-    GLint indexed_draw_loc;     // mglIndexedDraw, -1 when gl_BaseVertex is unused @link
     GLint nv_first_loc[2];      // GL_NV_mesh_shader's first group: task, mesh @link
-    GLint sample_mask_off_loc;  // @link
-    GLint depth_range_loc;  // @link
     // the samplers and images as GL lists them: once each, and one per
     // element of an array of structs
     struct SpirvResource_t *opaque_views;  // @link
     GLuint opaque_view_count;  // @link
-    // per location, where its uniform sits in spirv_resources_list (as list
-    // indices, never pointers). Dropped by mglForgetUniformSlots whenever
-    // those lists change and built again (mglBuildUniformSlots) once they
-    // have, never lazily from a draw; without one the lookups scan.
-    struct MglUniformSlot_t *uniform_slots;  // @link
-    GLint uniform_slot_count;  // @link
-    GLboolean uniform_slots_built;  // @link
-    // the driver's per-draw uniforms as last written to this program's
-    // storage; a bit per uniform says the value below is what storage holds
-    struct {
-        GLuint valid;
-        GLint num_samples, indexed, sample_mask_off, alpha_func;
-        GLfloat depth_range[3], alpha_ref;
-    } driver_cache;  // @link
     // GLSL ES 1.00 may bind two inputs to one attribute; the second reads a
     // spare Metal attribute, and this is the GL one plus 1 for each spare
     GLubyte attrib_alias[31];  // @link
-#ifdef MGL_COMPAT_PROFILE
-    GLint alpha_func_loc;  // @link
-    GLint alpha_ref_loc;  // @link
-#endif
-#ifdef MGL_COMPAT_CONTEXTS
-    // where the old built-in uniforms (gl_ModelViewMatrix and the rest) live
-    // in this program, found at the first draw after a link
-    void *compat_cache;  // @link
-#endif
     // the subroutine index chosen per subroutine uniform location, per stage
     GLuint *subroutine_values[_MAX_SHADER_TYPES];  // @link
     // what the subroutine rewrite found, copied at link so the program keeps
@@ -1500,8 +1534,6 @@ typedef struct Program_t {
     // bit each; zero when the shader leaves capture to the API
     GLuint   xfb_shader_buffers;  // @link
     GLint    xfb_shader_strides[MGL_XFB_MAX_BUFFERS];  // @link
-    CaptureInfo xfb;  // @link
-    TessInfo tess;  // @link
     // GL_EXT_mesh_shader, read out of the SPIR-V at link time
     struct {
         GLuint task_size[3];
@@ -1511,16 +1543,11 @@ typedef struct Program_t {
         GLenum output_type;
         GLuint payload_size;    // 0 when it could not be worked out
     } mesh;  // @link
-    // a geometry shader becomes a compute pass plus a generated vertex shader
-    GeometryInfo geom;  // @link
     // the geometry shader that was linked: the attached one, or one MGL made
     // to carry point-mode isolines, which Metal cannot draw on its own
     struct Shader_t *geom_shader;  // @link
     struct Shader_t *synthetic_gs;  // @link
     Spirv gs_passthrough;  // @link
-    // gl_CullDistance drops whole primitives, which Metal cannot do; the
-    // program draws through a copy with a geometry stage, which does
-    CullInfo cull;  // @link
     // With no fragment shader the vertex function is built to return nothing,
     // for GL_RASTERIZER_DISCARD; this second one still returns a position,
     // so depth and stencil are drawn when the raster is on
@@ -1538,8 +1565,6 @@ typedef struct Program_t {
     // buffers, for GL_FRONT_AND_BACK and GL_LEFT; made the first time a draw
     // needs it
     Spirv fs_both;  // @link
-    // GL's view of the program's resources, for the interface queries
-    MglResourceTable resources;  // @link
     // glBindAttribLocation and glBindFragDataLocation(Indexed), applied at link
     struct { char *name; GLuint location; GLuint index; } attrib_binds[32], frag_binds[32];  // @program
     GLint attrib_bind_count, frag_bind_count;  // @program
@@ -1550,32 +1575,19 @@ typedef struct Program_t {
     char   *unit_src[_MAX_SHADER_TYPES][MGL_STAGE_EXTRA_UNITS];  // @link
     // the stage as the preprocessor left it, which is what declares what
     char   *stage_pp_src[_MAX_SHADER_TYPES];  // @link
-    GLuint  link_serial;  // @link
     // for each macro the renderer selects per stage (kFnSelectors, by index),
     // the stages whose MSL fences it, a bit per stage in the low word, worked
     // out once per link: valid while the high word is link_serial + 1. One
     // word each, read and written atomically, since two contexts of a share
-    // group may work it out at once.
+    // group may work it out at once. Outside the per-draw block: read when the
+    // program or a texture changes, not per draw.
     uint64_t fn_stages[MGL_FN_MACRO_COUNT];  // @link
-    // moves with every link and every glUniformBlockBinding or
-    // glShaderStorageBlockBinding, in any context of the share group, to a
-    // number no other has had (mglNextMapsSerial): the renderer's buffer maps
-    // for the program are current while it matches
-    GLuint  maps_serial;  // @link
-    // does the vertex stage read gl_DrawID; -1 until the first draw asks
-    GLint   uses_draw_id;  // @link
-    GLint   uses_point_coord;  // @link
     GLboolean linked_separable;     // PROGRAM_SEPARABLE as of the last link @link
     // this program again with a geometry stage MGL makes, one set for each
     // context that draws with it (wide_lines.c)
     struct MglTwinSet *twins;  // @link
     // on a twin: the geometry stage it links with, made by MGL
     char *wide_line_gs;  // @program
-    // whether any stage does image atomics, worked out for the link whose
-    // link_serial is image_atomics_for (programImageAtomics in MGLRenderer.m)
-    GLuint  image_atomics_for;  // @link
-    GLboolean image_atomics;  // @link
-    // (at the end, where they move none of the fields a draw reads)
     // replaced by a relink made while other contexts may draw with it
     // (publishRelink, program.c): no name finds it any more, and the contexts
     // still drawing with it move to the struct that replaced it when they bind
@@ -1592,6 +1604,46 @@ typedef struct Program_t {
     struct Program_t *replaced;  // @struct
     struct Program_t *replaced_next;  // @struct
 } Program;
+
+// Program's per-draw block (above): each field directly after the one before
+// it, so nothing can be put between them, and the first at the start
+#define MGL_PROGRAM_MEMBER(f) (((Program *)0)->f)
+#define MGL_PER_DRAW_FIELD(f, prev)                                                           \
+    _Static_assert(__builtin_offsetof(Program, f) ==                                         \
+                       ((__builtin_offsetof(Program, prev) + sizeof MGL_PROGRAM_MEMBER(prev) + \
+                         _Alignof(__typeof__(MGL_PROGRAM_MEMBER(f))) - 1) &                   \
+                        ~(_Alignof(__typeof__(MGL_PROGRAM_MEMBER(f))) - 1)),                  \
+                   "Program's per-draw block: " #f " must follow " #prev)
+_Static_assert(__builtin_offsetof(Program, dirty_bits) == 0, "Program's per-draw block comes first");
+MGL_PER_DRAW_FIELD(name, dirty_bits);
+MGL_PER_DRAW_FIELD(link_serial, name);
+MGL_PER_DRAW_FIELD(maps_serial, link_serial);
+MGL_PER_DRAW_FIELD(uses_draw_id, maps_serial);
+MGL_PER_DRAW_FIELD(uses_point_coord, uses_draw_id);
+MGL_PER_DRAW_FIELD(num_samples_loc, uses_point_coord);
+MGL_PER_DRAW_FIELD(indexed_draw_loc, num_samples_loc);
+MGL_PER_DRAW_FIELD(sample_mask_off_loc, indexed_draw_loc);
+MGL_PER_DRAW_FIELD(depth_range_loc, sample_mask_off_loc);
+MGL_PER_DRAW_FIELD(alpha_func_loc, depth_range_loc);
+MGL_PER_DRAW_FIELD(alpha_ref_loc, alpha_func_loc);
+MGL_PER_DRAW_FIELD(driver_ids, alpha_ref_loc);
+MGL_PER_DRAW_FIELD(compat_cache, driver_ids);
+MGL_PER_DRAW_FIELD(uniform_slots, compat_cache);
+MGL_PER_DRAW_FIELD(uniform_slot_count, uniform_slots);
+MGL_PER_DRAW_FIELD(uniform_slots_built, uniform_slot_count);
+MGL_PER_DRAW_FIELD(executable, uniform_slots_built);
+MGL_PER_DRAW_FIELD(tess_geom_mismatch, executable);
+MGL_PER_DRAW_FIELD(image_atomics, tess_geom_mismatch);
+MGL_PER_DRAW_FIELD(cull, image_atomics);
+MGL_PER_DRAW_FIELD(tess, cull);
+MGL_PER_DRAW_FIELD(xfb, tess);
+MGL_PER_DRAW_FIELD(spirv, xfb);
+MGL_PER_DRAW_FIELD(bindless, spirv);
+MGL_PER_DRAW_FIELD(tex_table, bindless);
+MGL_PER_DRAW_FIELD(resources, tex_table);
+MGL_PER_DRAW_FIELD(spirv_resources_list, resources);
+MGL_PER_DRAW_FIELD(geom, spirv_resources_list);
+MGL_PER_DRAW_FIELD(uniform_constants, geom);
 
 // the storage buffer binding a wireframe's edge masks are read from, the last
 #define MGL_WIDE_HIDE_BINDING 95
@@ -1971,6 +2023,13 @@ bool mglTextureObjectParam(const Texture *tex, GLenum pname, GLint *out);
 void mglResetImageUnit(GLMContext ctx, GLuint unit);
 GLint mglFindNumSamplesLocation(Program *pptr);
 GLint mglFindUniformByName(Program *pptr, const char *name);
+// the uniforms the driver writes per draw, in each drawing context's storage
+// (uniforms.c): marked at the end of a link, found per location, freed with
+// the context
+void mglAssignDriverStorage(Program *pptr);
+struct Buffer_t **mglUniformStorageSlot(struct GLMContextRec_t *ctx, Program *pptr, GLint location);
+bool mglMakeDriverStore(struct GLMContextRec_t *ctx);
+void mglFreeDriverStore(struct GLMContextRec_t *ctx);
 bool mglUniformIsActive(Program *p, const char *name);
 GLint mglArrayOfArraysElement(const char *subs, const GLint *dims, GLint dim_count);
 void mglWriteNumSamples(GLMContext ctx, Program *pptr, GLint samples);
@@ -2509,6 +2568,26 @@ typedef struct GLMContextRec_t {
 
 
     void (* error_func)(GLMContext ctx, const char *func, GLenum type);
+
+    // (at the end, where they move none of the fields a draw reads)
+    // The storage of the uniforms the driver writes at draw time, indexed by
+    // a program's driver_ids less one: this context's own, shared by every
+    // program it draws (each writes them before it draws), so a value is
+    // written once, not once per program, and never into storage another
+    // context is drawing from. Made with the context (mglMakeDriverStore),
+    // MGL_DRIVER_STORE_FIRST slots, and grown for the uniforms past them.
+    struct Buffer_t **driver_store;
+    GLuint driver_store_count;
+    // what was last written there; a bit per uniform says the value below is
+    // what the storage holds (driverUniformWrite, uniforms.c)
+    struct {
+        GLuint valid;
+        GLint num_samples, indexed, sample_mask_off, alpha_func;
+        GLfloat depth_range[3], alpha_ref;
+    } driver_cache;
+    // the compatibility built-ins' values last written to driver_store,
+    // allocated at the first draw that writes one (compat_ff.c)
+    void *compat_written;
 } GLMContextRec;
 
 // GL 4.6 5.3.3 rule 4: binding an object, or a framebuffer it is attached to

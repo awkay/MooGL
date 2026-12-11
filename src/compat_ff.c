@@ -978,19 +978,47 @@ static const Builtin builtins[] = {
 typedef struct {
     GLint loc;
     short builtin, index;
-    GLfloat last[16];
-    bool written;
 } CacheEntry;
 
+// Where a program's built-ins are, worked out from its link at the first draw
+// and never changed after: any context drawing the program reads it, so it is
+// put in place whole (mglCompatWriteBuiltins).
 struct MGLBuiltinCache_t {
     CacheEntry *e;
     int n;
-    // what every value() input was when each entry last matched what it
-    // computed: with all of them the same, no entry can differ
-    bool settled;
-    GLuint compat_id, matrix_serial, values_serial;
-    GLfloat point_size;
+    // every entry lives in the context's storage (a driver id): only then
+    // may a context skip a write against its own last value. A built-in that
+    // got no id (out of memory, driverIdFor) is in the program's storage,
+    // which another context may have written.
+    bool all_own;
 };
+
+// What a context last wrote of each built-in, into its own storage of the
+// uniforms the driver writes (driver_ids, uniforms.c), which every program it
+// draws shares. A slot per built-in element, allocated at the context's
+// first draw that writes one (ctx->compat_written).
+#define MGL_BUILTIN_ELEMENTS 8
+_Static_assert(MGL_COMPAT_UNITS <= MGL_BUILTIN_ELEMENTS && MGL_COMPAT_LIGHTS <= MGL_BUILTIN_ELEMENTS &&
+               MGL_COMPAT_PLANES <= MGL_BUILTIN_ELEMENTS, "a built-in array is longer than its slots");
+
+typedef struct {
+    GLfloat last[16];
+    bool written;
+} WrittenBuiltin;
+
+// A context switching between programs keeps, for the last few it drew,
+// whether every entry of theirs was written since the inputs last changed.
+#define MGL_SETTLED_PROGRAMS 16
+
+typedef struct {
+    // what every value() input was, and a count moved on when one changes
+    GLuint compat_id, matrix_serial, values_serial, epoch;
+    GLfloat point_size;
+    // the programs (by link_serial, which no two links share) whose entries
+    // all matched what value() computed at that epoch: none can differ
+    GLuint settled_link[MGL_SETTLED_PROGRAMS], settled_epoch[MGL_SETTLED_PROGRAMS];
+    WrittenBuiltin slot[];
+} WrittenBuiltins;
 
 static void transpose4(const GLfloat *m, GLfloat *t)
 {
@@ -1126,6 +1154,7 @@ static struct MGLBuiltinCache_t *buildCache(GLMContext ctx, Program *prog)
     if (cache == NULL)
         return NULL;
 
+    cache->all_own = prog->driver_ids != NULL;
     ctx->error_suppress++;
 
     for (int b = 0; b < NUM_BUILTINS; b++)
@@ -1164,12 +1193,59 @@ static struct MGLBuiltinCache_t *buildCache(GLMContext ctx, Program *prog)
             cache->e[cache->n].builtin = (short)b;
             cache->e[cache->n].index = (short)i;
             cache->n++;
+            if (prog->driver_ids == NULL || loc >= MAX_UNIFORM_LOCATIONS || prog->driver_ids[loc] == 0)
+                cache->all_own = false;
         }
     }
     ctx->error_suppress--;
     STATE(error) = err;
 
     return cache;
+}
+
+// The built-ins a link has, for the storage of the uniforms the driver
+// writes (mglAssignDriverStorage, uniforms.c). Looked up by name only for
+// the built-in variables the program declares: all of them, several hundred
+// names with their elements, cost every link a fifth of a millisecond.
+static bool declaresVariable(Program *prog, const char *var, size_t n)
+{
+    for (int stage = 0; stage < _MAX_SHADER_TYPES; stage++)
+    {
+        SpirvResourceList *list = &prog->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT];
+
+        for (GLuint i = 0; i < list->count; i++)
+        {
+            const char *name = list->list[i].name;
+
+            if (name && !strncmp(name, var, n) && (name[n] == 0 || name[n] == '[' || name[n] == '.'))
+                return true;
+        }
+    }
+
+    return false;
+}
+
+void mglCompatMarkBuiltins(Program *prog, void (*mark)(Program *, GLint))
+{
+    for (int b = 0; b < NUM_BUILTINS; b++)
+    {
+        int count = builtins[b].count ? builtins[b].count : 1;
+
+        if (!declaresVariable(prog, builtins[b].name, strcspn(builtins[b].name, "[.")))
+            continue;
+
+        for (int i = 0; i < count; i++)
+        {
+            char name[96];
+
+            if (builtins[b].count)
+                snprintf(name, sizeof(name), builtins[b].name, i);
+            else
+                snprintf(name, sizeof(name), "%s", builtins[b].name);
+
+            mark(prog, mglUniformLocationOf(prog, name));
+        }
+    }
 }
 
 void mglCompatForgetBuiltins(Program *prog)
@@ -1327,12 +1403,41 @@ void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
         }
     }
 
-    if (prog->compat_cache == NULL)
-        prog->compat_cache = buildCache(ctx, prog);
+    // made by the first context to draw the program; another may be making
+    // it at the same time, and keeps the one put in place first
+    cache = (struct MGLBuiltinCache_t *)__atomic_load_n(&prog->compat_cache, __ATOMIC_ACQUIRE);
+    if (cache == NULL)
+    {
+        void *made = buildCache(ctx, prog), *none = NULL;
 
-    cache = (struct MGLBuiltinCache_t *)prog->compat_cache;
+        if (made && !__atomic_compare_exchange_n(&prog->compat_cache, &none, made, false,
+                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        {
+            free(((struct MGLBuiltinCache_t *)made)->e);
+            free(made);
+        }
+
+        cache = (struct MGLBuiltinCache_t *)__atomic_load_n(&prog->compat_cache, __ATOMIC_ACQUIRE);
+    }
+
     if (cache == NULL || cache->n == 0)
         return;
+
+    WrittenBuiltins *w = (WrittenBuiltins *)ctx->compat_written;
+
+    if (w == NULL)
+    {
+        w = (WrittenBuiltins *)calloc(1, sizeof(WrittenBuiltins) +
+                                         (size_t)NUM_BUILTINS * MGL_BUILTIN_ELEMENTS * sizeof(WrittenBuiltin));
+        if (w == NULL)
+            return;
+        ctx->compat_written = w;
+    }
+
+    // without the context's storage (driver_ids) for every one, the program's
+    // own holds some values, which another context may have written: every
+    // one is written
+    bool own = cache->all_own;
 
     // value() reads only the matrices (matrix_serial), the lights, materials,
     // light model, clip planes, texgen planes, texture environment and fog
@@ -1340,15 +1445,25 @@ void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
     {
         GLfloat ps = STATE_VAR(point_size);
 
-        if (cache->settled && cache->compat_id == C->id && cache->matrix_serial == C->matrix_serial &&
-            cache->values_serial == C->values_serial && !memcmp(&cache->point_size, &ps, sizeof ps))
+        GLuint h = prog->link_serial % MGL_SETTLED_PROGRAMS;
+
+        if (w->epoch == 0 || w->compat_id != C->id || w->matrix_serial != C->matrix_serial ||
+            w->values_serial != C->values_serial || memcmp(&w->point_size, &ps, sizeof ps))
+        {
+            w->epoch++;
+            w->compat_id = C->id;
+            w->matrix_serial = C->matrix_serial;
+            w->values_serial = C->values_serial;
+            w->point_size = ps;
+        }
+        else if (own && w->settled_link[h] == prog->link_serial && w->settled_epoch[h] == w->epoch)
             return;
 
-        cache->settled = true;
-        cache->compat_id = C->id;
-        cache->matrix_serial = C->matrix_serial;
-        cache->values_serial = C->values_serial;
-        cache->point_size = ps;
+        if (own)
+        {
+            w->settled_link[h] = prog->link_serial;
+            w->settled_epoch[h] = w->epoch;
+        }
     }
 
     ctx->error_suppress++;
@@ -1358,10 +1473,11 @@ void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
     {
         CacheEntry *e = &cache->e[i];
         const Builtin *b = &builtins[e->builtin];
+        WrittenBuiltin *wb = &w->slot[e->builtin * MGL_BUILTIN_ELEMENTS + e->index];
         GLfloat v[16];
         int n = value(ctx, b->what, e->index, v);
 
-        if (n == 0 || (e->written && !memcmp(e->last, v, (size_t)n * sizeof(GLfloat))))
+        if (n == 0 || (own && wb->written && !memcmp(wb->last, v, (size_t)n * sizeof(GLfloat))))
             continue;
 
         // into prog, the struct this context draws with: by name would reach
@@ -1375,8 +1491,8 @@ void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
             default: mglWriteProgramUniformFloats(ctx, prog, e->loc, v, 0, 1); break;
         }
 
-        memcpy(e->last, v, (size_t)n * sizeof(GLfloat));
-        e->written = true;
+        memcpy(wb->last, v, (size_t)n * sizeof(GLfloat));
+        wb->written = true;
     }
 
     ctx->uniform_kept_write--;

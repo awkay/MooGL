@@ -3327,6 +3327,76 @@ GPU_TEST(compat_profile, builtin_matrices_follow_a_change_after_an_unchanged_dra
     closeCompat(c, &t);
 }
 
+// Two GLSL programs reading different built-ins, both drawn between two
+// moves of the modelview, one of them twice: every draw lands where the
+// matrices of its moment put it. A guard: it
+// passed before the built-ins moved into each context's storage, which the
+// two programs now share there, each remembered as written (or not) for the
+// matrices of its moment (mglCompatWriteBuiltins).
+GPU_TEST(compat_profile, two_programs_reading_different_builtins_follow_the_matrices_in_turn)
+{
+    static const char *vs_mvp =
+        "#version 120\n"
+        "void main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; gl_FrontColor = gl_Color; }\n";
+    static const char *vs_split =
+        "#version 120\n"
+        "void main() { gl_Position = gl_ProjectionMatrix * (gl_ModelViewMatrix * gl_Vertex); gl_FrontColor = gl_Color; }\n";
+    static const char *fs = "#version 120\nvoid main() { gl_FragColor = gl_Color; }\n";
+    static const struct { int prog; float r, g, b; } draws[] = {
+        { 0, 0, 1, 0 }, { 1, 0, 0, 1 }, { 0, 1, 0, 0 }, { 1, 1, 1, 0 },
+    };
+    MGLTestTarget t;
+    unsigned char px[4];
+    GLMContext c = openCompat(&t);
+    GLuint prog[2];
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog[0] = linkUnits(vs_mvp, &fs, 1);
+    prog[1] = linkUnits(vs_split, &fs, 1);
+    CHECK(prog[0] != 0 && prog[1] != 0);
+    if (!prog[0] || !prog[1])
+    {
+        closeCompat(c, &t);
+        return;
+    }
+
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, W, 0, H, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+
+    // in each column the other program draws white first, then the column's
+    // own twice, the second with nothing changed; then one column on
+    for (int i = 0; i < 4; i++)
+    {
+        glUseProgram(prog[!draws[i].prog]);
+        glColor3f(1, 1, 1);
+        glRectf(0, 0, W / 4, H);
+        glUseProgram(prog[draws[i].prog]);
+        glColor3f(draws[i].r, draws[i].g, draws[i].b);
+        glRectf(0, 0, W / 4, H);
+        glRectf(0, 0, W / 4, H);
+        glTranslatef(W / 4, 0, 0);
+    }
+
+    for (int i = 0; i < 4; i++)
+    {
+        pixel(&t, i * W / 4 + W / 8, H / 2, px);
+        CHECK_MSG(IS(px, (int)draws[i].r * 255, (int)draws[i].g * 255, (int)draws[i].b * 255),
+                  "column %d drew %d %d %d", i, px[0], px[1], px[2]);
+    }
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog[0]);
+    glDeleteProgram(prog[1]);
+    closeCompat(c, &t);
+}
+
 // gl_TextureMatrix is a built-in too: loading, multiplying and popping the
 // texture stack between draws of one program each reach the next draw.
 GPU_TEST(compat_profile, texture_matrix_changes_reach_a_glsl_program)

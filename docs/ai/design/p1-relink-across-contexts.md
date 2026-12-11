@@ -144,7 +144,7 @@ Every field of `Program` (include/glm_context.h) carries a mark. `shared_context
   - every `Spirv` (Metal libraries and functions, and the variants built from them);
   - reflection, bindless and opaque-view tables;
   - uniform storage (`uniform_constants`) and its slots;
-  - the driver-uniform locations and `driver_cache`;
+  - the driver-uniform locations and `driver_ids` (the values themselves are each context's, below);
   - subroutines;
   - the linked feedback varyings;
   - `xfb`, `tess`, `mesh`, `geom` and `cull` info;
@@ -203,19 +203,67 @@ What depended on the mark, checked:
 - glGetProgramBinary and glProgramBinary: MooGL exposes no binary formats. The first always fails, and the second marks the program unlinked and fails, on whatever struct the name finds.
 - glValidateProgram looks only at the struct the name finds now (are stages linked), and sets that struct's `validate_status` and log. Both are @program, made fresh by every link, as before.
 
-## Not fixed here: per-context state written into a shared program
+## Per-context state written into a shared program (the next commit)
 
-Drawing contexts write into the program they draw with:
-- the driver uniforms on every draw (alpha test, depth range, gl_NumSamples, indexed draw, sample-mask, NV mesh first), into its uniform storage and `driver_cache`;
-- `compat_cache` (MGL_COMPAT_CONTEXTS), built lazily with no lock.
+Drawing contexts wrote into the program they draw with:
+- the driver uniforms on every draw: the alpha test, depth range, gl_NumSamples, indexed draw, sample-mask switch, NV mesh first, the feedback (`mglXfb*U`), geometry (`mglGs*U`) and tessellation (`mglPatchesU`) emulation, into its uniform storage, with the last values in `Program.driver_cache`;
+- the compatibility built-ins (`mglCompatWriteBuiltins`), into its storage, with `compat_cache` built lazily with no lock and the last values in it;
+- two draw-time memos, `image_atomics_for`/`image_atomics` and `uses_draw_id`, with plain stores. The first was not benign: it stored the value and then the tag, so another core could see the tag first (both the compiler and ARM may reorder the stores), read false for a program that does image atomics, and leave that draw's atomics unordered.
 
-Two contexts drawing ONE struct therefore get each other's values. They race on creating the storage lazily (both see NULL), and a rename under another thread's memcpy can crash.
+So two contexts drawing ONE struct on two threads wrote each other's values, and raced on the storage's dirty bits, bind serial and bytes. This is independent of relinks.
+- **Reviewer's probe, no relinks, alpha mode** (two threads toggling the alpha test, both GREATER 0.5 against alpha 0.75): 1 to 10 blue (discarded) columns per ~250K draws. No context ever writes a function or reference that discards.
+- **Plain mode:** 0 in ~2M draws.
+- **One drawing thread:** 0 in ~650K draws.
 
-This is independent of relinks: the reviewer's probe without relinks drew a wrong column. With relinks it crashes there more often, because every context converges on a fresh struct, whose storage is empty, at once. It is the next commit: driver uniforms as per-context state.
+**It needs two threads.**
+- On one thread, every interleaving tried draws right: the `seq` probe ran 24K draws per context, column- and frame-interleaved. So did `two_contexts_drawing_one_program_each_apply_their_own_alpha_test` and `a_driver_uniform_another_context_wrote_is_sent_again_by_this_one`; both are guards.
+- The reason is that every send copies the bytes at encode time (inline `setBytes`, or the plain table's arena copy), and the bind serial moves whenever anyone consumes the dirty bits.
 
-Two contexts calling glUniform* on one program at once, without synchronisation, is the application's race on the program's state. It is the same storage, though, and is taken up with that commit.
+**What ThreadSanitizer names on the probe (6 s, alpha mode, no relinks), f2b7803:**
+- `consumeBufferBits` ×13 on a uniform Buffer's dirty bits and serial (two renderers);
+- `driverUniformWrite` ×5 and `noteUniformStorageWrite` ×2 (the shared `driver_cache`);
+- `initBufferData` ×2 (bytes written under another thread's send);
+- `sendBytes`, `bindFragmentBuffersToCurrentRenderEncoder` and `updateDirtyBaseBufferList` (reading those bytes and bits);
+- `mglCompatWriteBuiltins` and `programImageAtomics`.
+
+The exact bytes behind a given blue column were not isolated: a discard needs a function value that no context writes. But every report is on the shared storage, and with the commit below the same run reports none of them, and the blue columns go away (Measured).
+
+**The mechanism.** The driver's uniforms are state of the context that draws, so they live in it.
+- At the end of a link (`mglAssignDriverStorage`), each location of a uniform the driver writes gets an id: one per variable name for the process (`driverIdFor`), the variable's own name without element or member. Struct members and arrays of structs (`mgl_LightSource[8]`) live in the buffer of the whole variable, whose layout is its type's, declared once in compat_glsl.c.
+- The ids are `Program.driver_ids` (@link, NULL when there are none). The six uniforms `driver_cache` keeps (gl_NumSamples, indexed draw, sample-mask switch, depth range, alpha function and reference) have fixed ids 1 to 6, and a context's store is made with the context, with room for them; a program whose id table cannot be allocated fails to link (GL_OUT_OF_MEMORY may be generated by any command, GL 4.6 2.3.1). So the context's storage is the only place they live, and a draw's write trusts `driver_cache` without asking the program: an unchanged value costs the same instructions as before the commit. (Other driver uniforms can still fall back to the program's storage when memory for a new name runs out; none of them is cached.)
+- The compatibility built-ins are marked by name only for the built-in variables the program declares (`mglCompatMarkBuiltins`). Looking up all of them, several hundred names with their elements, made every link in a compatibility context cost about 0.16 ms more (`program_relink_every_frame`, +20%).
+- `mglUniformStorageSlot(ctx, p, location)` returns `ctx->driver_store[id - 1]` for such a location and the program's own slot otherwise. Every write (`programUniformWritePlain`, `writeStructLeaf`), the default buffer, `driverUniformHolds`, `glGetUniform` and the renderer's map build go through it.
+- A context's buffer for a name serves every program it draws, since each writes the value before it draws; so a value is written once per change, not once per program.
+- `driver_cache` moved to the context; a program reset no longer touches it.
+- The compatibility built-ins keep, per program, only where its built-ins are (`compat_cache`, made once and put in place by compare-and-swap). The last values written, and which recent programs (by `link_serial`) are settled at the current inputs, are the context's (`ctx->compat_written`).
+- `image_atomics` is worked out by `noteImageAtomics` in `reflectProgram`, which every link path calls after it has translated every stage, and only read at draw time; its tag is gone. A knock-out on one link path alone was not caught by the atomics tests (none links a geometry or tessellation program), which is why it sits where all of them pass. `uses_draw_id` is a single value, the same whoever works it out, loaded and stored atomically.
+- New context fields are at the end of `GLMContextRec`.
+
+**Program's per-draw block.** Removing two fields from the middle of `Program` moved every field after them and changed draw times by up to 6%, as adding fields to its middle did in the commit before. The fields a draw reads (from `processGLState`, the draw entry points and the driver-uniform writes) now come first, in an order chosen once, ending with the big arrays of which a draw reads only a few elements (`spirv`, `spirv_resources_list`, `geom`, `uniform_constants`). An assertion after the struct (`MGL_PER_DRAW_FIELD`) holds each directly after the one before, so a field put between them does not compile, and `shared_contexts.every_program_field_says_whose_it_is` checks that the block comes first and that each of its fields has an assertion. A field added or removed after the block cannot move one in it. It does not remove the effect of where functions land in the library, which is as large (the A/A control, Measured).
+
+**Size.**
+- `ctx->compat_written`: 73 built-ins × 8 element slots × 68 bytes, about 39.7 KB. It is allocated at a context's first draw of a GLSL program that reads a built-in; a core context, or a compatibility one that never draws such a program, allocates nothing.
+- The storage itself is one page-aligned Buffer (16 KB) per built-in variable the context draws with. It was one per variable per program before.
+
+**Application glUniform\* from two contexts on one program at once stays the application's race.**
+- GL 4.6 7.10 makes uniform values program state, not context state: "Subroutine uniform variables are similar to uniform variables, except they are context state rather than program state ... Having subroutine uniforms be context state allows them to have different values if the program is used in multiple contexts simultaneously."
+- 5.3.3 rule 3: "Changes to the contents of shared objects are not automatically propagated between contexts. ... any operations on the current context involving T via those attachments are not guaranteed to use its new contents."
+- 5.3.1 makes completion a matter of Finish or FenceSync/WaitSync, which the application issues.
+
+It must not crash, though:
+- a program's storage buffer is created lazily by compare-and-swap (`installStorage`), so neither context loses a buffer the other is using; the default (never-written) buffer is filled before it is put in place;
+- a rename (`renameBuffer`) keeps the old Metal buffer alive in the pool (`retireBuffer`), so a send that read the old pointer copies stale bytes, not freed ones;
+- the values two unsynchronised writers leave are theirs.
 
 The lazy variants (`mglBuildSampleRateFragment`, `mglBuildBothBuffersFragment`, `buildStageFunction`) already lock or compare-and-swap.
+
+**Measured (M1 Pro, one context, against f2b7803).**
+- **Two builds of the same source differ.** f2b7803 built twice, one unused constant apart, differs by up to 5% in CPU time in 5 of 5 interleaved rounds (draws_uniforms -4.8%, program_switch_30 +4.0%, draws_same_state +3.6%). A per-draw CPU difference under about 5% between two binaries shows nothing. So the evidence is what a draw executes, plus medians across padded builds.
+- **Instructions per draw.** By disassembly the code executes about 12 instructions per draw fewer: 6 from the image-atomics memo test (now read once per link) and 1 from each of the six driver-uniform writes. Counted (the draw thread's retired instructions, `thread_selfcounts`), every difference from the parent is within the band that code layout alone makes: three padded builds of this commit span 43 instructions per draw on draws_same_state, 123 on draws_uniforms and 308 on vao_switch_same_program, and two builds of the same source differ by up to 54 on draws_alpha_steady. An earlier table here compared against f2b7803 and read as a saving (draws_uniforms −171); against this commit's parent the same scenarios are +70, +29 and +214 per draw, which is layout too. No count here is a saving or a cost of the code.
+- **The driver-uniform write**, by disassembly: with the value unchanged (nearly every draw), `driverUniformWrite` reaches its compare in 25 instructions against 26 before. A first version that tested whether the program's uniform had the context's storage took 29.
+- **The relink.** Looking up every compatibility built-in name at each link made `program_relink_every_frame` +28.5% in instructions and +20% in time. Only the built-ins a program declares are looked up now, and the difference is within the layout band (-0.19% in instructions against f2b7803, -0.16% against the parent; -0.1% in time across padded builds).
+- **Time, three padded builds per side** (dead code of 64, 1104 and 2144 bytes first in the library's text, median of three rounds each, then the median of the three builds): every scenario between -2.5% and +1.3%, and draws_transform_feedback -4.4%. program_relink_every_frame -0.1%.
+- **Probe and suite.** The reviewer's three-context probe survived 30 of 30 runs in each of alpha, plain, plain core, uniform and uniform core, with no blue column and no bad pixel. Blue columns with no relinks (alpha): 6 in about 1.0M draws on f2b7803, 0 in about 1.9M. ThreadSanitizer's 27 reports on uniform storage go to 0. The suite passes plainly and under validation, and 0 of the 4229-case CTS list differ from the baseline.
 
 ## For the variant lanes joining after this
 
@@ -239,4 +287,4 @@ Done on rebasing onto main (da0a6ff): `fn_stages` is marked `@link`, the "Lifeti
 **For all three:**
 - A new `Program` field needs its mark.
 - Anything a draw hangs on the program is @link and needs no relink handling of its own.
-- Anything a draw writes into the program is the per-context-state problem above, and must be atomic or per context.
+- Anything a draw writes into the program is the per-context-state problem above, and must be atomic or per context. A uniform a variant has the driver write at draw time is added to `mglAssignDriverStorage`'s list.
