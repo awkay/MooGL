@@ -2,12 +2,15 @@
 # Interleaved A/B rounds of build/mgl_bench against two libmoogl.dylib builds.
 #
 # Usage (from the repository root):
-#   tools/perf/bench-ab.sh [--force] <before-lib-dir> <after-lib-dir> <out-dir> [rounds] [-- mgl_bench args...]
+#   tools/perf/bench-ab.sh [--force] [--same] <before-lib-dirs> <after-lib-dirs> <out-dir> [rounds] [-- mgl_bench args...]
 #
-#   <before-lib-dir>, <after-lib-dir>  directories each holding a libmoogl.dylib (and, optionally, the
-#                                      libglfw.dylib built with it)
-#   <out-dir>                          receives before<N>.txt / after<N>.txt (--save files) and .out logs
-#   rounds                             default 5; each round runs before, then after
+#   <before-lib-dirs>, <after-lib-dirs>  a directory holding a libmoogl.dylib (and, optionally, the
+#                                      libglfw.dylib built with it), or several separated by ':', one
+#                                      per code layout of that side (tools/perf/layouts.sh makes them)
+#   <out-dir>                          receives before<N>.txt / after<N>.txt (--save files) and .out logs;
+#                                      with several layouts, before<N>.<L>.txt / after<N>.<L>.txt
+#   rounds                             default 5; each round runs before, then after, layout by layout
+#   --same                             allow the two sides to be the same library (an A/A control)
 #   -- args                            passed to every mgl_bench run, e.g. -- --filter game_frame
 #
 # Then summarise:  python3 tools/perf/ab.py <out-dir> <rounds> cpu_ms,frame_ms
@@ -32,10 +35,14 @@ usage() {
 }
 
 force=0
-if [ "${1:-}" = "--force" ]; then
-    force=1
-    shift
-fi
+same=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --force) force=1; shift ;;
+        --same) same=1; shift ;;
+        *) break ;;
+    esac
+done
 
 [ $# -ge 3 ] || usage
 
@@ -68,20 +75,42 @@ abs_dir() {
     (cd "$1" 2>/dev/null && pwd)
 }
 
-before_abs=$(abs_dir "$before_dir") || { echo "no such directory: $before_dir" >&2; exit 2; }
-after_abs=$(abs_dir "$after_dir") || { echo "no such directory: $after_dir" >&2; exit 2; }
+# each side: one directory, or several separated by ':' (one per code layout)
+side_dirs() {
+    local list=$1 d a out=""
+    local IFS=:
+    for d in $list; do
+        a=$(abs_dir "$d") || { echo "no such directory: $d" >&2; return 1; }
+        if [ ! -f "$a/libmoogl.dylib" ]; then
+            echo "no libmoogl.dylib in $a" >&2
+            return 1
+        fi
+        out="$out${out:+:}$a"
+    done
+    echo "$out"
+}
 
-for d in "$before_abs" "$after_abs"; do
-    if [ ! -f "$d/libmoogl.dylib" ]; then
-        echo "no libmoogl.dylib in $d" >&2
-        exit 2
+before_list=$(side_dirs "$before_dir") || exit 2
+after_list=$(side_dirs "$after_dir") || exit 2
+IFS=: read -r -a before_abs_all <<< "$before_list"
+IFS=: read -r -a after_abs_all <<< "$after_list"
+if [ ${#before_abs_all[@]} -ne ${#after_abs_all[@]} ]; then
+    echo "the two sides must have as many layouts: ${#before_abs_all[@]} and ${#after_abs_all[@]}" >&2
+    exit 2
+fi
+nlayouts=${#before_abs_all[@]}
+
+for ((i = 0; i < nlayouts; i++)); do
+    if cmp -s "${before_abs_all[$i]}/libmoogl.dylib" "${after_abs_all[$i]}/libmoogl.dylib"; then
+        if [ $same -eq 1 ]; then
+            echo "--same: layout $((i + 1)) compares a library with itself (an A/A control)"
+        else
+            echo "the two libmoogl.dylib files are identical: this would compare a library with itself" >&2
+            echo "(pass --same for an A/A control)" >&2
+            [ $force -eq 1 ] || exit 2
+        fi
     fi
 done
-
-if cmp -s "$before_abs/libmoogl.dylib" "$after_abs/libmoogl.dylib"; then
-    echo "the two libmoogl.dylib files are identical: this would compare a library with itself" >&2
-    [ $force -eq 1 ] || exit 2
-fi
 
 # Anything else using the CPU or GPU makes the timings meaningless.
 busy=""
@@ -129,15 +158,16 @@ check_loads() {
     return 0
 }
 
-check_loads "$before_abs" || exit 4
-check_loads "$after_abs" || exit 4
+for d in "${before_abs_all[@]}" "${after_abs_all[@]}"; do
+    check_loads "$d" || exit 4
+done
 
 mkdir -p "$out_dir" || exit 2
 out_abs=$(abs_dir "$out_dir")
 
 {
-    echo "before $before_abs"
-    echo "after  $after_abs"
+    echo "before $before_list"
+    echo "after  $after_list"
     echo "rounds $rounds"
     echo "args   ${*:-}"
     echo "start  $(date '+%Y-%m-%d %H:%M:%S')"
@@ -146,16 +176,20 @@ out_abs=$(abs_dir "$out_dir")
 status=0
 r=1
 while [ "$r" -le "$rounds" ]; do
-    for v in before after; do
-        if [ "$v" = before ]; then dir=$before_abs; else dir=$after_abs; fi
-        # DYLD_LIBRARY_PATH on the command line itself: see the header
-        DYLD_LIBRARY_PATH="$dir" "$bench" ${1+"$@"} --save "$out_abs/$v$r.txt" > "$out_abs/$v$r.out" 2>&1
-        rc=$?
-        echo "round $r $v: exit $rc"
-        if [ $rc -ne 0 ]; then
-            status=1
-            echo "  see $out_abs/$v$r.out" >&2
-        fi
+    for ((i = 0; i < nlayouts; i++)); do
+        # one layout keeps the old names, so ab.py and older notes still read them
+        if [ $nlayouts -eq 1 ]; then tag=$r; else tag=$r.$((i + 1)); fi
+        for v in before after; do
+            if [ "$v" = before ]; then dir=${before_abs_all[$i]}; else dir=${after_abs_all[$i]}; fi
+            # DYLD_LIBRARY_PATH on the command line itself: see the header
+            DYLD_LIBRARY_PATH="$dir" "$bench" ${1+"$@"} --save "$out_abs/$v$tag.txt" > "$out_abs/$v$tag.out" 2>&1
+            rc=$?
+            echo "round $tag $v: exit $rc"
+            if [ $rc -ne 0 ]; then
+                status=1
+                echo "  see $out_abs/$v$tag.out" >&2
+            fi
+        done
     done
     r=$((r + 1))
 done

@@ -11,6 +11,13 @@
  * Per timed frame:
  *   cpu_ms        wall time from the frame's first GL call until glFlush returns
  *   thread_cpu_ms the same span in CLOCK_THREAD_CPUTIME_ID (work, not waiting)
+ *   instr_k       thousands of instructions this thread retired in that span
+ *                 (cycles_k: its cycles), from thread_selfcounts. Exact from
+ *                 run to run, and blind to clock speed and timing noise, but
+ *                 only for the first scenario a process runs: later ones
+ *                 inherit state (cache and table fill) that moves the count by
+ *                 tens of instructions per draw, so they leave it out.
+ *                 --isolate runs every scenario in a process of its own.
  *   frame_ms      wall time from the first GL call until a glFinish after the
  *                 flush returns, so GPU-side cost shows up
  *   gpu_ms        GPU time of the frame: the change of MGL_STAT_GPU_UNION_NS
@@ -23,7 +30,7 @@
  *                 time counter (stat_gpu_union_ns) is taken over the gpu_ms
  *                 span instead
  *
- * Usage: mgl_bench [--list] [--filter a,b] [--frames N] [--warmup N]
+ * Usage: mgl_bench [--list] [--filter a,b] [--isolate] [--frames N] [--warmup N]
  *                  [--seconds S] [--save FILE] [--compare FILE]
  */
 
@@ -37,6 +44,9 @@
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <mach-o/dyld.h>
 
 #include "bench.h"
 #include "MGLContext.h"
@@ -285,6 +295,20 @@ static int gpu_reported(void)
 static inline uint64_t wall_ns(void)   { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static inline uint64_t thread_ns(void) { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }
 
+// This thread's retired instructions and cycles so far (libsystem_kernel,
+// readable without privileges); zero where the kernel does not count them
+extern int thread_selfcounts(int type, void *buf, size_t nbytes);
+
+static inline void icount(uint64_t c[2])
+{
+    if (thread_selfcounts(1, c, 2 * sizeof *c) != 0)
+        c[0] = c[1] = 0;
+}
+
+// scenarios this process has started: only the first one's instruction
+// count is exact (see instr_k above)
+static int g_started;
+
 /* ---------- results ---------- */
 
 typedef struct {
@@ -294,6 +318,8 @@ typedef struct {
     char problem[1024];
     int nframes;
     double cpu[3], thr[3], frame[3];        // p10, median, p90
+    double ins[3], cyc[3];                  // thousands per frame
+    int first;                              // the first scenario this process ran
     double gpu[3];                          // windowed: the mean in all three
     double stat_med[NSTATS];
     double swap[3], fps, drain;             // windowed scenarios only
@@ -411,13 +437,14 @@ static void run_windowed(const BenchScenario *sc, Result *r)
     void *st;
     GLenum err;
     int nerr, cap = 4096, n = 0, frame = 0;
-    double *cpu, *thr, *sw, *fr, *stv[NSTATS], seconds = g_seconds > 0 ? g_seconds : 3.0;
+    double *cpu, *thr, *ins, *cyc, *sw, *fr, *stv[NSTATS], seconds = g_seconds > 0 ? g_seconds : 3.0;
     uint64_t loop_start, prev, gpu_read, gpu_total = 0;
     GLuint g0[NSTATS], g1[NSTATS], gpu_last;
 
     memset(r, 0, sizeof *r);
     r->sc = sc;
     r->ran = 1;
+    r->first = g_started++ == 0;
 
     st = sc->setup(sc->param);
     if (!st)
@@ -440,6 +467,8 @@ static void run_windowed(const BenchScenario *sc, Result *r)
 
     cpu = malloc((size_t)cap * sizeof *cpu);
     thr = malloc((size_t)cap * sizeof *thr);
+    ins = malloc((size_t)cap * sizeof *ins);
+    cyc = malloc((size_t)cap * sizeof *cyc);
     sw = malloc((size_t)cap * sizeof *sw);
     fr = malloc((size_t)cap * sizeof *fr);
     for (int s = 0; s < NSTATS; s++)
@@ -455,14 +484,16 @@ static void run_windowed(const BenchScenario *sc, Result *r)
     while (n < cap && (double)(wall_ns() - loop_start) * 1e-9 < seconds)
     {
         GLuint s0[NSTATS] = { 0 }, s1[NSTATS] = { 0 };
-        uint64_t w0, t0, w1, t1, w2;
+        uint64_t w0, t0, w1, t1, w2, c0[2], c1[2];
 
         read_stats(s0);
         w0 = wall_ns();
         t0 = thread_ns();
+        icount(c0);
 
         sc->frame(st, frame);
 
+        icount(c1);
         w1 = wall_ns();
         sc->present(st);
         w2 = wall_ns();
@@ -471,6 +502,8 @@ static void run_windowed(const BenchScenario *sc, Result *r)
 
         cpu[n] = (double)(w1 - w0) * 1e-6;
         thr[n] = (double)(t1 - t0) * 1e-6;
+        ins[n] = (double)(c1[0] - c0[0]) * 1e-3;
+        cyc[n] = (double)(c1[1] - c0[1]) * 1e-3;
         sw[n] = (double)(w2 - w1) * 1e-6;
         fr[n] = (double)(w2 - prev) * 1e-6;
         prev = w2;
@@ -514,6 +547,8 @@ static void run_windowed(const BenchScenario *sc, Result *r)
     r->nframes = n;
     quantiles(cpu, n, r->cpu);
     quantiles(thr, n, r->thr);
+    quantiles(ins, n, r->ins);
+    quantiles(cyc, n, r->cyc);
     quantiles(sw, n, r->swap);
     quantiles(fr, n, r->frame);
     for (int s = 0; s < NSTATS; s++)
@@ -530,6 +565,8 @@ static void run_windowed(const BenchScenario *sc, Result *r)
     r->gpu[0] = r->gpu[1] = r->gpu[2] = r->stat_med[GPU_UNION_STAT] * 1e-6;
     free(cpu);
     free(thr);
+    free(ins);
+    free(cyc);
     free(sw);
     free(fr);
 
@@ -549,7 +586,7 @@ static void run_one(const BenchScenario *sc, Result *r)
     void *st;
     GLenum err;
     int nerr, cap, n = 0, frame = 0;
-    double *cpu, *thr, *fr, *gp, *stv[NSTATS];
+    double *cpu, *thr, *ins, *cyc, *fr, *gp, *stv[NSTATS];
     uint64_t loop_start;
 
     if (sc->present)
@@ -561,6 +598,7 @@ static void run_one(const BenchScenario *sc, Result *r)
     memset(r, 0, sizeof *r);
     r->sc = sc;
     r->ran = 1;
+    r->first = g_started++ == 0;
 
     ctx = createGLMContextProfile(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT, GL_FLOAT,
                                   GL_STENCIL_INDEX8, GL_UNSIGNED_BYTE, NULL, GL_CONTEXT_COMPATIBILITY_PROFILE_BIT);
@@ -610,6 +648,8 @@ static void run_one(const BenchScenario *sc, Result *r)
     cap = g_seconds > 0 ? 4096 : g_frames;
     cpu = malloc((size_t)cap * sizeof *cpu);
     thr = malloc((size_t)cap * sizeof *thr);
+    ins = malloc((size_t)cap * sizeof *ins);
+    cyc = malloc((size_t)cap * sizeof *cyc);
     fr = malloc((size_t)cap * sizeof *fr);
     gp = malloc((size_t)cap * sizeof *gp);
     for (int s = 0; s < NSTATS; s++)
@@ -620,7 +660,7 @@ static void run_one(const BenchScenario *sc, Result *r)
     for (;;)
     {
         GLuint s0[NSTATS] = { 0 }, s1[NSTATS] = { 0 };
-        uint64_t w0, t0, w1, t1, w2;
+        uint64_t w0, t0, w1, t1, w2, c0[2], c1[2];
 
         if (g_seconds > 0)
         {
@@ -635,6 +675,8 @@ static void run_one(const BenchScenario *sc, Result *r)
             cap *= 2;
             cpu = realloc(cpu, (size_t)cap * sizeof *cpu);
             thr = realloc(thr, (size_t)cap * sizeof *thr);
+            ins = realloc(ins, (size_t)cap * sizeof *ins);
+            cyc = realloc(cyc, (size_t)cap * sizeof *cyc);
             fr = realloc(fr, (size_t)cap * sizeof *fr);
             gp = realloc(gp, (size_t)cap * sizeof *gp);
             for (int s = 0; s < NSTATS; s++)
@@ -646,10 +688,12 @@ static void run_one(const BenchScenario *sc, Result *r)
         read_stats(s0);
         w0 = wall_ns();
         t0 = thread_ns();
+        icount(c0);
 
         sc->frame(st, frame);
         glFlush();
 
+        icount(c1);
         t1 = thread_ns();
         w1 = wall_ns();
         read_stats(s1);
@@ -662,6 +706,8 @@ static void run_one(const BenchScenario *sc, Result *r)
 
         cpu[n] = (double)(w1 - w0) * 1e-6;
         thr[n] = (double)(t1 - t0) * 1e-6;
+        ins[n] = (double)(c1[0] - c0[0]) * 1e-3;
+        cyc[n] = (double)(c1[1] - c0[1]) * 1e-3;
         fr[n] = (double)(w2 - w0) * 1e-6;
         gp[n] = (double)(GLuint)(s1[GPU_UNION_STAT] - s0[GPU_UNION_STAT]) * 1e-6;
         for (int s = 0; s < NSTATS; s++)
@@ -687,6 +733,8 @@ static void run_one(const BenchScenario *sc, Result *r)
     r->nframes = n;
     quantiles(cpu, n, r->cpu);
     quantiles(thr, n, r->thr);
+    quantiles(ins, n, r->ins);
+    quantiles(cyc, n, r->cyc);
     quantiles(fr, n, r->frame);
     quantiles(gp, n, r->gpu);
     for (int s = 0; s < NSTATS; s++)
@@ -699,6 +747,8 @@ static void run_one(const BenchScenario *sc, Result *r)
     }
     free(cpu);
     free(thr);
+    free(ins);
+    free(cyc);
     free(fr);
     free(gp);
 
@@ -760,6 +810,14 @@ static void collect(const Result *res, int nres, MetricList *l)
         metric_add(l, nm, "thread_cpu_ms", r->thr[1]);
         metric_add(l, nm, "thread_cpu_ms_p10", r->thr[0]);
         metric_add(l, nm, "thread_cpu_ms_p90", r->thr[2]);
+        // exact only for a process's first scenario; zero where not counted
+        if (r->first && r->ins[1] > 0.0)
+        {
+            metric_add(l, nm, "instr_k", r->ins[1]);
+            metric_add(l, nm, "instr_k_p10", r->ins[0]);
+            metric_add(l, nm, "instr_k_p90", r->ins[2]);
+            metric_add(l, nm, "cycles_k", r->cyc[1]);
+        }
         metric_add(l, nm, "frame_ms", r->frame[1]);
         metric_add(l, nm, "frame_ms_p10", r->frame[0]);
         metric_add(l, nm, "frame_ms_p90", r->frame[2]);
@@ -924,11 +982,80 @@ static int matches(const char *name, const char *filter)
     return 0;
 }
 
+// --isolate: run sc in a child process of this binary (--only), with the
+// options that shape a run passed on, and add its BENCH lines to l. Returns
+// 0 when it ran and passed, 1 when it failed or did not finish.
+static int run_isolated(const BenchScenario *sc, char **pass, int npass, MetricList *l)
+{
+    char self[4096], tmp[1024];
+    uint32_t size = sizeof self;
+    const char *dir = getenv("TMPDIR");
+    char *args[64];
+    int na = 0, fd, status = 0;
+    pid_t pid;
+    MetricList one = { 0 };
+    extern char **environ;
+
+    if (_NSGetExecutablePath(self, &size) != 0 || npass > 50)
+        return 1;
+    snprintf(tmp, sizeof tmp, "%s/mgl_bench.XXXXXX", dir && *dir ? dir : "/tmp");
+    if ((fd = mkstemp(tmp)) < 0)
+    {
+        fprintf(stderr, "--isolate: cannot make a temporary file\n");
+        return 1;
+    }
+    close(fd);
+
+    args[na++] = self;
+    args[na++] = "--only";
+    args[na++] = (char *)sc->name;
+    args[na++] = "--save";
+    args[na++] = tmp;
+    for (int i = 0; i < npass; i++)
+        args[na++] = pass[i];
+    args[na] = NULL;
+
+    // the child's table and BENCH lines go to stderr: stdout carries only the
+    // gathered BENCH lines, once
+    posix_spawn_file_actions_t fa;
+
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, 2, 1);
+    fflush(stdout);
+    fflush(stderr);
+    if (posix_spawn(&pid, self, &fa, NULL, args, environ) != 0 || waitpid(pid, &status, 0) != pid)
+        status = -1;
+    posix_spawn_file_actions_destroy(&fa);
+
+    if (!load_metrics(tmp, &one) || !metric_find(&one, sc->name, "ok"))
+    {
+        char how[64];
+
+        if (status == -1)
+            snprintf(how, sizeof how, "it could not be started");
+        else if (WIFSIGNALED(status))
+            snprintf(how, sizeof how, "killed by signal %d", WTERMSIG(status));
+        else
+            snprintf(how, sizeof how, "exit status %d", WEXITSTATUS(status));
+        fprintf(stderr, "--isolate: %s left no results (%s)\n", sc->name, how);
+        metric_add(l, sc->name, "ok", 0);
+        status = -1;
+    }
+    else
+        for (int i = 0; i < one.n; i++)
+            metric_add(l, one.m[i].scenario, one.m[i].metric, one.m[i].value);
+    free(one.m);
+    unlink(tmp);
+    return !(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 static void usage(void)
 {
     printf("usage: mgl_bench [options]\n"
            "  --list             list scenarios and exit\n"
            "  --filter a[,b...]  run scenarios whose name contains any substring\n"
+           "  --only NAME        run the scenario of exactly this name\n"
+           "  --isolate          run each scenario in a process of its own (exact instr_k for every one)\n"
            "  --frames N         timed frames per scenario (default 200)\n"
            "  --warmup N         untimed warm-up frames (default 30)\n"
            "  --seconds S        time frames for S seconds instead of a count (for sampling)\n"
@@ -941,8 +1068,9 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
-    const char *filter = NULL, *save = NULL, *compare = NULL;
-    int list = 0, count = 0, nres = 0, failed = 0;
+    const char *filter = NULL, *only = NULL, *save = NULL, *compare = NULL;
+    int list = 0, isolate = 0, count = 0, nres = 0, failed = 0, npass = 0;
+    char *pass[16];
     Result *res;
     MetricList now = { 0 };
 
@@ -951,13 +1079,26 @@ int main(int argc, char **argv)
         const char *a = argv[i];
         const char *v = i + 1 < argc ? argv[i + 1] : NULL;
 
+        if (npass > (int)(sizeof pass / sizeof pass[0]) - 2)
+        {
+            fprintf(stderr, "too many options\n");
+            return 2;
+        }
         if (!strcmp(a, "--list")) list = 1;
         else if (!strcmp(a, "--filter") && v) { filter = v; i++; }
-        else if (!strcmp(a, "--frames") && v) { g_frames = atoi(v); i++; }
-        else if (!strcmp(a, "--warmup") && v) { g_warmup = atoi(v); i++; }
-        else if (!strcmp(a, "--seconds") && v) { g_seconds = atof(v); i++; }
-        else if (!strcmp(a, "--no-spin")) g_spin = 0;
-        else if (!strcmp(a, "--no-gpu-time")) g_gpu_time = 0;
+        else if (!strcmp(a, "--only") && v) { only = v; i++; }
+        else if (!strcmp(a, "--isolate")) isolate = 1;
+        // these shape a run, so --isolate passes them on
+        else if ((!strcmp(a, "--frames") || !strcmp(a, "--warmup") || !strcmp(a, "--seconds")) && v)
+        {
+            if (!strcmp(a, "--frames")) g_frames = atoi(v);
+            else if (!strcmp(a, "--warmup")) g_warmup = atoi(v);
+            else g_seconds = atof(v);
+            pass[npass++] = argv[i];
+            pass[npass++] = argv[++i];
+        }
+        else if (!strcmp(a, "--no-spin")) { g_spin = 0; pass[npass++] = argv[i]; }
+        else if (!strcmp(a, "--no-gpu-time")) { g_gpu_time = 0; pass[npass++] = argv[i]; }
         else if (!strcmp(a, "--save") && v) { save = v; i++; }
         else if (!strcmp(a, "--compare") && v) { compare = v; i++; }
         else if (!strcmp(a, "--help") || !strcmp(a, "-h")) { usage(); return 0; }
@@ -990,12 +1131,14 @@ int main(int argc, char **argv)
         len = sizeof os;
         sysctlbyname("kern.osproductversion", os, &len, NULL, 0);
         printf("mgl_bench pid %d  machine %s  macOS %s  frames %d  warmup %d  spinner %s%s\n",
-               (int)getpid(), model, os, g_frames, g_warmup, g_spin ? "on" : "off",
+               (int)getpid(), model, os, g_frames, g_warmup,
+               !g_spin ? "off" : isolate ? "in each child" : "on",
                g_seconds > 0 ? "  (timed by --seconds)" : "");
         fflush(stdout);
     }
 
-    if (g_spin)
+    // under --isolate each child keeps the clock up for itself
+    if (g_spin && !isolate)
         spin_start();
 
     for (int i = 0; kScenarios[i]; i++)
@@ -1004,14 +1147,22 @@ int main(int argc, char **argv)
 
     for (int i = 0; kScenarios[i]; i++)
     {
-        if (!matches(kScenarios[i]->name, filter))
+        const char *name = kScenarios[i]->name;
+
+        if (only ? strcmp(name, only) != 0 : !matches(name, filter))
             continue;
 
         // a window on the display only when asked for by name
-        if (kScenarios[i]->present && (!filter || !strstr(filter, kScenarios[i]->name)))
+        if (kScenarios[i]->present && !only && (!filter || !strstr(filter, name)))
             continue;
 
-        fprintf(stderr, "running %s ...\n", kScenarios[i]->name);
+        fprintf(stderr, "running %s ...\n", name);
+        if (isolate)
+        {
+            failed += run_isolated(kScenarios[i], pass, npass, &now);
+            nres++;
+            continue;
+        }
         run_one(kScenarios[i], &res[nres]);
         if (!res[nres].ok)
             failed++;
@@ -1022,12 +1173,24 @@ int main(int argc, char **argv)
 
     if (nres == 0)
     {
-        fprintf(stderr, "no scenario matches %s\n", filter ? filter : "");
+        fprintf(stderr, "no scenario matches %s\n", only ? only : filter ? filter : "");
         return 2;
     }
 
-    print_table(res, nres);
-    collect(res, nres, &now);
+    // under --isolate each child printed its own table
+    if (!isolate)
+    {
+        int later = 0;
+
+        print_table(res, nres);
+        collect(res, nres, &now);
+        for (int i = 0; i < nres; i++)
+            later += res[i].ran && res[i].nframes && !res[i].first;
+        if (later)
+            printf("\ninstr_k and cycles_k left out for the %d scenario(s) after the first: their counts depend on\n"
+                   "the scenarios before them in this process. --isolate runs each in a process of its own.\n",
+                   later);
+    }
     printf("\n");
     print_bench_lines(stdout, &now);
 

@@ -489,6 +489,20 @@ $(bench_exe): $(bench_objs) $(test_build_dir)/harness.o $(mgl_lib) $(build_dir)/
 
 bench: $(bench_exe)
 
+# A smoke run of the benchmark's own output (needs a GPU): a few frames of two
+# scenarios, which must pass; instr_k for the first scenario a process runs and
+# not for the second; under --isolate, instr_k for both.
+bench-check: $(bench_exe)
+	@out=$$($(bench_exe) --filter draws_same_state,redundant_state --frames 3 --warmup 1 2>/dev/null) || { echo "bench-check: a scenario failed"; exit 1; }; \
+	echo "$$out" | grep -q '^BENCH draws_same_state instr_k ' || { echo "bench-check: no instr_k for the first scenario"; exit 1; }; \
+	! echo "$$out" | grep -q '^BENCH redundant_state instr_k ' || { echo "bench-check: instr_k for a scenario after the first"; exit 1; }; \
+	out=$$($(bench_exe) --isolate --filter draws_same_state,redundant_state --frames 3 --warmup 1 2>/dev/null) || { echo "bench-check: --isolate failed"; exit 1; }; \
+	for s in draws_same_state redundant_state; do \
+	  echo "$$out" | grep -q "^BENCH $$s instr_k " || { echo "bench-check: --isolate gave no instr_k for $$s"; exit 1; }; \
+	  echo "$$out" | grep -q "^BENCH $$s ok 1" || { echo "bench-check: --isolate: $$s did not pass"; exit 1; }; \
+	done; \
+	echo "bench-check: ok"
+
 # --- gears demos: two ports of the classic gears, both runnable as tests ---
 gears_build_dir := $(build_dir)/gears
 gears_common_obj := $(gears_build_dir)/gears_common.o
@@ -712,6 +726,6 @@ clean:
 	rm -f libmoogl.dylib
 	rm -f libglfw.dylib
 
-.PHONY: default test tests bench cts gears gears-test window-test gles-demo dbg lib framework fsr2 sdl2 sdl3 sfml raylib clean generate FORCE
+.PHONY: default test tests bench bench-check cts gears gears-test window-test gles-demo dbg lib framework fsr2 sdl2 sdl3 sfml raylib clean generate FORCE
 
 -include $(deps)

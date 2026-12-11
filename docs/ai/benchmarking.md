@@ -11,6 +11,8 @@
 - **Tune thresholds by measuring a range.** The commit budget was first set to 512 draws, which raised frame time about 31%; measuring a range put it at 64.
 - **Count first.** The `stat_*` metrics often explain a timing change (a new GPU wait, an extra pass) before any profiler would. `sample` has hung in this environment; do not depend on it.
 - **Nothing new on the per-draw path** of an ordinary program without a scenario showing its cost.
+- **A per-draw claim is instructions per draw from one scenario per process** (`--isolate`, below). Wall time moves with code layout alone; see "Code layout".
+- **A CPU-time claim under 5% needs several padded builds per side** (`tools/perf/layouts.sh`, then `bench-ab.sh` with `:`-separated lists). One build per side is one sample of code layout.
 
 ## Running
 
@@ -21,6 +23,9 @@ build/mgl_bench                                           # all headless scenari
 build/mgl_bench --filter game_frame,stream_submit         # substrings of scenario names
 build/mgl_bench --save before.txt                         # also write the BENCH lines to a file
 build/mgl_bench --compare before.txt                      # print each metric's change against a saved run
+build/mgl_bench --isolate --filter draws_                 # each scenario in a process of its own: exact instr_k for every one
+build/mgl_bench --only draws_same_state                   # exactly this scenario
+make bench-check                                          # smoke run of the benchmark's own output (needs a GPU)
 ```
 
 With other trees or agents active, wrap each of these: `tools/perf/machine-lock.py exclusive -- build/mgl_bench ...`. The lock script starts the command through a system binary, so `DYLD_*` variables must be set inside the command: `tools/perf/machine-lock.py exclusive -- env DYLD_LIBRARY_PATH=<dir> build/mgl_bench`.
@@ -47,14 +52,34 @@ Per timed frame, medians and 10th/90th percentiles over the timed frames:
 | --- | --- |
 | `cpu_ms` (`_p10`, `_p90`) | Wall time from the frame's first GL call until `glFlush` returns |
 | `thread_cpu_ms` | The same span in thread CPU time: work, not waiting |
+| `instr_k` (`_p10`, `_p90`), `cycles_k` | Thousands of instructions (cycles) the GL thread retired over the `cpu_ms` span, from `thread_selfcounts`. Written only for the first scenario a process runs; `--isolate` gives every scenario a process. Divide by the scenario's draws per frame for instructions per draw |
 | `frame_ms` | Wall time until a `glFinish` after the flush returns, so GPU cost shows |
 | `stat_<counter>` | Per-frame change of an `MGL_STAT_*` counter over the `cpu_ms` span (the closing `glFinish` is not counted, so `stat_gpu_waits` is only the waits the frame's own calls caused); written only when nonzero |
 | `fps`, `swap_ms`, `drain_ms` | `present_vsync` only: frames drawn per second, time the swap blocked, work queued at the end |
 | `ok` | 1 if the scenario's pixel check passed; a FAILED scenario's numbers do not measure what they claim |
 
-Saved files hold lines `BENCH <scenario> <metric> <value>`. The counter names are those of `kStats` in `tests/bench/mgl_bench.c`: `pipelines_built`, `pipeline_lookups`, `gpu_waits`, `render_passes`, `buffer_rebinds`, `cpu_expansions`, `program_rebuilds`, `attrib_conversions`, `frames_presented`, `samplers_built`, `buffers_made`, `staged_buffer_writes`, `direct_buffer_writes`, `commits`, `clear_passes`, `buffer_sets`, `buffer_offset_sets`, `uniform_remaps`, `uniform_chunks`, `texture_sets`, `pipeline_reuses`, `encoder_state_sets`, `back_buffer_restores`, and the four below.
+Saved files hold lines `BENCH <scenario> <metric> <value>`. The counter names are those of `kStats` in `tests/bench/mgl_bench.c` (`pipelines_built`, `gpu_waits`, `render_passes`, `commits`, ...); a new `MGL_STAT_*` counter gets an entry there (CLAUDE.md, hard rule 2).
 
-`NSTATS` in `tests/bench/mgl_bench.c` must equal the number of `kStats` entries; at the time of writing it is 23 while `kStats` lists 27, so the last four (`draw_buffers_made`, `texture_refills`, `restart_indices_scanned`, `gs_index_lists`) are dropped (clang warns about the excess initializers) and never reported. Fix it when next touching that file.
+## Code layout and instruction counts
+
+Measured on an Apple M1 Pro, macOS 27, by relinking one build's objects so that only addresses change: six layouts with unused code placed first (what `tools/perf/layouts.sh` makes) and one with unused data:
+
+| Scenario | `cpu_ms` spread over 7 code layouts | run-to-run noise in one layout |
+| --- | --- | --- |
+| `draws_same_state` | 6.2% | 2.5% |
+| `draws_texture_switch` | 6.0% | 2.5% |
+| `draws_uniforms` | 4.8% | 1.6% |
+| `redundant_state` | 3.4% | 2.3% |
+| `program_switch_30` | 3.4% | 2.6% |
+| `program_switch_every` | 2.6% | 1.0% |
+| `game_frame` | 5.4% | 0.6% |
+| `game_frame_ranged` | 7.4% | 1.6% |
+
+So identical code differs by up to about 7% in CPU time between two builds, and one build per side cannot show a smaller change. Run `bench-ab.sh` with at least five padded layouts per side (`--same` with one library per side is the A/A control); `ab.py` then gives each side's band and says whether the change is beyond both.
+
+Instruction counts do not have that noise, with two caveats:
+- **Only the first scenario of a process counts exactly.** Later scenarios inherit state (cache and table fill) from the ones before them, and their count lands on one of several levels 30 to 49 instructions per draw apart, varying from run to run. Run alone, `draws_same_state` repeats with or without ASLR: `instr_k_p10` exactly from run to run, the median `instr_k` to about 2 instructions per draw (0.01 per draw was measured at one earlier commit). Quote `instr_k_p10` where a few instructions per draw matter. `mgl_bench` therefore writes `instr_k` only for a process's first scenario; `--isolate` runs each scenario in a child process and gathers the rows.
+- **Code layout moves the count too:** between two different builds, up to about 45 instructions per draw (12 to 45 measured on `draws_same_state`) can be where MooGL's Objective-C selector strings land, after the code: the method cache hashes their addresses, so `objc_msgSend` probes a different number of times (inferred, not proven). Data placement does not move it. Below that size, show the change in the code (the disassembly, a counted path), or compare against padded builds of the base.
 
 ## A/B procedure
 
@@ -66,13 +91,14 @@ Saved files hold lines `BENCH <scenario> <metric> <value>`. The counter names ar
    tools/perf/machine-lock.py exclusive -- tools/perf/bench-ab.sh <before-dir> <after-dir> <out-dir> 5 -- --filter game_frame,stream   # a subset
    ```
    It checks both libraries exist and differ, checks that `mgl_bench` really loads each one, refuses to start while other heavy processes run (`--force` overrides, and says so), and writes `before<N>.txt`, `after<N>.txt` and their `.out` logs.
+   For CPU-time claims under 5%, give each side several layouts: run `tools/perf/layouts.sh <dir>` in each tree after its build (under the shared lock), and pass the printed `:`-separated lists as `<before-dir>` and `<after-dir>`. Files are then `before<N>.<L>.txt`. `--same` allows the two sides to be one library, for an A/A control.
 4. Summarise:
    ```bash
    python3 tools/perf/ab.py <out-dir> 5 cpu_ms,frame_ms
    python3 tools/perf/ab.py <out-dir> 5 stat_render_passes,stat_commits,stat_gpu_waits
    python3 tools/perf/ab.py <out-dir> 5 all
    ```
-   Columns: scenario, metric, median before, median after, change in percent, rounds found on each side.
+   Columns: scenario, metric, median before, median after, change in percent, rounds found on each side. With several layouts per side the median is of the per-layout medians, and two more columns give each side's band, with a verdict: "beyond band" only when the two sides' per-layout ranges do not overlap.
 5. Report flatly: the medians, the round count, the machine, and anything that was running.
 
 A one-off comparison of two runs can use `build/mgl_bench --compare before.txt`, which prints each metric's change against a saved file, but one run of each is not a measurement to quote.
