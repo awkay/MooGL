@@ -11,8 +11,8 @@
 #
 # Defaults: FBO surface, 64x64, watchdog off, --deqp-gl-config-name=rgba8888d24s8 (the config
 # Khronos's must-pass list runs the FBO surface with). CTS_CONFIG=<name> picks another config;
-# CTS_CONFIG= (empty) passes none, which gives the CTS's default config, as the baseline in
-# tests/conformance/ was taken.
+# CTS_CONFIG= (empty) passes none, which gives the CTS's own default config. The baseline in
+# tests/conformance/ was taken with rgba8888d24s8.
 # GLCTS=<path> overrides the glcts binary (default: the one built in submodules/VK-GL-CTS/build).
 #
 # glcts runs from its own directory, because it reads its data files relative to the working

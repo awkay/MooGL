@@ -666,7 +666,7 @@ cts: $(mgl_lib)
 	  --deqp-case='$(CTS_CASE)' \
 	  --deqp-log-filename=$(abspath $(cts_dir))/TestResults.qpa \
 	  --deqp-surface-type=fbo \
-	  --deqp-gl-config-name=$(CTS_CONFIG) \
+	  $(if $(CTS_CONFIG),--deqp-gl-config-name=$(CTS_CONFIG)) \
 	  --deqp-surface-width=$(CTS_W) --deqp-surface-height=$(CTS_H) \
 	  --deqp-watchdog=disable
 
