@@ -26,6 +26,11 @@ cmake_build() {
     cmake --build "$dir" -j"$jobs"
 }
 
+# A submodule's address can change between releases (GLFW moved to a fork); a
+# clone made before the change still has the old address until it is synced
+git submodule sync --quiet submodules/SPIRV-Tools submodules/SPIRV-Cross submodules/SPIRV-Headers \
+    submodules/glslang submodules/FidelityFX-FSR2-OpenGL submodules/glfw submodules/SDL2 submodules/SDL3 \
+    submodules/SFML submodules/SFML2 submodules/raylib submodules/imgui submodules/freeglut submodules/glu
 git submodule update --init submodules/SPIRV-Tools submodules/SPIRV-Cross submodules/SPIRV-Headers \
     submodules/glslang submodules/FidelityFX-FSR2-OpenGL submodules/glfw submodules/SDL2 submodules/SDL3 \
     submodules/SFML submodules/SFML2 submodules/raylib submodules/imgui submodules/freeglut submodules/glu
