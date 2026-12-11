@@ -195,6 +195,20 @@ def status(lock):
     return 0
 
 
+def names_cube_cases(command):
+    """True if a file named on the command line (a case list) holds cube-map-array CTS cases."""
+    for arg in command:
+        for word in arg.split():
+            try:
+                if os.path.isfile(word) and os.path.getsize(word) < 8 << 20:
+                    with open(word, "rb") as f:
+                        if b"KHR-GL46.texture_cube_map_array" in f.read():
+                            return True
+            except OSError:
+                pass
+    return False
+
+
 def exclusive_holder(lock):
     for h in lock.listed("holders"):
         if h.get("mode") == "exclusive":
@@ -310,8 +324,19 @@ def main(argv):
             sys.stderr.write("machine-lock: unknown option %s\n" % opts[i])
             return 2
 
+    # Two mistakes this script can catch, each of which has stalled or damaged other work here.
+    text = " ".join(command)
+    if mode != "exclusive" and names_cube_cases(command):
+        sys.stderr.write("machine-lock: this run includes KHR-GL46.texture_cube_map_array cases, which can hang\n"
+                         "the GPU and discard other processes' work; run them alone with 'exclusive'\n")
+        return 2
+    if mode == "shared" and ("glcts" in text or "run-list.sh" in text or "make cts" in text):
+        sys.stderr.write("machine-lock: a conformance run under 'shared' keeps every benchmark waiting; "
+                         "running it as 'pausable'\n")
+        mode = "pausable"
+
     lock = Lock()
-    info = {"mode": mode, "label": label, "command": " ".join(command)[:200], "since": time.time()}
+    info = {"mode": mode, "label": label, "command": text[:200], "since": time.time()}
     if mode == "pausable":
         return run_pausable(lock, info, command, max_wait)
     lock.note("waiters", info)
