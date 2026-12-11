@@ -274,8 +274,12 @@ void mglHint(GLMContext ctx, GLenum target, GLenum mode)
         case GL_FRAGMENT_SHADER_DERIVATIVE_HINT: HINT(fragment_shader_derivative_hint);
         // gone from the core profile
         case GL_GENERATE_MIPMAP_HINT:
+#ifdef MGL_COMPAT_CONTEXTS
             ERROR_CHECK_RETURN(ctx->compat, GL_INVALID_ENUM);
             HINT(generate_mipmap_hint);
+#else
+            ERROR_RETURN(GL_INVALID_ENUM);
+#endif
 
         default:
             ERROR_RETURN(GL_INVALID_ENUM);

@@ -1891,10 +1891,14 @@ static inline bool mglIsDriverUniform(const char *name)
         !strcmp(name, MGL_INDEXED_DRAW_NAME) || !strcmp(name, MGL_DEPTH_RANGE_NAME) || !strncmp(name, "mglNv", 5))
         return true;
 
-    // the alpha test and the geometry rewrite add their own, in any profile
-    if (!strcmp(name, MGL_ALPHA_FUNC_NAME) || !strcmp(name, MGL_ALPHA_REF_NAME) ||
-        !strncmp(name, "mglGs", 5))
+    // the geometry rewrite adds its own in any profile; the alpha test only
+    // exists in a library with compatibility contexts
+    if (!strncmp(name, "mglGs", 5))
         return true;
+#ifdef MGL_COMPAT_PROFILE
+    if (!strcmp(name, MGL_ALPHA_FUNC_NAME) || !strcmp(name, MGL_ALPHA_REF_NAME))
+        return true;
+#endif
 
     return false;
 }

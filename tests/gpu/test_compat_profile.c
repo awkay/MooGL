@@ -22,10 +22,52 @@
 #include "MGLContext.h"
 #include "legacy_gl.h"
 
+extern void *CppCreateMGLRendererHeadless(void *glm_ctx);
+
+// A core context, which every build makes
+GPU_TEST(compat_profile, core_context_refuses_legacy_calls)
+{
+    mgl_drain_errors();
+    glBegin(GL_TRIANGLES);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
+    glMatrixMode(GL_MODELVIEW);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
+}
+
+GPU_TEST(compat_profile, core_context_stays_forward_compatible)
+{
+    GLint flags = 0;
+    GLMContext prev = MGLgetCurrentContext();
+    // a new one: other tests change the shared context's flags
+    GLMContext c = createGLMContextProfile(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT, GL_FLOAT,
+                                           GL_STENCIL_INDEX8, GL_UNSIGNED_BYTE, NULL, GL_CONTEXT_CORE_PROFILE_BIT);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    MGLsetCurrentContext(c);
+    CppCreateMGLRendererHeadless(c);
+    glGetIntegerv(GL_CONTEXT_FLAGS, &flags);
+    MGLsetCurrentContext(prev);
+    destroyGLMContext(c);
+
+    CHECK_MSG(flags & GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT, "flags 0x%x", flags);
+}
+
+GPU_TEST(compat_profile, core_clear_refuses_the_accumulation_buffer_bit)
+{
+    mgl_drain_errors();
+    glClear(GL_COLOR_BUFFER_BIT | GL_ACCUM_BUFFER_BIT);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_VALUE);
+}
+
+// A compatibility context, which a core-only library (make MGL_NO_COMPAT=1)
+// does not make: it has none of the code these tests reach
+#ifndef MGL_NO_COMPAT_PROFILE
+
 #define W 32
 #define H 32
-
-extern void *CppCreateMGLRendererHeadless(void *glm_ctx);
 
 static GLMContext was;
 
@@ -74,15 +116,6 @@ static void pixel(const MGLTestTarget *t, int x, int y, unsigned char out[4])
 
 #define NEAR(a, b) (abs((int)(a) - (int)(b)) <= 3)
 #define IS(p, r, g, b) (NEAR((p)[0], r) && NEAR((p)[1], g) && NEAR((p)[2], b))
-
-GPU_TEST(compat_profile, core_context_refuses_legacy_calls)
-{
-    mgl_drain_errors();
-    glBegin(GL_TRIANGLES);
-    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
-    glMatrixMode(GL_MODELVIEW);
-    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
-}
 
 GPU_TEST(compat_profile, immediate_mode_draws_a_coloured_triangle)
 {
@@ -919,27 +952,6 @@ GPU_TEST(compat_profile, compatibility_context_is_not_forward_compatible)
     closeCompat(c, &t);
 }
 
-GPU_TEST(compat_profile, core_context_stays_forward_compatible)
-{
-    GLint flags = 0;
-    GLMContext prev = MGLgetCurrentContext();
-    // a new one: other tests change the shared context's flags
-    GLMContext c = createGLMContextProfile(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT, GL_FLOAT,
-                                           GL_STENCIL_INDEX8, GL_UNSIGNED_BYTE, NULL, GL_CONTEXT_CORE_PROFILE_BIT);
-
-    CHECK(c != NULL);
-    if (!c)
-        return;
-
-    MGLsetCurrentContext(c);
-    CppCreateMGLRendererHeadless(c);
-    glGetIntegerv(GL_CONTEXT_FLAGS, &flags);
-    MGLsetCurrentContext(prev);
-    destroyGLMContext(c);
-
-    CHECK_MSG(flags & GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT, "flags 0x%x", flags);
-}
-
 GPU_TEST(compat_profile, clear_takes_the_accumulation_buffer_bit)
 {
     MGLTestTarget t;
@@ -961,13 +973,6 @@ GPU_TEST(compat_profile, clear_takes_the_accumulation_buffer_bit)
     CHECK_MSG(IS(p, 0, 0, 255), "centre %d %d %d", p[0], p[1], p[2]);
 
     closeCompat(c, &t);
-}
-
-GPU_TEST(compat_profile, core_clear_refuses_the_accumulation_buffer_bit)
-{
-    mgl_drain_errors();
-    glClear(GL_COLOR_BUFFER_BIT | GL_ACCUM_BUFFER_BIT);
-    CHECK_EQ_UINT(glGetError(), GL_INVALID_VALUE);
 }
 
 GPU_TEST(compat_profile, glsl_330_may_use_the_old_texture_and_output_names)
@@ -4004,3 +4009,4 @@ GPU_TEST(compat_profile, wide_lines_take_the_texture_wrapper_when_needed)
     glDeleteTextures(1, &tex);
     closeCompat(c, &t);
 }
+#endif /* MGL_NO_COMPAT_PROFILE */

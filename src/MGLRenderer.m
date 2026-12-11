@@ -6246,8 +6246,13 @@ static inline GLfloat lodBiasFor(GLMContext ctx, const TextureParameter *p, GLui
 {
     GLfloat b = p->lod_bias;
 
+#ifdef MGL_COMPAT_CONTEXTS
     if (__builtin_expect(ctx->compat != NULL, 0))
         b += mglCompatUnitLodBias(ctx, unit);
+#else
+    (void)ctx;
+    (void)unit;
+#endif
     return b;
 }
 
@@ -16959,7 +16964,11 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
     size_t n = 0;
     Program *p = ctx->state.program;
     VertexArray *vao = ctx->state.vao;
+#ifdef MGL_COMPAT_CONTEXTS
     const GLfloat *col = STATE(attrib_constant[MGL_ATTR_COLOR]).v.f;
+#else
+    static const GLfloat col[4] = { 0 };
+#endif
 
     // every stage that samples, its slots after its letter: vertex, control,
     // evaluation, geometry, fragment
