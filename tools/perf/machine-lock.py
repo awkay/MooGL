@@ -4,12 +4,18 @@
 Usage (from any worktree of this repository):
   tools/perf/machine-lock.py shared    [options] -- <command> [args...]
   tools/perf/machine-lock.py exclusive [options] -- <command> [args...]
+  tools/perf/machine-lock.py pausable  [options] -- <command> [args...]
   tools/perf/machine-lock.py status
 
   shared     for anything that loads the CPU or GPU but is not a measurement: make, mgl_tests,
              test_window, glcts. Any number of shared holders run at the same time.
   exclusive  for a measurement: mgl_bench, tools/perf/bench-ab.sh, a GPU probe. It runs alone:
              it waits for every shared holder to finish, and nothing else starts until it is done.
+  pausable   for a long job that can be frozen without harm: a conformance run, a long build.
+             It runs beside shared holders and never keeps a measurement waiting: while an
+             exclusive holder runs, the job is suspended (SIGSTOP to its process group) and it is
+             resumed afterwards. Do not use it for anything that watches the clock, such as the
+             unit suite, whose timeouts would fire while it is frozen.
   status     print who holds the lock and who is waiting.
 
 Options:
@@ -79,6 +85,7 @@ class Lock:
         self.dir = os.path.join(common_dir(), "moogl-machine-lock")
         os.makedirs(os.path.join(self.dir, "holders"), exist_ok=True)
         os.makedirs(os.path.join(self.dir, "waiters"), exist_ok=True)
+        os.makedirs(os.path.join(self.dir, "pausable"), exist_ok=True)
         self.gate = open(os.path.join(self.dir, "gate"), "a")
         self.main = open(os.path.join(self.dir, "main"), "a")
         self.log = os.path.join(self.dir, "log")
@@ -162,26 +169,115 @@ def strays():
     lines = []
     for name in STRAYS:
         out = subprocess.run(["pgrep", "-x", name], capture_output=True, text=True).stdout
-        lines += ["%s %s" % (pid, name) for pid in out.split()]
+        for pid in out.split():
+            # a frozen pausable job (state T) is not using the machine
+            state = subprocess.run(["ps", "-o", "state=", "-p", pid], capture_output=True, text=True).stdout
+            if not state.strip().startswith("T"):
+                lines.append("%s %s" % (pid, name))
     return lines
 
 
 def status(lock):
     holders = lock.listed("holders")
     waiters = lock.listed("waiters")
-    if not holders and not waiters:
+    pausable = lock.listed("pausable")
+    if not holders and not waiters and not pausable:
         print("free")
     for h in holders:
         print("holds  " + describe(h))
+    for h in pausable:
+        print(("frozen " if h.get("paused") else "runs   ") + describe(h))
     for w in waiters:
         print("waits  " + describe(w))
     return 0
 
 
+def exclusive_holder(lock):
+    for h in lock.listed("holders"):
+        if h.get("mode") == "exclusive":
+            return h
+    return None
+
+
+def run_pausable(lock, info, command, max_wait):
+    """Run the command in a process group of its own, frozen whenever an exclusive holder runs."""
+    start = time.time()
+    last_report = 0.0
+    while True:
+        # The gate is held by an exclusive holder from before it has the machine until it is
+        # listed as a holder, so a job that registers under the gate is always seen by it.
+        if try_flock(lock.gate, fcntl.LOCK_EX):
+            if exclusive_holder(lock) is None:
+                break
+            fcntl.flock(lock.gate, fcntl.LOCK_UN)
+        if time.time() - start > max_wait:
+            sys.stderr.write("machine-lock: gave up after %ds\n" % int(time.time() - start))
+            return 75
+        if time.time() - last_report >= REPORT_EVERY:
+            last_report = time.time()
+            sys.stderr.write("machine-lock: %s waiting %ds for a measurement to finish\n"
+                             % (info["label"], int(time.time() - start)))
+            sys.stderr.flush()
+        time.sleep(POLL)
+
+    info["since"] = time.time()
+    info["paused"] = False
+    child = subprocess.Popen(command, start_new_session=True)
+    lock.note("pausable", info)
+    fcntl.flock(lock.gate, fcntl.LOCK_UN)
+    lock.append_log("start %-9s %-22s waited %4ds  %s" % ("pausable", info["label"],
+                                                         int(info["since"] - start), info["command"]))
+
+    def to_group(sig):
+        try:
+            os.killpg(child.pid, sig)
+        except ProcessLookupError:
+            pass
+
+    def passed_on(sig, _frame):
+        to_group(signal.SIGCONT)
+        to_group(sig)
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, passed_on)
+
+    frozen_for = 0.0
+    frozen_at = None
+    while child.poll() is None:
+        busy = exclusive_holder(lock) is not None
+        if busy and not info["paused"]:
+            to_group(signal.SIGSTOP)
+            info["paused"] = True
+            frozen_at = time.time()
+            lock.note("pausable", info)
+        elif not busy and info["paused"]:
+            to_group(signal.SIGCONT)
+            info["paused"] = False
+            frozen_for += time.time() - frozen_at
+            lock.note("pausable", info)
+        time.sleep(0.25)
+    to_group(signal.SIGCONT)  # anything the command left behind in its group
+    rc = child.returncode
+    lock.forget("pausable")
+    lock.append_log("end   %-9s %-22s ran    %4ds  frozen %ds  exit %d"
+                    % ("pausable", info["label"], int(time.time() - info["since"]), int(frozen_for), rc))
+    return rc if rc >= 0 else 128 - rc
+
+
+def wait_for_frozen(lock, limit=15.0):
+    """After taking the machine exclusively: give every pausable job time to freeze."""
+    end = time.time() + limit
+    while time.time() < end:
+        if all(h.get("paused") for h in lock.listed("pausable")):
+            return
+        time.sleep(0.1)
+    sys.stderr.write("machine-lock: a pausable job did not freeze in %ds; measuring anyway\n" % int(limit))
+
+
 def main(argv):
     if len(argv) >= 2 and argv[1] == "status":
         return status(Lock())
-    if len(argv) < 2 or argv[1] not in ("shared", "exclusive") or "--" not in argv:
+    if len(argv) < 2 or argv[1] not in ("shared", "exclusive", "pausable") or "--" not in argv:
         sys.stderr.write(__doc__)
         return 2
 
@@ -213,6 +309,8 @@ def main(argv):
 
     lock = Lock()
     info = {"mode": mode, "label": label, "command": " ".join(command)[:200], "since": time.time()}
+    if mode == "pausable":
+        return run_pausable(lock, info, command, max_wait)
     lock.note("waiters", info)
     patterns = os.environ.get("MGL_LOCK_QUIET", DEFAULT_QUIET).split(",")
     patterns = [p.strip() for p in patterns]
@@ -259,13 +357,6 @@ def main(argv):
                         fcntl.flock(lock.gate, fcntl.LOCK_UN)
                         have_gate = False
                         continue
-                    left = strays()
-                    while left and not waited_too_long():
-                        report("these, started outside the lock, to finish: " + "; ".join(left))
-                        time.sleep(POLL)
-                        left = strays()
-                    if left:
-                        continue  # the loop's first check gives up
                 break
             report("the machine")
             time.sleep(POLL)
@@ -276,6 +367,18 @@ def main(argv):
     info["since"] = time.time()
     lock.note("holders", info)
     fcntl.flock(lock.gate, fcntl.LOCK_UN)
+    if mode == "exclusive":
+        wait_for_frozen(lock)
+        if quiet_check:
+            left = strays()
+            while left and not waited_too_long():
+                report("these, started outside the lock, to finish: " + "; ".join(left))
+                time.sleep(POLL)
+                left = strays()
+            if left:
+                lock.forget("holders")
+                sys.stderr.write("machine-lock: gave up after %ds\n" % int(time.time() - start))
+                return 75
     lock.append_log("start %-9s %-22s waited %4ds  %s" % (mode, label, waited, info["command"]))
 
     # The lock files must not leak into the command: a child that outlives this script (a daemon
