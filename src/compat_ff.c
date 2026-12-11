@@ -1308,6 +1308,8 @@ static void writeFF(GLMContext ctx, MGLFFProgram *ff)
     ff->written = true;
 }
 
+void mglWriteProgramUniformFloats(GLMContext ctx, Program *pptr, GLint location, const GLfloat *v, int cols, int rows);
+
 void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
 {
     struct MGLBuiltinCache_t *cache;
@@ -1362,13 +1364,15 @@ void mglCompatWriteBuiltins(GLMContext ctx, Program *prog)
         if (n == 0 || (e->written && !memcmp(e->last, v, (size_t)n * sizeof(GLfloat))))
             continue;
 
+        // into prog, the struct this context draws with: by name would reach
+        // the struct a relink in another context put in its place
         switch (b->kind)
         {
-            case K_MAT4: mglProgramUniformMatrix4fv(ctx, prog->name, e->loc, 1, GL_FALSE, v); break;
-            case K_MAT3: mglProgramUniformMatrix3fv(ctx, prog->name, e->loc, 1, GL_FALSE, v); break;
-            case K_VEC4: mglProgramUniform4fv(ctx, prog->name, e->loc, 1, v); break;
-            case K_VEC3: mglProgramUniform3fv(ctx, prog->name, e->loc, 1, v); break;
-            default: mglProgramUniform1fv(ctx, prog->name, e->loc, 1, v); break;
+            case K_MAT4: mglWriteProgramUniformFloats(ctx, prog, e->loc, v, 4, 4); break;
+            case K_MAT3: mglWriteProgramUniformFloats(ctx, prog, e->loc, v, 3, 3); break;
+            case K_VEC4: mglWriteProgramUniformFloats(ctx, prog, e->loc, v, 0, 4); break;
+            case K_VEC3: mglWriteProgramUniformFloats(ctx, prog, e->loc, v, 0, 3); break;
+            default: mglWriteProgramUniformFloats(ctx, prog, e->loc, v, 0, 1); break;
         }
 
         memcpy(e->last, v, (size_t)n * sizeof(GLfloat));

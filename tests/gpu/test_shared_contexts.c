@@ -13,6 +13,8 @@
 #include "mgl_test.h"
 #include "harness.h"
 #include "MGLContext.h"
+#include "mgl_compat.h"
+#include "legacy_gl.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -3590,3 +3592,103 @@ GPU_TEST(shared_contexts, a_failed_relink_elsewhere_leaves_a_context_drawing_and
     destroyGLMContext(b);
     MGLsetCurrentContext(a);
 }
+
+#ifdef MGL_COMPAT_PROFILE
+extern void glAlphaFunc(GLenum func, GLfloat ref);
+#define MGL_ALPHA_TEST 0x0BC0
+// newCompatContext is defined above, with the alpha-test tests
+#endif
+
+#ifdef MGL_COMPAT_PROFILE
+// The compatibility built-ins (gl_ModelViewMatrix and the rest) are written
+// at draw time into the program a context draws with. They were written by
+// the program's name, which after a relink in another context names the new
+// struct: a context still drawing the old executable (GL 4.6 5.3.3 rule 3)
+// wrote its matrices into the new one, at the old link's locations, and drew
+// with stale ones. They are written through the struct the context draws.
+GPU_TEST(shared_contexts, a_context_drawing_an_old_executable_writes_its_matrices_into_it)
+{
+    static const char *VS_MV =
+        "#version 120\n"
+        "attribute vec2 pos;\n"
+        "void main() { gl_Position = gl_ModelViewMatrix * vec4(pos, 0.0, 1.0); }\n";
+    static const char *FS_RED_120 = "#version 120\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+    static const char *FS_GREEN_120 =
+        "#version 120\n"
+        "uniform vec4 extra;\n"
+        "void main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0) + extra * 0.0; }\n";
+    GLMContext was = MGLgetCurrentContext();
+    GLMContext a = newCompatContext(NULL), b = a ? newCompatContext(a) : NULL;
+    RelinkKit ka, kb;
+    GLuint vs = 0, fs = 0, prog = 0;
+    GLint ok = 0;
+    unsigned char c[4];
+
+    CHECK(a != NULL && b != NULL);
+    if (!a || !b)
+        goto out;
+
+    MGLsetCurrentContext(a);
+    vs = compiled(GL_VERTEX_SHADER, VS_MV);
+    fs = compiled(GL_FRAGMENT_SHADER, FS_RED_120);
+    prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glBindAttribLocation(prog, 0, "pos");
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK(ok == GL_TRUE);
+    if (!ok)
+        goto out;
+
+    relinkKit(&ka);
+    glUseProgram(prog);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    relinkDraw(&ka, c);
+    CHECK_MSG(isColour(c, 255, 0, 0), "a at first drew %d,%d,%d, want red", c[0], c[1], c[2]);
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    relinkKit(&kb);
+    CHECK(relinkTo(prog, &fs, FS_GREEN_120));
+    glUseProgram(prog);
+    relinkDraw(&kb, c);
+    CHECK_MSG(isColour(c, 0, 255, 0), "b after its relink drew %d,%d,%d, want green", c[0], c[1], c[2]);
+    glFinish();
+
+    // a moves its quad away from the centre and draws the executable it has
+    MGLsetCurrentContext(a);
+    glTranslatef(4.0f, 0.0f, 0.0f);
+    relinkDraw(&ka, c);
+    CHECK_MSG(isColour(c, 0, 0, 0), "a's moved quad drew %d,%d,%d at the centre, want nothing", c[0], c[1], c[2]);
+    glFinish();
+
+    // and b's own matrix is untouched by it
+    MGLsetCurrentContext(b);
+    relinkDraw(&kb, c);
+    CHECK_MSG(isColour(c, 0, 255, 0), "b afterwards drew %d,%d,%d, want green", c[0], c[1], c[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glUseProgram(0);
+    relinkKitFree(&kb);
+    glFinish();
+
+    MGLsetCurrentContext(a);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glUseProgram(0);
+    relinkKitFree(&ka);
+    glFinish();
+
+out:
+    if (a)
+    {
+        MGLsetCurrentContext(a);
+        if (prog) glDeleteProgram(prog);
+        if (vs) glDeleteShader(vs);
+        if (fs) glDeleteShader(fs);
+    }
+    if (b) destroyGLMContext(b);
+    if (a) destroyGLMContext(a);
+    MGLsetCurrentContext(was);
+}
+#endif

@@ -1892,6 +1892,20 @@ void mglWriteProgramUniform(GLMContext ctx, Program *pptr, GLint location, GLint
     programUniformWrite(ctx, pptr, location, &value, sizeof(GLint));
 }
 
+// Floats of a vecN (cols 0) or a cols x rows matrix, written into the program
+// a context draws with: the compatibility built-ins. Through the struct and
+// never by its name, which after a relink in another context names the
+// struct that replaced it (publishRelink, program.c), while this context may
+// still draw with the old one.
+void mglWriteProgramUniformFloats(GLMContext ctx, Program *pptr, GLint location, const GLfloat *v, int cols, int rows)
+{
+    if (pptr == NULL || location < 0)
+        return;
+
+    ctx->uniform_setter = MGL_UNIFORM_SETTER(1, cols, rows);
+    programUniformWrite(ctx, pptr, location, v, (GLsizei)((cols ? cols : 1) * rows * (int)sizeof(GLfloat)));
+}
+
 
 // the driver uniforms driver_cache keeps, a bit each
 enum {
