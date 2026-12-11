@@ -112,8 +112,9 @@ of a share group) is the comment above it in `MGLRenderer.m`. In short:
   while the context's library cache or pipeline cache holds it, and its variants with it.
   Counted in `MGL_STAT_FN_VARIANT_COMPILES` and `MGL_STAT_FN_VARIANTS_LIVE`; the test switch
   `MGL_TEST_FAIL_FN_VARIANTS` fails every variant compile.
-- `fnMacros(ctx, last_raster, selected)` is the one place a set is put together. A macro is either
-  turned on outright by GL state (clip depth) or selected per stage. A selected macro is one
+- `fnMacros(ctx, last_raster, selected)` is the one place a set is put together for the first two
+  kinds of macro: turned on outright by GL state (clip depth), or selected per stage. (The third
+  kind, per draw and outside the key, is below.) A selected macro is one
   `kFnSelectors` entry: its dirty set, its scan of the program and units, and the dirty bits to
   raise when a selection flips (for per-draw work keyed off it, such as the texture-parameter
   records of the measure lane's wrapper). `selectForDraw:` and `selectForCompute:` keep a draw's
@@ -121,17 +122,16 @@ of a share group) is the comment above it in `MGLRenderer.m`. In short:
   stages that fence the macro comes from `msl_flags`. Page checks are the only entry here; the
   texture wrapper is the second, on its branch. The mesh and task stages always take every
   selected macro.
-  `pipelineMacroWord` packs those sets, four bits a stage, into `MGLPipelineInputs.fn_macros`, which
+  `drawMacroWord` packs those sets, four bits a stage, into `MGLPipelineInputs.fn_macros`, which
   replaces `page_checks`.
 - On disk: one MSL per function, holding every fence; the cache key hashes the fenced names.
 
-The coverage variant moves onto it mechanically: `MGL_FN_COVERAGE` (bit 2) with its name
-`MGL_COVERAGE_VARIANT` and `MGL_MSL_COVERAGE = MGL_MSL_FENCES(MGL_FN_COVERAGE)` (0x40, where the
-coverage branch has 0x10, which is `MGL_MSL_PAGE_CHECKS` here); `drawNeedsCoverage` as an argument
-of `fnMacros` for the fragment stage; `coverageVariantOf:program:`, `_coverageVariants`, its
-scheme tag and `MGL_PIN_COVERAGE` deleted, the last replaced by the fragment nibble of
-`fn_macros`. Today `coverageVariantOf:program:` keeps one variant per function and could not hold
-"coverage and page checks" together.
+The coverage variant is the third kind of macro in the contract: per draw, outside the key
+(`MGL_FN_COVERAGE`, bit 0x8, `gl_MGLCoverageVariant`, reserved in `glm_context.h`). It is in the
+fragment function's ask, through `fragmentDrawMacros(ctx)` at the fragment call sites, and never in
+`fnMacros`, `fn_macros` or the selectors. As a key bit each alpha-test state became its own memo
+entry, +76 to +98% CPU in toggle shapes; the memo entry instead holds both pipelines. What the
+owners of the other keys owe is in the contract at `functionFor:macros:`.
 
 ### 3. Which stages need the checked function: `pageCheckStages:`
 

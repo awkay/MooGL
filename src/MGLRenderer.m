@@ -16276,15 +16276,50 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
 // is only reserved and may still be declared, so that is no protection.
 // SPIRV-Cross's own gl_ names are its fixed built-in names, none gl_MGL....
 //
-// Which set a draw asks for: fnMacros(), the one place it is put together, and
-// the one drawMacroWord packs into the pipeline inputs, so the functions a
-// pipeline was built from and the key that says when to build again come from
-// the same sets. A macro is either turned on outright by GL state (clip depth,
-// in fnMacros) or selected per stage: a kFnSelectors entry ("Selected macros",
-// above pageCheckScan) gives its dirty set, its scan and its on_change bits,
-// and selectForDraw: / selectForCompute: keep the selections. A selection must
-// be derived only from state its dirty set covers; where that state can
-// change without raising one of those bits, raise one there.
+// Which set a draw asks for. A macro is one of three kinds:
+//
+// 1. On outright, by GL state, for every stage it applies to (clip depth):
+//    its condition in fnMacros.
+// 2. Selected per stage, from the program and the units (page checks, the
+//    texture wrapper): a kFnSelectors entry ("Selected macros", above
+//    pageCheckScan) gives its dirty set, its scan and its on_change bits, and
+//    selectForDraw: / selectForCompute: keep the selections. A selection must
+//    be derived only from state its dirty set covers; where that state can
+//    change without raising one of those bits, raise one there.
+// 3. Per draw, outside the key (alpha-test coverage): in one stage's ask
+//    only, added at that stage's functionFor: call sites through one function
+//    of its own (fragmentDrawMacros for coverage), never in fnMacros,
+//    drawMacroWord, fn_macros, drawSelectionKey or kFnSelectors, and with no
+//    selector index.
+//
+// Kinds 1 and 2 come from fnMacros, the one place their set is put together,
+// and drawMacroWord packs them into the pipeline inputs (fn_macros), so the
+// functions a pipeline was built from and the key that says when to build
+// again come from the same sets. Kind 3 is in the function but not in the key,
+// so whoever keys pipelines owes what the key no longer says:
+// - a cache keyed on the function objects needs nothing more (the plain and
+//   the variant pipelines are two entries);
+// - a key that does not hold the functions (the geometry and tessellation
+//   string keys) adds the macro itself;
+// - whoever keys on fn_macros serves every value of the macro itself (the
+//   pipeline memo holds both pipelines in one entry and flips between them
+//   with no lookup);
+// - a draw left out because its kind-3 variant failed re-raises the dirty bit
+//   that brings the macro's condition back, since nothing in the selections
+//   will, or the next draw in a row would run the plain form. Failure is
+//   otherwise this helper's: remembered, retried or reported as below.
+// Mesh, task and the geometry pass-through are vertex-side and never take a
+// fragment-only kind-3 macro.
+//
+// Which kind a new macro is: if one value of it for all stages follows GL
+// state the pipeline key already holds or should hold, kind 1. If it depends
+// on what each stage of the program uses and the state behind that (units,
+// textures), and changes rarely next to draws, kind 2. If it changes for one
+// stage only, with state that flips between draws often enough that an entry
+// per value in the key would cost more than one entry holding every value
+// (coverage: +76 to +98% CPU in alpha-test toggle shapes as a key bit), kind
+// 3. When unsure, measure the toggle shape with it as kind 2 first: kind 3
+// moves work onto every key's owner.
 //
 // Work other than choosing functions may key off a selection: what a stage is
 // sent can depend on which form runs (the texture-parameter records are read
@@ -16363,13 +16398,13 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
 // function's variants are compiled from one cached entry. Compiled functions
 // are not stored by MooGL; Metal's cache holds them.
 //
-// A new macro (the coverage variant, say): a bit, its name (gl_MGL..., see
-// Names) and its MGL_MSL_FENCES flag in glm_context.h (MGL_FN_MACRO_COUNT,
-// MGL_FN_MACRO_NAMES)
-// and the scan in scanMsl (program.c). Then either its condition in fnMacros,
-// if GL state turns it on outright, or, if it is selected per stage, a
-// kFnSelectors entry (macro, dirty set, on_change, scan), MGL_FN_SELECTORS
-// and MGL_FN_SELECTED. Nothing here changes.
+// A new macro: a bit (the free ones are reserved in glm_context.h), its name
+// (gl_MGL..., see Names) and its MGL_MSL_FENCES flag in glm_context.h
+// (MGL_FN_MACRO_COUNT, MGL_FN_MACRO_NAMES) and the scan in scanMsl
+// (program.c). Then, by its kind (above): its condition in fnMacros; or a
+// kFnSelectors entry (macro, dirty set, on_change, scan), MGL_FN_SELECTORS and
+// MGL_FN_SELECTED; or its own per-draw function added at its stage's call
+// sites, with what the key's owners owe. Nothing here changes.
 
 - (id<MTLFunction>) functionFor: (Spirv *) sp macros: (uint32_t) want
 {

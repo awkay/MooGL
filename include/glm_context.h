@@ -1181,6 +1181,10 @@ typedef struct Shader_t {
 // (gl_Position, gl_MeshVerticesEXT, ...), none starting gl_MGL.
 #define MGL_FN_PAGE_CHECKS       0x1    // gl_MGLPageChecks: storage images' sparse-page checks (mglFenceMsl)
 #define MGL_FN_CLIP_ZERO_TO_ONE  0x2    // gl_MGLClipZeroToOne: SPIRV-Cross's depth fix-up left out (glClipControl)
+// Reserved, defined by the branches that bring them, so they cannot collide:
+//   0x4 MGL_FN_TEX_WRAP  gl_MGLTexWrap          texture-parameter wrapper (selected per stage)
+//   0x8 MGL_FN_COVERAGE  gl_MGLCoverageVariant  alpha-test coverage (per draw, outside the key)
+// That is all four bits; a fifth macro needs MGL_MSL_FENCES widened first.
 #define MGL_FN_MACRO_COUNT       2      // at most 4: the MGL_MSL_FENCES flags take 4 bits
 #define MGL_FN_MACROS            ((1u << MGL_FN_MACRO_COUNT) - 1)
 #define MGL_FN_MACRO_NAMES       { "gl_MGLPageChecks", "gl_MGLClipZeroToOne" }
