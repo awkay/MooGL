@@ -23,10 +23,14 @@ and nothing else on the machine does. It is a pair of flock(2) locks: the kernel
 the holder dies, so a crashed run cannot leave the machine locked. A waiting exclusive holder
 blocks new shared holders, so a benchmark is not starved by a stream of builds.
 
-Before it takes the lock, an exclusive holder also waits until none of these is running, because
-they do not take this lock and would disturb a timing: glcts, mgl_tests, mgl_bench started outside
-the lock, and any program named in MGL_LOCK_QUIET (a comma-separated list of process-name
-patterns for pgrep -f; default "glcts --deqp,JavaAppLauncher").
+An exclusive holder also waits for two kinds of process that would disturb a timing:
+  - glcts, mgl_tests or mgl_bench started outside the lock (by exact process name). It checks for
+    them once it has the lock, when anything of that name still running cannot be a holder, and
+    waits for them to end while keeping the lock.
+  - programs that never take the lock and may run for a long time: those named in MGL_LOCK_QUIET
+    (a comma-separated list of patterns for pgrep -f; default "JavaAppLauncher", the game this
+    work was done for). It waits for these before it asks for the lock, so builds are not held up
+    meanwhile, and gives the lock back if one appears while it was waiting.
 
 macOS removes DYLD_* variables from the environment of a system binary, and this script starts
 through one. Set them inside the command, e.g.
@@ -45,7 +49,8 @@ import subprocess
 import sys
 import time
 
-DEFAULT_QUIET = "glcts --deqp,JavaAppLauncher"
+DEFAULT_QUIET = "JavaAppLauncher"
+STRAYS = ("glcts", "mgl_tests", "mgl_bench")
 POLL = 2.0
 REPORT_EVERY = 60.0
 
@@ -151,6 +156,16 @@ def noisy(patterns):
     return lines
 
 
+def strays():
+    """glcts, mgl_tests or mgl_bench running now: 'pid name' lines. Only meaningful while this
+    process holds the lock exclusively, when none of them can belong to a holder."""
+    lines = []
+    for name in STRAYS:
+        out = subprocess.run(["pgrep", "-x", name], capture_output=True, text=True).stdout
+        lines += ["%s %s" % (pid, name) for pid in out.split()]
+    return lines
+
+
 def status(lock):
     holders = lock.listed("holders")
     waiters = lock.listed("waiters")
@@ -237,12 +252,20 @@ def main(argv):
                 have_gate = True
             # The gate is held: no new holder of either kind can get in ahead of this one.
             if try_flock(lock.main, fcntl.LOCK_EX if mode == "exclusive" else fcntl.LOCK_SH):
-                if mode == "exclusive" and quiet_check and noisy(patterns):
-                    # something started while this was waiting for the holders to drain
-                    fcntl.flock(lock.main, fcntl.LOCK_UN)
-                    fcntl.flock(lock.gate, fcntl.LOCK_UN)
-                    have_gate = False
-                    continue
+                if mode == "exclusive" and quiet_check:
+                    if noisy(patterns):
+                        # something started while this was waiting for the holders to drain
+                        fcntl.flock(lock.main, fcntl.LOCK_UN)
+                        fcntl.flock(lock.gate, fcntl.LOCK_UN)
+                        have_gate = False
+                        continue
+                    left = strays()
+                    while left and not waited_too_long():
+                        report("these, started outside the lock, to finish: " + "; ".join(left))
+                        time.sleep(POLL)
+                        left = strays()
+                    if left:
+                        continue  # the loop's first check gives up
                 break
             report("the machine")
             time.sleep(POLL)
