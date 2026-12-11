@@ -22,6 +22,8 @@
 # efficiency cores. Keep the machine otherwise idle while it runs.
 
 set -u
+# with CDPATH set, cd prints the directory it found, which would end up in the paths built below
+unset CDPATH
 
 usage() {
     sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'

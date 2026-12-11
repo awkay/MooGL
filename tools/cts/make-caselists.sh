@@ -18,6 +18,8 @@
 # depend on the order of a case list.
 
 set -u
+# with CDPATH set, cd prints the directory it found, which would end up in the paths built below
+unset CDPATH
 
 if [ $# -ne 1 ]; then
     sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'

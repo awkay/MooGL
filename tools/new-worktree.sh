@@ -26,6 +26,8 @@
 # Remove a tree with: git worktree remove --force <path> ; git branch -D wt/<name>
 
 set -u
+# with CDPATH set, cd prints the directory it found, which would end up in the paths built below
+unset CDPATH
 
 if [ $# -lt 1 ]; then
     sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'

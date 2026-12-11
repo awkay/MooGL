@@ -20,6 +20,8 @@
 # Do not run this while benchmarking.
 
 set -u
+# with CDPATH set, cd prints the directory it found, which would end up in the paths built below
+unset CDPATH
 
 if [ $# -lt 3 ]; then
     sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'

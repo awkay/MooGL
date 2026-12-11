@@ -13,6 +13,8 @@
 # Never commit the PDFs or the text.
 
 set -u
+# with CDPATH set, cd prints the directory it found, which would end up in the paths built below
+unset CDPATH
 
 base=https://registry.khronos.org/OpenGL/specs/gl
 repo=$(cd "$(dirname "$0")/.." && pwd)
