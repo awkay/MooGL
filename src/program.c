@@ -286,6 +286,33 @@ static void freeResourceList(SpirvResourceList *l)
 
 static void freeGlslCopies(glslang_shader_t *copies[_MAX_SHADER_TYPES][1 + MGL_STAGE_EXTRA_UNITS]);
 
+// Everything one stage's link left in the program: its SPIR-V and MSL, its
+// Metal objects, what reflection found in it, and its subroutines
+static void freeStageLink(Program *ptr, int i)
+{
+    mglFreeSubroutineInfo(&ptr->subroutines[i]);
+    free(ptr->subroutine_values[i]);
+    ptr->subroutine_values[i] = NULL;
+
+    free(ptr->spirv[i].ir);
+    free(ptr->spirv[i].msl_str);
+    free(ptr->spirv[i].entry_point);
+
+    if (ptr->spirv[i].mtl_function)
+        CFRelease(ptr->spirv[i].mtl_function);
+    if (ptr->spirv[i].mtl_compute_pipeline)
+        CFRelease(ptr->spirv[i].mtl_compute_pipeline);
+    if (ptr->spirv[i].mtl_library)
+        CFRelease(ptr->spirv[i].mtl_library);
+
+    memset(&ptr->spirv[i], 0, sizeof(ptr->spirv[i]));
+
+    for (int j = 0; j < MAX_SPVC_RESOURCE_TYPES; j++)
+        freeResourceList(&ptr->spirv_resources_list[i][j]);
+
+    freeResourceList(&ptr->block_uniforms[i]);
+}
+
 void mglFreeProgram(GLMContext ctx, Program *ptr)
 {
     freeResourceList(&ptr->atomic_uniforms);
@@ -430,43 +457,8 @@ void mglFreeProgram(GLMContext ctx, Program *ptr)
 
     for(int i=0; i<_MAX_SHADER_TYPES; i++)
     {
-        mglFreeSubroutineInfo(&ptr->subroutines[i]);
-        free(ptr->subroutine_values[i]);
-        ptr->subroutine_values[i] = NULL;
+        freeStageLink(ptr, i);
 
-        // CRITICAL FIX: Add NULL checks before all free/release operations to prevent double-frees
-        if (ptr->spirv[i].ir) {
-            free(ptr->spirv[i].ir);
-            ptr->spirv[i].ir = NULL;
-        }
-        if (ptr->spirv[i].msl_str) {
-            free(ptr->spirv[i].msl_str);
-            ptr->spirv[i].msl_str = NULL;
-        }
-        if (ptr->spirv[i].entry_point) {
-            free(ptr->spirv[i].entry_point);
-            ptr->spirv[i].entry_point = NULL;
-        }
-        if (ptr->spirv[i].mtl_function) {
-            CFRelease(ptr->spirv[i].mtl_function);
-            ptr->spirv[i].mtl_function = NULL;
-        }
-        if (ptr->spirv[i].mtl_compute_pipeline) {
-            CFRelease(ptr->spirv[i].mtl_compute_pipeline);
-            ptr->spirv[i].mtl_compute_pipeline = NULL;
-        }
-        if (ptr->spirv[i].mtl_library) {
-            CFRelease(ptr->spirv[i].mtl_library);
-            ptr->spirv[i].mtl_library = NULL;
-        }
-        
-        for(int j=0; j<MAX_SPVC_RESOURCE_TYPES; j++)
-        {
-            freeResourceList(&ptr->spirv_resources_list[i][j]);
-        }
-
-        freeResourceList(&ptr->block_uniforms[i]);
-        
         for (int k = -1; k < MGL_STAGE_EXTRA_UNITS; k++)
         {
             Shader *sptr = k < 0 ? ptr->shader_slots[i] : ptr->also_attached[i][k];
@@ -6980,6 +6972,14 @@ static void linkProgram(GLMContext ctx, GLuint program)
     pptr->tess_geom_mismatch = GL_FALSE;
     pptr->validate_status = GL_FALSE;
     mglFreeResourceTable(&pptr->resources);
+
+    // GL 4.6 7.3: the new executable is made of the shaders attached now. The
+    // stages linked below replace what they had; a stage with no shader now
+    // (detached since the last link) must not keep its old uniforms, outputs,
+    // subroutines or Metal function.
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+        if (pptr->shader_slots[s] == NULL)
+            freeStageLink(pptr, s);
 
     // the new executable's uniforms start from their initialisers or zero
     mglResetProgramUniforms(ctx, pptr);

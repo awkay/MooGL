@@ -2667,6 +2667,38 @@ GPU_TEST(program_uniform, a_relink_with_a_shader_never_compiled_fails)
     }
 }
 
+// GL 4.6 7.3: a relink takes the shaders attached now. With a stage's shader
+// detached and nothing in its place, nothing of that stage is left: its
+// uniform and its output are gone.
+GPU_TEST(program_uniform, a_relink_after_a_stage_is_detached_drops_the_stage)
+{
+    static const char *vs =
+        "#version 430 core\nlayout(location = 0) in vec2 pos;\nvoid main() { gl_Position = vec4(pos, 0, 1); }\n";
+    static const char *fs =
+        "#version 430 core\nuniform vec4 tint;\nout vec4 o;\nvoid main() { o = tint; }\n";
+    GLuint p = glCreateProgram(), v = shaderOf(GL_VERTEX_SHADER, vs), f = shaderOf(GL_FRAGMENT_SHADER, fs);
+    GLint st = GL_FALSE, n = -1;
+
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    glLinkProgram(p);
+    CHECK(glGetUniformLocation(p, "tint") >= 0);
+
+    glDetachShader(p, f);
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &st);
+    CHECK_EQ_INT(st, GL_TRUE);
+    CHECK_EQ_INT(glGetUniformLocation(p, "tint"), -1);
+    glGetProgramiv(p, GL_ACTIVE_UNIFORMS, &n);
+    CHECK_EQ_INT(n, 0);
+    CHECK_EQ_UINT(glGetProgramResourceIndex(p, GL_PROGRAM_OUTPUT, "o"), GL_INVALID_INDEX);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteShader(v);
+    glDeleteShader(f);
+}
+
 // A failed relink of a program that is a stage of a pipeline leaves the
 // pipeline its executable "and associated state" (GL 4.6 7.3): a pipeline
 // first drawn after it, which MGL draws with one program merged from the
