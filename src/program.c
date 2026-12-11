@@ -171,6 +171,19 @@ TransformFeedback *getTransformFeedback(GLMContext ctx, GLuint name)
     return ptr;
 }
 
+extern __thread GLMContext _ctx;
+Program *findProgram(GLMContext ctx, GLuint program);
+
+// For tests: the MSL a linked program's fragment stage was translated to, in
+// the current context; NULL when it has none
+const char *mglProgramFragmentMSL(GLuint program)
+{
+    GLMContext ctx = _ctx;
+    Program *p = ctx ? findProgram(ctx, program) : NULL;
+
+    return p ? p->spirv[_FRAGMENT_SHADER].msl_str : NULL;
+}
+
 Program *newProgram(GLMContext ctx, GLuint program)
 {
     Program *ptr;
@@ -2028,7 +2041,7 @@ static bool mslCacheKey(GLMContext ctx, Program *ptr, int stage, Spirv *sp, cons
     {
         static const char *const fenced[MGL_FN_MACRO_COUNT] = MGL_FN_MACRO_NAMES;
 
-        mglHashStr(&h, "fences 4");
+        mglHashStr(&h, "fences 5");
         for (int i = 0; i < MGL_FN_MACRO_COUNT; i++)
             mglHashStr(&h, fenced[i]);
     }
@@ -2680,6 +2693,175 @@ static int builtinNamedFunctions(const unsigned int *w, size_t n, BuiltinNamedFu
     }
 
     return count;
+}
+
+// ---------------------------------------------------------------------------
+// The coverage variant
+//
+// Every fragment function MGL makes can change a fragment's coverage: it
+// writes [[sample_mask]] (GL's sample mask and sample coverage, GL 4.6 14.9.3,
+// applied by the shader as spvSampleMaskU), and on a compatibility build it
+// ends in the alpha test's discard (compatibility 17.3.2, rewriteAlphaTest in
+// shaders.c). On Apple GPUs a fragment function that contains either is not
+// "opaque" for hidden-surface removal, whether or not the code ever runs, so
+// every layer drawn behind another cost a full-screen of held fragments
+// (docs/ai/design/coverage-variant.md has the measurement).
+//
+// Both are fenced here with gl_MGLCoverageVariant, which is 0 unless the
+// library is compiled with it defined: the stage's own library has neither,
+// and functionFor:macros: (MGLRenderer.m) compiles the same MSL again with the
+// macro set (MGL_FN_COVERAGE, which fragmentDrawMacros asks for), the first
+// time a draw needs GL's sample mask, sample coverage or alpha test. Only text this library itself asks SPIRV-Cross for is touched;
+// when a piece is not where it should be the stage is left as it was, which
+// draws correctly and only misses the saving.
+// ---------------------------------------------------------------------------
+
+// True when the line starting at s, without its indent, is exactly `want`.
+static bool lineIs(const char *s, const char *want, size_t *indent, size_t *len)
+{
+    const char *p = s;
+    size_t n = strlen(want);
+
+    while (*p == ' ' || *p == '\t')
+        p++;
+
+    if (strncmp(p, want, n) || (p[n] != '\n' && p[n] != 0))
+        return false;
+
+    *indent = (size_t)(p - s);
+    *len = (size_t)(p + n - s);
+    return true;
+}
+
+// The [[sample_mask]] output SPIRV-Cross adds for spvSampleMaskU when the
+// shader writes no gl_SampleMask of its own: the member and its assignment
+// before every return. A shader that writes gl_SampleMask keeps both (its
+// mask is the application's, and the "&=" with an all-ones word changes
+// nothing in the plain variant).
+static bool isMaskMember(const char *line, size_t *indent, size_t *len)
+{
+    return lineIs(line, "uint gl_SampleMask [[sample_mask]];", indent, len);
+}
+
+static bool isMaskStore(const char *line, size_t *indent, size_t *len)
+{
+    const char *p = line;
+    static const char tail[] = ".gl_SampleMask = spvSampleMaskU;";
+
+    while (*p == ' ' || *p == '\t')
+        p++;
+
+    // "<stage out>.gl_SampleMask = spvSampleMaskU;"
+    const char *q = p;
+
+    while (isalnum((unsigned char)*q) || *q == '_')
+        q++;
+
+    if (q == p || strncmp(q, tail, sizeof tail - 1) || (q[sizeof tail - 1] != '\n' && q[sizeof tail - 1] != 0))
+        return false;
+
+    *indent = (size_t)(p - line);
+    *len = (size_t)(q + sizeof tail - 1 - line);
+    return true;
+}
+
+static char *coverageGuards(char *msl)
+{
+    // the alpha test's own name (MGL_ALPHA_FUNC_NAME), which only a
+    // compatibility build writes; a shader cannot declare an "mgl" name
+    static const char test_from[] = "if (mglAlphaTestFunc != 0)";
+    static const char test_to[] = "if (" MGL_COVERAGE_MACRO " && mglAlphaTestFunc != 0)";
+    static const char head[] = "#ifndef " MGL_COVERAGE_MACRO "\n#define " MGL_COVERAGE_MACRO " 0\n#endif\n";
+    static const char open[] = "#if " MGL_COVERAGE_MACRO "\n";
+    static const char close[] = "#endif\n";
+    int members = 0, stores = 0, tests = 0;
+    size_t indent, len;
+
+    if (msl == NULL)
+        return NULL;
+
+    // count first, so a stage is either fenced whole or not at all
+    for (const char *l = msl; l && *l; l = strchr(l, '\n'), l = l ? l + 1 : NULL)
+    {
+        if (isMaskMember(l, &indent, &len))
+            members++;
+        else if (isMaskStore(l, &indent, &len))
+            stores++;
+    }
+
+    for (const char *t = strstr(msl, test_from); t; t = strstr(t + 1, test_from))
+        tests++;
+
+    // a shader that writes gl_SampleMask gets "&= spvSampleMaskU" in place of
+    // every store (SPIRV-Cross picks one operator per entry point), so stores
+    // found means it writes none
+    bool mask = members == 1 && stores > 0;
+    bool alpha = tests == 1;
+
+    if (!mask && !alpha)
+        return msl;
+
+    size_t cap = strlen(msl) + sizeof head + (size_t)(1 + stores) * (sizeof open + sizeof close) +
+                 sizeof test_to + 16;
+    char *out = (char *)malloc(cap), *w = out;
+
+    if (out == NULL)
+        return msl;
+
+    // the default goes after the leading pragma, ahead of any use
+    const char *r = msl;
+
+    if (!strncmp(r, "#pragma", 7))
+    {
+        const char *nl = strchr(r, '\n');
+
+        r = nl ? nl + 1 : r + strlen(r);
+        memcpy(w, msl, (size_t)(r - msl));
+        w += r - msl;
+    }
+
+    memcpy(w, head, sizeof head - 1);
+    w += sizeof head - 1;
+
+    while (*r)
+    {
+        const char *nl = strchr(r, '\n');
+        size_t n = nl ? (size_t)(nl - r) + 1 : strlen(r);
+
+        if (mask && (isMaskMember(r, &indent, &len) || isMaskStore(r, &indent, &len)))
+        {
+            memcpy(w, open, sizeof open - 1);
+            w += sizeof open - 1;
+            memcpy(w, r, n);
+            w += n;
+            if (!nl)
+                *w++ = '\n';
+            memcpy(w, close, sizeof close - 1);
+            w += sizeof close - 1;
+        }
+        else if (alpha && n >= sizeof test_from - 1 && memmem(r, n, test_from, sizeof test_from - 1))
+        {
+            const char *at = memmem(r, n, test_from, sizeof test_from - 1);
+
+            memcpy(w, r, (size_t)(at - r));
+            w += at - r;
+            memcpy(w, test_to, sizeof test_to - 1);
+            w += sizeof test_to - 1;
+            memcpy(w, at + sizeof test_from - 1, n - (size_t)(at - r) - (sizeof test_from - 1));
+            w += n - (size_t)(at - r) - (sizeof test_from - 1);
+        }
+        else
+        {
+            memcpy(w, r, n);
+            w += n;
+        }
+
+        r += n;
+    }
+
+    *w = 0;
+    free(msl);
+    return out;
 }
 
 static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, const char *entry_override)
@@ -4047,6 +4229,11 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
         free(str_ret);
         str_ret = fenced;
     }
+
+    // the sample mask and alpha test only in the variant a draw asks for
+    if (str_ret && stage == _FRAGMENT_SHADER &&
+        spvc_compiler_get_execution_model(compiler_msl) == SpvExecutionModelFragment)
+        str_ret = coverageGuards(str_ret);
 
     // Frees all memory we allocated so far.
     spvc_context_destroy(context);
@@ -5542,6 +5729,8 @@ static void scanMsl(Spirv *sp)
         sp->msl_flags |= MGL_MSL_CLIP_ZERO_TO_ONE;
     if (strstr(m, "#ifndef gl_MGLTexWrap\n"))
         sp->msl_flags |= MGL_MSL_TEX_WRAP;
+    if (strstr(m, "#if " MGL_COVERAGE_MACRO "\n") || strstr(m, "if (" MGL_COVERAGE_MACRO " && "))
+        sp->msl_flags |= MGL_MSL_COVERAGE;
 }
 
 // Size and alignment of a SPIR-V type as Metal lays it out, erring large;

@@ -18,6 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+#include <stdbool.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 
@@ -321,8 +323,12 @@ GPU_TEST(shared_contexts, a_client_wait_on_a_fence_not_yet_reached_times_out)
     slow = mgl_build_program(VS, FS_SLOW_GREEN, log, sizeof log);
     CHECK_MSG(slow, "%s", log);
     mgl_target_create(&t, 512, 512, GL_RGBA8, 0);
+    // blended, so hidden-surface removal cannot drop all but the top layer
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
     for (int i = 0; i < 4; i++)
         drawQuad(&t, slow);
+    glDisable(GL_BLEND);
     GLsync s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 
     MGLsetCurrentContext(a);
@@ -1848,6 +1854,277 @@ GPU_TEST(shared_contexts, one_program_takes_page_checks_in_one_context_and_not_i
     MGLsetCurrentContext(ctx[0]);
 }
 
+// The alpha test needs a compatibility context, which a core-only build
+// (make MGL_NO_COMPAT=1) cannot make.
+#ifndef MGL_NO_COMPAT_PROFILE
+// a compatibility context sharing with `share`, for the alpha test
+static GLMContext newCompatContext(GLMContext share)
+{
+    GLMContext was = MGLgetCurrentContext();
+    GLMContext c = createGLMContextProfile(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT, GL_FLOAT,
+                                           GL_STENCIL_INDEX8, GL_UNSIGNED_BYTE, share,
+                                           GL_CONTEXT_COMPATIBILITY_PROFILE_BIT);
+
+    if (c)
+    {
+        MGLsetCurrentContext(c);
+        CppCreateMGLRendererHeadless(c);
+    }
+
+    MGLsetCurrentContext(was);
+    return c;
+}
+
+extern void glAlphaFunc(GLenum func, GLfloat ref);
+
+// draws prog over blue with the alpha test (GREATER 0.5, alpha 1) on or off
+// and returns the centre colour
+static void alphaDraw(GLuint prog, bool on, unsigned char out[4])
+{
+    MGLTestTarget t;
+
+    memset(out, 0, 4);
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0))
+        return;
+    mgl_target_bind(&t);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glAlphaFunc(GL_GREATER, 0.5f);
+    if (on)
+        glEnable(0x0BC0);
+    else
+        glDisable(0x0BC0);
+    drawQuad(&t, prog);
+    glDisable(0x0BC0);
+    centre(&t, out);
+    glUseProgram(0);
+    mgl_target_destroy(&t);
+}
+
+// A program's coverage variant is compiled once per context and hangs on the
+// plain fragment function it was made from (functionFor:macros:): a relink to
+// the same source gets the same plain function back, and with it the variant,
+// so nothing is compiled again; it goes when the plain function does, here
+// when the program is deleted and the context that drew it goes away.
+GPU_TEST(shared_contexts, a_coverage_variant_lives_as_long_as_its_plain_function)
+{
+    static const char *FS =
+        "#version 460 core\n"
+        "out vec4 variantLifetime;\n"
+        "void main() { variantLifetime = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+    GLMContext main_ctx = MGLgetCurrentContext();
+    GLMContext c = newCompatContext(NULL);
+    GLuint live0 = 0, live = 0, made0 = 0, made = 0;
+    GLint ok = GL_FALSE;
+    unsigned char px[4];
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+    MGLsetCurrentContext(c);
+    MGLget(NULL, MGL_STAT_FN_VARIANTS_LIVE, &live0);
+    MGLget(NULL, MGL_STAT_FN_VARIANT_COMPILES, &made0);
+
+    GLuint vs = glCreateShader(GL_VERTEX_SHADER), fs = glCreateShader(GL_FRAGMENT_SHADER);
+    GLuint prog = glCreateProgram();
+
+    glShaderSource(vs, 1, &VS, NULL);
+    glCompileShader(vs);
+    glShaderSource(fs, 1, &FS, NULL);
+    glCompileShader(fs);
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_TRUE);
+
+    alphaDraw(prog, true, px);
+    CHECK_MSG(px[0] > 250 && px[2] < 5, "alpha-tested draw: %d,%d,%d", px[0], px[1], px[2]);
+    MGLget(NULL, MGL_STAT_FN_VARIANTS_LIVE, &live);
+    MGLget(NULL, MGL_STAT_FN_VARIANT_COMPILES, &made);
+    CHECK_EQ_UINT(made - made0, 1);
+    CHECK_EQ_UINT(live - live0, 1);
+
+    // the same source again: the same plain function, the same variant
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_TRUE);
+    alphaDraw(prog, true, px);
+    CHECK_MSG(px[0] > 250 && px[2] < 5, "after the relink: %d,%d,%d", px[0], px[1], px[2]);
+    MGLget(NULL, MGL_STAT_FN_VARIANTS_LIVE, &live);
+    MGLget(NULL, MGL_STAT_FN_VARIANT_COMPILES, &made);
+    CHECK_EQ_UINT(made - made0, 1);
+    CHECK_EQ_UINT(live - live0, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    MGLsetCurrentContext(main_ctx);
+    destroyGLMContext(c);
+    MGLsetCurrentContext(main_ctx);
+    // the last reference may be dropped just after, by the context's
+    // command buffers completing on Metal's thread: allowed 2 s
+    for (int i = 0; i < 200; i++)
+    {
+        MGLget(NULL, MGL_STAT_FN_VARIANTS_LIVE, &live);
+        if (live == live0)
+            break;
+        usleep(10000);
+    }
+    CHECK_EQ_UINT(live - live0, 0);
+}
+
+typedef struct {
+    GLMContext ctx;
+    GLuint prog;
+    bool fail;
+    volatile int started, done;
+} VariantDraw;
+
+// draws prog plainly, then with the alpha test, whose variant takes long
+// to compile (with fail, it fails at once: MGL_TEST_FAIL_FN_VARIANTS does not
+// compile)
+static void *variantDraw(void *arg)
+{
+    VariantDraw *d = (VariantDraw *)arg;
+    unsigned char c[4];
+
+    MGLsetCurrentContext(d->ctx);
+    alphaDraw(d->prog, false, c);
+    MGLset(d->ctx, MGL_TEST_FAIL_FN_VARIANTS, d->fail);
+    __atomic_store_n(&d->started, 1, __ATOMIC_RELEASE);
+    alphaDraw(d->prog, true, c);
+    MGLset(d->ctx, MGL_TEST_FAIL_FN_VARIANTS, 0);
+    glFinish();
+    MGLsetCurrentContext(NULL);
+    __atomic_store_n(&d->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+// a long fragment shader, new each call so no cache has it: green
+static char *slowGreen(unsigned salt)
+{
+    char *slow = malloc(100000);
+    unsigned seed = ((unsigned)time(NULL) * 2654435761u ^ (unsigned)clock()) + salt * 7919u;
+    int n;
+
+    if (!slow)
+        return NULL;
+    n = snprintf(slow, 100000, "#version 460 core\nout vec4 o;\n");
+    for (int f = 0; f < 60; f++)
+        n += snprintf(slow + n, 100000 - n,
+                      "float f%d(float x) { for (int i = 0; i < 16; i++) { x = fract(sin(x * %u.0 + float(i)) * "
+                      "43758.5453 + %d.0); x += cos(x * 1.%u); } return x; }\n",
+                      f, (seed + f * 977u) % 100000u, f, (seed >> 3) % 1000u + f);
+    n += snprintf(slow + n, 100000 - n, "void main() { float s = gl_FragCoord.x;\n");
+    for (int f = 0; f < 60; f++)
+        n += snprintf(slow + n, 100000 - n, " s += f%d(s);\n", f);
+    snprintf(slow + n, 100000 - n, " o = vec4(0.0, 1.0, step(1e30, s), 1.0); }\n");
+    return slow;
+}
+
+// The alpha test's variant of a program's fragment stage hangs on the plain
+// function it was compiled from, per context (functionFor:macros:). One
+// context compiling it while another relinks the program must leave the new
+// link as if the compile had not happened: neither the old link's variant
+// (every alpha-tested draw after would run the old shader) nor, when the old
+// one failed, its failure (every alpha-tested draw after would be left out).
+// The old shader is long and its source new each run, so no cache has it and
+// its variant compiles while the relink runs (about 1 s here, against tens of
+// milliseconds for the relink); a run where that did not happen is a skip.
+// The failing round cannot race (the test switch fails without compiling) and
+// checks only that a failure stays with the old function.
+GPU_TEST(shared_contexts, a_relink_during_another_contexts_variant_compile_keeps_the_new_shader)
+{
+    static const char *FS_RED =
+        "#version 460 core\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+    GLMContext main_ctx = MGLgetCurrentContext();
+    GLMContext a = newCompatContext(main_ctx), b = newCompatContext(main_ctx);
+    int unraced = 0;
+
+    CHECK(a != NULL && b != NULL);
+    if (!a || !b)
+        return;
+
+    for (int round = 0; round < 2; round++)
+    {
+        const char *what = round ? "after a failed old variant" : "after a compiled old variant";
+        char *slow = slowGreen(round);
+        const char *src = slow;
+        GLuint vs, fs;
+        GLint ok = GL_FALSE;
+        VariantDraw d;
+        pthread_t th;
+        bool raced;
+        unsigned char c[4];
+
+        CHECK(slow != NULL);
+        if (!slow)
+            break;
+
+        MGLsetCurrentContext(a);
+        vs = glCreateShader(GL_VERTEX_SHADER);
+        fs = glCreateShader(GL_FRAGMENT_SHADER);
+        glShaderSource(vs, 1, &VS, NULL);
+        glCompileShader(vs);
+        glShaderSource(fs, 1, &src, NULL);
+        glCompileShader(fs);
+        memset(&d, 0, sizeof d);
+        d.prog = glCreateProgram();
+        glAttachShader(d.prog, vs);
+        glAttachShader(d.prog, fs);
+        glLinkProgram(d.prog);
+        glGetProgramiv(d.prog, GL_LINK_STATUS, &ok);
+        CHECK_EQ_INT(ok, GL_TRUE);
+        glFinish();
+
+        d.ctx = b;
+        d.fail = round == 1;
+        pthread_create(&th, NULL, variantDraw, &d);
+        while (!__atomic_load_n(&d.started, __ATOMIC_ACQUIRE))
+            usleep(100);
+        usleep(10000);
+
+        // the relink, and a plain draw that makes the new link's functions
+        glShaderSource(fs, 1, &FS_RED, NULL);
+        glCompileShader(fs);
+        glLinkProgram(d.prog);
+        glGetProgramiv(d.prog, GL_LINK_STATUS, &ok);
+        CHECK_EQ_INT(ok, GL_TRUE);
+        alphaDraw(d.prog, false, c);
+        raced = !__atomic_load_n(&d.done, __ATOMIC_ACQUIRE);
+        pthread_join(th, NULL);
+
+        unraced += !raced && round == 0;
+        CHECK_MSG(c[0] > 250 && c[1] < 5, "%s: plain draw after the relink: %d,%d,%d", what, c[0], c[1], c[2]);
+        alphaDraw(d.prog, true, c);
+        CHECK_MSG(c[0] > 250 && c[1] < 5, "%s: alpha-tested draw after the relink: %d,%d,%d, want red",
+                  what, c[0], c[1], c[2]);
+        MGLsetCurrentContext(b);
+        alphaDraw(d.prog, true, c);
+        CHECK_MSG(c[0] > 250 && c[1] < 5, "%s: in the other context: %d,%d,%d, want red", what, c[0], c[1], c[2]);
+        MGLsetCurrentContext(a);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+        glDeleteProgram(d.prog);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        free(slow);
+    }
+
+    destroyGLMContext(b);
+    MGLsetCurrentContext(main_ctx);
+    destroyGLMContext(a);
+    MGLsetCurrentContext(main_ctx);
+    // the draws were still checked, but what they guard was not reached
+    if (unraced)
+        SKIP("a variant compile ended before the relink in another context");
+}
+#endif /* MGL_NO_COMPAT_PROFILE */
+
 typedef struct {
     GLMContext ctx;
     GLuint buf;
@@ -2011,9 +2288,13 @@ GPU_TEST(shared_contexts, landing_a_deferred_pack_read_does_not_hold_up_another_
         glBindBuffer(GL_PIXEL_PACK_BUFFER, buf);
         glBufferData(GL_PIXEL_PACK_BUFFER, 16, NULL, GL_STREAM_READ);
 
-        // alone in its group, so the read is left for later, behind slow work
+        // alone in its group, so the read is left for later, behind slow work;
+        // blended, so hidden-surface removal cannot drop all but the top layer
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE);
         for (int i = 0; i < 4; i++)
             drawQuad(&t, slow);
+        glDisable(GL_BLEND);
         glReadPixels(256, 256, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
 

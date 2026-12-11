@@ -8,6 +8,8 @@
  * MGL_STAT_* counters, plus pixel checks that the faster paths draw the same.
  */
 
+#include <stdbool.h>
+#include <stdio.h>
 #include "mgl_test.h"
 #include "harness.h"
 #include "MGLContext.h"
@@ -1686,9 +1688,12 @@ GPU_TEST(perf, an_identical_attrib_pointer_skips_the_buffer_rebind)
 }
 
 #ifdef MGL_COMPAT_PROFILE
-// The alpha test reaches the shader as a uniform every draw, but toggling it
-// marked the pipeline dirty, so the next draw looked it up.
-GPU_TEST(perf, an_alpha_test_toggle_skips_the_pipeline_lookup)
+// The alpha test picks the fragment function's coverage variant, so toggling
+// it changes the pipeline (it used to be a uniform alone). Once both states
+// have been drawn, toggling between draws builds no pipeline, compiles no
+// variant and does no lookup: the pipeline memo keeps the previous lookup
+// as well as the last (reuseLastPipeline).
+GPU_TEST(perf, an_alpha_test_toggle_reuses_what_it_built)
 {
     const GLenum alpha_test = 0x0BC0;
     MGLTestTarget t;
@@ -1704,18 +1709,380 @@ GPU_TEST(perf, an_alpha_test_toggle_skips_the_pipeline_lookup)
     glBindVertexArray(vao);
     glUseProgram(p);
     glDrawArrays(GL_TRIANGLES, 0, 6);
-
-    GLuint lookups = stat(MGL_STAT_PIPELINE_LOOKUPS);
-
     glEnable(alpha_test);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glDisable(alpha_test);
     glDrawArrays(GL_TRIANGLES, 0, 6);
 
+    GLuint lookups = stat(MGL_STAT_PIPELINE_LOOKUPS);
+    GLuint built = stat(MGL_STAT_PIPELINES_BUILT);
+    GLuint variants = stat(MGL_STAT_FN_VARIANT_COMPILES);
+    GLuint swaps = stat(MGL_STAT_COVERAGE_SWAPS);
+
+    for (int i = 0; i < 4; i++)
+    {
+        glEnable(alpha_test);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glDisable(alpha_test);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    // each toggle took the entry's other pipeline (swapCoverage)
+    CHECK_EQ_UINT(stat(MGL_STAT_COVERAGE_SWAPS) - swaps, 8);
+
+    // and with other state changed and changed back alongside, which sends
+    // the draw the full way to the memo's last entry
+    swaps = stat(MGL_STAT_COVERAGE_SWAPS);
+    for (int i = 0; i < 4; i++)
+    {
+        glEnable(alpha_test);
+        glEnable(GL_BLEND);
+        glDisable(GL_BLEND);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glDisable(alpha_test);
+        glEnable(GL_BLEND);
+        glDisable(GL_BLEND);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+
+    CHECK_EQ_UINT(stat(MGL_STAT_COVERAGE_SWAPS) - swaps, 8);
+    CHECK_EQ_UINT(stat(MGL_STAT_PIPELINES_BUILT) - built, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_FN_VARIANT_COMPILES) - variants, 0);
     CHECK_EQ_UINT(stat(MGL_STAT_PIPELINE_LOOKUPS) - lookups, 0);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
     glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// Many programs, each drawn with the alpha test off and then on: more
+// programs than the pipeline memo has entries. The draw after the switch on
+// takes the entry's pipeline with the coverage variant (swapCoverage), which
+// the memo found again through _coverageTwins, so only the program switches
+// look a pipeline up, as on a library where the alpha test was a uniform.
+// The counted round has no clear or read between draws: either ends or
+// replaces what the encoder has, and the draw after it goes the full way.
+GPU_TEST(perf, the_alpha_test_switched_on_after_each_program_switch_looks_nothing_up)
+{
+    enum { N = 6 };
+    const GLenum alpha_test = 0x0BC0;
+    MGLTestTarget t;
+    char log[1024], fs[512];
+    GLuint p[N], vao, vbo;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    for (int i = 0; i < N; i++)
+    {
+        // a quarter alpha: the alpha test (GREATER 0.5) discards every fragment
+        snprintf(fs, sizeof fs,
+                 "#version 460 core\nlayout(location = 0) out vec4 frag;\n"
+                 "void main() { frag = vec4(0.0, %d.0 / 8.0, 0.0, 0.25); }\n", i + 1);
+        p[i] = mgl_build_program(VS, fs, log, sizeof log);
+        CHECK_MSG(p[i], "%s", log);
+    }
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glClearColor(0, 0, 0, 1);
+    glAlphaFunc(GL_GREATER, 0.5f);
+
+    bool kept = true, discarded = true;
+
+    for (int round = 0; round < 2; round++)
+        for (int i = 0; i < N; i++)
+        {
+            glUseProgram(p[i]);
+            glDisable(alpha_test);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            pixel(&t, W / 2, H / 2, c);
+            kept &= (c[1] + 16) / 32 == (unsigned)(i + 1) && c[0] == 0;
+            glEnable(alpha_test);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            pixel(&t, W / 2, H / 2, c);
+            discarded &= c[1] == 0;
+        }
+
+    GLuint lookups = stat(MGL_STAT_PIPELINE_LOOKUPS);
+    GLuint built = stat(MGL_STAT_PIPELINES_BUILT);
+    GLuint reuses = stat(MGL_STAT_PIPELINE_REUSES);
+
+    for (int i = 0; i < N; i++)
+    {
+        glUseProgram(p[i]);
+        glDisable(alpha_test);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glEnable(alpha_test);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    pixel(&t, W / 2, H / 2, c);
+    // the last program's draw with the test off is what shows
+    CHECK((c[1] + 16) / 32 == N);
+
+    CHECK_MSG(kept, "a draw with the alpha test off lost its colour");
+    CHECK_MSG(discarded, "a draw with the alpha test on was not discarded");
+    CHECK_EQ_UINT(stat(MGL_STAT_PIPELINES_BUILT) - built, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_PIPELINE_LOOKUPS) - lookups, N);
+    // the switch on goes straight to the entry's other pipeline, not through
+    // the state path and the memo (reuseLastPipeline)
+    CHECK_EQ_UINT(stat(MGL_STAT_PIPELINE_REUSES) - reuses, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDisable(alpha_test);
+    glAlphaFunc(GL_ALWAYS, 0.0f);
+    glUseProgram(0);
+    for (int i = 0; i < N; i++)
+        glDeleteProgram(p[i]);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A compatibility game switches the alpha test between draws that also move
+// between vertex layouts and blending: eight pipelines in rotation, in four
+// memo entries (the alpha test takes no entry of its own). Once each has
+// been drawn, the rotation finds them in the pipeline memo with no lookup.
+GPU_TEST(perf, four_memo_entries_in_rotation_need_no_lookup)
+{
+    static const float wide[] = {
+        -1, -1, 0, 0,   1, -1, 0, 0,   1, 1, 0, 0,
+        -1, -1, 0, 0,   1,  1, 0, 0,  -1, 1, 0, 0,
+    };
+    const GLenum alpha_test = 0x0BC0;
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao[2], vbo[2];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+
+    // the same attribute from a tight and from a padded buffer: two layouts
+    vao[0] = mgl_fullscreen_quad(&vbo[0]);
+    glGenVertexArrays(1, &vao[1]);
+    glBindVertexArray(vao[1]);
+    glGenBuffers(1, &vbo[1]);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo[1]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof wide, wide, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), NULL);
+
+    mgl_target_bind(&t);
+    glUseProgram(p);
+
+    GLuint lookups = 0, built = 0;
+
+    for (int round = 0; round < 4; round++)
+    {
+        if (round == 1)
+        {
+            lookups = stat(MGL_STAT_PIPELINE_LOOKUPS);
+            built = stat(MGL_STAT_PIPELINES_BUILT);
+        }
+        for (int d = 0; d < 8; d++)
+        {
+            if (d & 1)
+                glDisable(alpha_test);
+            else
+                glEnable(alpha_test);
+            // ONE over ZERO: the same pixels, another pipeline
+            if (d & 2)
+                glEnable(GL_BLEND);
+            else
+                glDisable(GL_BLEND);
+            glBindVertexArray(vao[d >> 2]);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        }
+    }
+
+    CHECK_EQ_UINT(stat(MGL_STAT_PIPELINES_BUILT) - built, 0);
+    CHECK_EQ_UINT(stat(MGL_STAT_PIPELINE_LOOKUPS) - lookups, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDisable(alpha_test);
+    glDisable(GL_BLEND);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(2, vao);
+    glDeleteBuffers(2, vbo);
+    mgl_target_destroy(&t);
+}
+
+static GLuint quadVAO(GLuint *vbo, float x0, float x1);
+
+// Two vertex arrays with different layouts, one program, nothing else
+// changed: each memo entry is its layout too (reuseLastPipeline compares it),
+// or the second draws with the first's vertex descriptor. The padded array's
+// fillers read as positions at the tight stride make every triangle flat.
+GPU_TEST(perf, two_vertex_layouts_in_rotation_draw_their_own_geometry)
+{
+    // the right half; each position followed by two fillers at (-1, -1)
+    static const float padded[] = {
+        0, -1, -1, -1,   1, -1, -1, -1,   1, 1, -1, -1,
+        0, -1, -1, -1,   1,  1, -1, -1,   0, 1, -1, -1,
+    };
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, vao[2], vbo[2];
+    bool left = true, right = true;
+    unsigned char c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+
+    vao[0] = quadVAO(&vbo[0], -1, 0);
+    glGenVertexArrays(1, &vao[1]);
+    glBindVertexArray(vao[1]);
+    glGenBuffers(1, &vbo[1]);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo[1]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof padded, padded, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), NULL);
+
+    mgl_target_bind(&t);
+    glUseProgram(p);
+    glClearColor(0, 0, 0, 1);
+
+    for (int round = 0; round < 3; round++)
+        for (int first = 0; first < 2; first++)
+        {
+            glClear(GL_COLOR_BUFFER_BIT);
+            glBindVertexArray(vao[first]);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glBindVertexArray(vao[!first]);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            pixel(&t, W / 4, H / 2, c);
+            left &= IS(c, 0, 1, 0);
+            pixel(&t, 3 * W / 4, H / 2, c);
+            right &= IS(c, 0, 1, 0);
+        }
+
+    CHECK_MSG(left, "the tight array's quad is missing");
+    CHECK_MSG(right, "the padded array's quad is missing");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(2, vao);
+    glDeleteBuffers(2, vbo);
+    mgl_target_destroy(&t);
+}
+
+static const char *FS_RED_OPAQUE =
+    "#version 460 core\n"
+    "layout(location = 0) out vec4 frag;\n"
+    "void main() { frag = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+
+// Draws with the alpha test on or off (always passing) and returns the
+// target's centre colour, red 1 / green 2 / other 0
+static int memoDraw(const MGLTestTarget *t, bool alpha)
+{
+    unsigned char c[4];
+
+    if (alpha)
+        glEnable(0x0BC0);
+    else
+        glDisable(0x0BC0);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    pixel(t, W / 2, H / 2, c);
+    return IS(c, 1, 0, 0) ? 1 : IS(c, 0, 1, 0) ? 2 : 0;
+}
+
+// The pipeline memo keeps earlier lookups too. A relink gives the program a
+// new link serial, so none of its earlier entries can match: both states
+// draw with the new executable.
+GPU_TEST(perf, a_relink_leaves_no_earlier_memo_entry_in_use)
+{
+    MGLTestTarget t;
+    GLuint p, vao, vbo, vs, fs;
+    GLint ok = 0;
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    // shaders kept attached, so the program can be relinked from new source
+    p = glCreateProgram();
+    vs = glCreateShader(GL_VERTEX_SHADER);
+    fs = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(vs, 1, &VS, NULL);
+    glCompileShader(vs);
+    glShaderSource(fs, 1, &FS_RED_OPAQUE, NULL);
+    glCompileShader(fs);
+    glAttachShader(p, vs);
+    glAttachShader(p, fs);
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_TRUE);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glAlphaFunc(GL_GREATER, 0.5f);
+
+    CHECK_EQ_INT(memoDraw(&t, false), 1);
+    CHECK_EQ_INT(memoDraw(&t, true), 1);
+
+    // the same program, its fragment shader given green and relinked
+    glShaderSource(fs, 1, &FS_GREEN, NULL);
+    glCompileShader(fs);
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_TRUE);
+
+    CHECK_EQ_INT(memoDraw(&t, false), 2);
+    CHECK_EQ_INT(memoDraw(&t, true), 2);
+    CHECK_EQ_INT(memoDraw(&t, false), 2);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDisable(0x0BC0);
+    glAlphaFunc(GL_ALWAYS, 0.0f);
+    glUseProgram(0);
+    glDeleteProgram(p);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A program deleted and another made in its place, likely with its name and
+// its memory: the new one's link serial is new, so the old entries never
+// match it.
+GPU_TEST(perf, a_deleted_programs_memo_entries_do_not_serve_its_successor)
+{
+    MGLTestTarget t;
+    char log[1024];
+    GLuint p, q, vao, vbo;
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_RED_OPAQUE, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glAlphaFunc(GL_GREATER, 0.5f);
+
+    CHECK_EQ_INT(memoDraw(&t, false), 1);
+    CHECK_EQ_INT(memoDraw(&t, true), 1);
+
+    glUseProgram(0);
+    glDeleteProgram(p);
+    q = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(q);
+    glUseProgram(q);
+
+    CHECK_EQ_INT(memoDraw(&t, false), 2);
+    CHECK_EQ_INT(memoDraw(&t, true), 2);
+    CHECK_EQ_INT(memoDraw(&t, false), 2);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDisable(0x0BC0);
+    glAlphaFunc(GL_ALWAYS, 0.0f);
+    glUseProgram(0);
+    glDeleteProgram(q);
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
     mgl_target_destroy(&t);
@@ -3733,17 +4100,18 @@ static const char *const *childEnv(const char *fmt0, const char *fmt1, const cha
 }
 
 // MGL_DEBUG_PASSES=<file> writes one line per render pass as it ends: the
-// pass's label (framebuffer, size, load/store per attachment, draws) and the
-// attachments' formats. There was no such log; render encoders were all
-// labelled "GL Render Encoder".
+// pass's label (framebuffer, size, load/store per attachment, draws, and the
+// draws that swapped between the plain and coverage pipelines of their memo
+// entry) and the attachments' formats. There was no such log; render
+// encoders were all labelled "GL Render Encoder".
 GPU_TEST(perf, the_pass_log_describes_each_pass)
 {
-    MGLTestTarget t;
-    char log[1024], want[128], line[1024];
+    MGLTestTarget t, t2, t3;
+    char log[1024], want[128], want3[128], line[1024];
     GLuint p, vao, vbo;
     const char *path;
     FILE *f;
-    int found = 0, framed = 0;
+    int found = 0, framed = 0, found3 = 0;
 
     if (!mgl_run_in_child("perf.the_pass_log_describes_each_pass",
                           childEnv("MGL_DEBUG_PASSES=%smgl-passes-%d.txt", NULL, NULL)))
@@ -3762,12 +4130,45 @@ GPU_TEST(perf, the_pass_log_describes_each_pass)
     glUseProgram(p);
     for (int i = 0; i < 3; i++)
         glDrawArrays(GL_TRIANGLES, 0, 6);
+    want3[0] = 0;
+#ifdef MGL_COMPAT_PROFILE
+    // the alpha test switched on and off: once both pipelines are built (on
+    // t2), each switch in t3's pass takes the entry's other one
+    if (mgl_target_create(&t2, 16, 8, GL_RGBA8, 1) && mgl_target_create(&t3, 16, 8, GL_RGBA8, 1))
+    {
+        mgl_target_bind(&t2);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        for (int i = 0; i < 2; i++)
+        {
+            glEnable(0x0BC0);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glDisable(0x0BC0);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        }
+        mgl_target_bind(&t3);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        for (int i = 0; i < 2; i++)
+        {
+            glEnable(0x0BC0);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glDisable(0x0BC0);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        }
+        snprintf(want3, sizeof want3, "MGL pass fbo%u 16x8 c[C/S] z[C/S] s[C/S] n4 v4 |", t3.fbo);
+        glFinish();
+        mgl_target_destroy(&t2);
+        mgl_target_destroy(&t3);
+    }
+#else
+    (void)t2; (void)t3;
+#endif
     glFinish();
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     MGLswapBuffers(NULL);
 
-    // cleared colour, depth and stencil, all stored, three draws
-    snprintf(want, sizeof want, "MGL pass fbo%u 16x8 c[C/S] z[C/S] s[C/S] n3 |", t.fbo);
+    // cleared colour, depth and stencil, all stored, three draws, none of
+    // which swapped
+    snprintf(want, sizeof want, "MGL pass fbo%u 16x8 c[C/S] z[C/S] s[C/S] n3 v0 |", t.fbo);
     f = fopen(path, "r");
     CHECK_MSG(f != NULL, "no pass log at %s", path);
     while (f && fgets(line, sizeof line, f))
@@ -3781,11 +4182,14 @@ GPU_TEST(perf, the_pass_log_describes_each_pass)
             CHECK_MSG(strstr(line, " c0=RGBA8") != NULL, "no colour format in: %s", line);
             CHECK_MSG(strstr(line, " z=D32FS8 s=same") != NULL, "no depth-stencil format in: %s", line);
         }
+        if (want3[0] && strstr(line, want3))
+            found3 = 1;
     }
     if (f)
         fclose(f);
     CHECK_MSG(found, "no line \"%s\" in %s", want, path);
     CHECK_MSG(framed, "no \"MGL frame 1 presented ctx ...\" after the pass in %s", path);
+    CHECK_MSG(!want3[0] || found3, "no line \"%s\" in %s", want3, path);
     unlink(path);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 

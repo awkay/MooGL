@@ -82,10 +82,17 @@ extern const BenchScenario bench_tex_wrap_rotate_toggle;
 extern const BenchScenario bench_vao_switch_same_program;
 extern const BenchScenario bench_program_switch_30;
 extern const BenchScenario bench_program_switch_every;
+extern const BenchScenario bench_alpha_toggle_one_program;
+extern const BenchScenario bench_alpha_toggle_10_programs;
+extern const BenchScenario bench_alpha_toggle_40_programs;
+extern const BenchScenario bench_alpha_toggle_8_states;
+extern const BenchScenario bench_layouts_cycling_6;
+extern const BenchScenario bench_layouts_cycling_6_alpha;
 extern const BenchScenario bench_pass_switch;
 extern const BenchScenario bench_pass_restart_flush;
 extern const BenchScenario bench_client_arrays_alpha_test;
 extern const BenchScenario bench_client_arrays_range_elements;
+extern const BenchScenario bench_client_arrays_alpha_toggle;
 extern const BenchScenario bench_multi_draw_indirect;
 extern const BenchScenario bench_multi_draw_indirect_rewrite;
 extern const BenchScenario bench_stream_buffer_64;
@@ -125,6 +132,9 @@ extern const BenchScenario bench_gbuffer_commits_6;
 extern const BenchScenario bench_gbuffer_reentry_warm;
 extern const BenchScenario bench_gbuffer_reentry_once_warm;
 extern const BenchScenario bench_gbuffer_reentry_hoisted_warm;
+extern const BenchScenario bench_fill_overdraw_2560;
+extern const BenchScenario bench_fill_overdraw_2560_front_to_back;
+extern const BenchScenario bench_alu_heavy_2560;
 extern const BenchScenario bench_present_vsync;
 extern const BenchScenario bench_upscale_fill_s100;
 extern const BenchScenario bench_upscale_fill_s075;
@@ -166,10 +176,17 @@ static const BenchScenario *const kScenarios[] = {
     &bench_vao_switch_same_program,
     &bench_program_switch_30,
     &bench_program_switch_every,
+    &bench_alpha_toggle_one_program,
+    &bench_alpha_toggle_10_programs,
+    &bench_alpha_toggle_40_programs,
+    &bench_alpha_toggle_8_states,
+    &bench_layouts_cycling_6,
+    &bench_layouts_cycling_6_alpha,
     &bench_pass_switch,
     &bench_pass_restart_flush,
     &bench_client_arrays_alpha_test,
     &bench_client_arrays_range_elements,
+    &bench_client_arrays_alpha_toggle,
     &bench_multi_draw_indirect,
     &bench_multi_draw_indirect_rewrite,
     &bench_stream_buffer_64,
@@ -214,6 +231,9 @@ static const BenchScenario *const kScenarios[] = {
     &bench_gbuffer_reentry_warm,
     &bench_gbuffer_reentry_once_warm,
     &bench_gbuffer_reentry_hoisted_warm,
+    &bench_fill_overdraw_2560,
+    &bench_fill_overdraw_2560_front_to_back,
+    &bench_alu_heavy_2560,
     &bench_present_vsync,
     &bench_upscale_fill_s100,
     &bench_upscale_fill_s075,
@@ -264,6 +284,7 @@ static const struct { GLenum id; const char *name; } kStats[] = {
     { MGL_STAT_FN_VARIANT_COMPILES, "fn_variant_compiles" },
     { MGL_STAT_FN_VARIANTS_LIVE, "fn_variants_live" },
     { MGL_STAT_IMAGE_BUFFER_STAND_INS, "image_buffer_stand_ins" },
+    { MGL_STAT_COVERAGE_SWAPS, "coverage_swaps" },
     { MGL_STAT_GPU_UNION_NS, "gpu_union_ns" },
 };
 

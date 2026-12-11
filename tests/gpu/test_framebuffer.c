@@ -9,6 +9,7 @@
 #include "mgl_test.h"
 #include "harness.h"
 #include "MGLContext.h"
+#include "legacy_gl.h"
 
 #include <dlfcn.h>
 #include <locale.h>
@@ -3568,6 +3569,49 @@ GPU_TEST(framebuffer, front_and_back_draws_write_both_window_buffers)
             glDeleteProgram(prog);
         }
     }
+
+    // alpha-tested, which draws with the coverage variant of the function
+    // that writes both buffers; blending must still apply to the second
+    // (bindBlendStateToPipelineStateDescriptor). The alpha test is
+    // compatibility-only, so a core-only build leaves this out.
+#ifndef MGL_NO_COMPAT_PROFILE
+    {
+        const GLenum t[] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+        const char *s[] = { both_vs, both_fs };
+
+        if ((prog = both_link(t, s, 2)))
+        {
+            glUseProgram(prog);
+            glAlphaFunc(GL_GREATER, 0.5f);
+            glEnable(GL_ALPHA_TEST);
+            both_buffers_check("alpha-tested", prog, BOTH_TRIANGLES);
+
+            // and a test that fails discards in both buffers
+            GLubyte front[4] = { 0 }, back[4] = { 0 };
+
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glViewport(0, 0, 8, 8);
+            clear_default_buffer(GL_FRONT, 1, 0, 0);
+            clear_default_buffer(GL_BACK, 0, 0, 1);
+            glDrawBuffer(GL_FRONT_AND_BACK);
+            glAlphaFunc(GL_LESS, 0.5f);
+            glProgramUniform4f(prog, glGetUniformLocation(prog, "colour"), 0, 1, 0, 1);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            read_default_buffer(GL_FRONT, front);
+            read_default_buffer(GL_BACK, back);
+            CHECK_MSG(both_is(front, 255, 0, 0) && both_is(back, 0, 0, 255),
+                      "alpha 1 is not less than 0.5: FRONT %u,%u,%u (want red), BACK %u,%u,%u (want blue)",
+                      front[0], front[1], front[2], back[0], back[1], back[2]);
+            glDrawBuffer(GL_BACK);
+            glReadBuffer(GL_BACK);
+
+            glDisable(GL_ALPHA_TEST);
+            glAlphaFunc(GL_ALWAYS, 0.0f);
+            glUseProgram(0);
+            glDeleteProgram(prog);
+        }
+    }
+#endif
 
     // writing cull distances, which draws through a copy with a geometry stage
     {

@@ -12,6 +12,8 @@
 
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
+#include <stdbool.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <math.h>
@@ -1230,5 +1232,386 @@ GPU_TEST(multisample, sample_coverage_limits_the_samples)
     glDeleteTextures(1, &ms_tex);
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+}
+
+/* ---------- the coverage variant ----------
+ *
+ * GL's sample mask and sample coverage (GL 4.6 14.9.3) reach the fragment
+ * function as a [[sample_mask]] output, which only the function's coverage
+ * variant has: the plain one leaves it out, so Apple's hidden-surface removal
+ * can treat it as opaque. Which one a draw uses is pipeline state, keyed by
+ * whether either is on with more than one sample (drawNeedsCoverage in
+ * MGLRenderer.m). A key that misses it draws with whichever function the
+ * program used last. */
+
+static GLuint msStat(GLenum which)
+{
+    GLuint v = 0;
+
+    MGLget(NULL, which, &v);
+    return v;
+}
+
+typedef void (*CoverageSetup)(int column);
+
+/* Draws n columns over a black clear in one pass, into a 16n x 16 target of
+   `samples` samples (0: single-sampled), with whatever program or pipeline is
+   bound; setup(i) sets the state of column i. Resolves, and reports each
+   column's red: 255 for every sample, about 64 for one of four. `reuses`
+   gets how many draws of each column reused the previous draw's pipeline. */
+static bool coverageColumns(GLsizei samples, int n, CoverageSetup setup, int *red, GLuint *reuses)
+{
+    GLuint tex = 0, fbo = 0, rbo = 0, single = 0, vao, vbo = 0;
+    unsigned char *px;
+    const int w = 16 * n, h = 16;
+
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glGenTextures(1, &tex);
+
+    if (samples > 0)
+    {
+        glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, tex);
+        glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, samples, GL_RGBA8, w, h, GL_TRUE);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, tex, 0);
+    }
+    else
+    {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    }
+
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        return false;
+
+    vao = mgl_fullscreen_quad(&vbo);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    for (int i = 0; i < n; i++)
+    {
+        GLuint before = msStat(MGL_STAT_PIPELINE_REUSES);
+
+        setup(i);
+        glViewport(16 * i, 0, 16, h);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+
+        if (reuses)
+            reuses[i] = msStat(MGL_STAT_PIPELINE_REUSES) - before;
+    }
+
+    glDisable(GL_SAMPLE_MASK);
+    glDisable(GL_SAMPLE_COVERAGE);
+    glSampleMaski(0, 0xFFFFFFFFu);
+    glSampleCoverage(1.0f, GL_FALSE);
+
+    // resolve into a single-sampled copy and read it
+    glGenRenderbuffers(1, &rbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, rbo);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, w, h);
+    glGenFramebuffers(1, &single);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, single);
+    glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo);
+    glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, single);
+
+    px = (unsigned char *)malloc((size_t)w * h * 4);
+    if (px)
+    {
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        for (int i = 0; i < n; i++)
+            red[i] = px[((h / 2) * w + 16 * i + 8) * 4];
+    }
+    free(px);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, 64, 64);
+    glDeleteFramebuffers(1, &single);
+    glDeleteRenderbuffers(1, &rbo);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+
+    return px != NULL;
+}
+
+#define ALL_SAMPLES(r) ((r) > 230)
+#define ONE_SAMPLE(r)  ((r) > 40 && (r) < 90)
+#define TWO_SAMPLES(r) ((r) > 105 && (r) < 150)
+
+static const char *RED_FS = "#version 420\nout vec4 o;\nvoid main() { o = vec4(1, 0, 0, 1); }\n";
+
+// the mask on in the odd columns only, naming sample 0
+static void maskOdd(int i)
+{
+    glSampleMaski(0, 0x1u);
+    if (i & 1)
+        glEnable(GL_SAMPLE_MASK);
+    else
+        glDisable(GL_SAMPLE_MASK);
+}
+
+// the mask on in the even columns only
+static void maskEven(int i)
+{
+    maskOdd(i + 1);
+}
+
+// The plain function draws first; the mask switched on for the next draw of
+// the same program in the same pass has to take the variant, and switched off
+// the plain one again. With the key missing the mask, the second draw reused
+// the plain pipeline and covered every sample.
+GPU_TEST(multisample, sample_mask_switched_on_after_a_plain_draw_applies)
+{
+    GLuint prog = buildFor(RED_FS);
+    int red[3] = { -1, -1, -1 };
+
+    CHECK(prog != 0);
+    if (!prog)
+        return;
+
+    glUseProgram(prog);
+    CHECK(coverageColumns(4, 3, maskOdd, red, NULL));
+    CHECK_MSG(ALL_SAMPLES(red[0]), "mask off: red %d, want every sample", red[0]);
+    CHECK_MSG(ONE_SAMPLE(red[1]), "mask 0x1: red %d, want one sample of four", red[1]);
+    CHECK_MSG(ALL_SAMPLES(red[2]), "mask off again: red %d, want every sample", red[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+}
+
+// The other order: the program's first draw needs the variant. With the mask
+// off, the variant would draw the same pixels (all ones is sent then), so for
+// those draws this checks that the pipeline was not reused from the masked
+// draw, which would keep [[sample_mask]] in every later draw. A source of its
+// own: the memo finds both pipelines of MSL another test drew already.
+GPU_TEST(multisample, sample_mask_on_for_a_programs_first_draw_then_off_and_on)
+{
+    GLuint prog = buildFor("#version 420\nout vec4 maskFirst;\nvoid main() { maskFirst = vec4(1, 0, 0, 1); }\n");
+    int red[3] = { -1, -1, -1 };
+    GLuint reuses[3] = { 0 };
+
+    CHECK(prog != 0);
+    if (!prog)
+        return;
+
+    glUseProgram(prog);
+    CHECK(coverageColumns(4, 3, maskEven, red, reuses));
+    CHECK_MSG(ONE_SAMPLE(red[0]), "mask 0x1, first draw: red %d, want one sample", red[0]);
+    CHECK_MSG(ALL_SAMPLES(red[1]), "mask off: red %d, want every sample", red[1]);
+    CHECK_MSG(ONE_SAMPLE(red[2]), "mask 0x1 again: red %d, want one sample", red[2]);
+    // the first draw with the mask off must not reuse the masked pipeline;
+    // switched on again it may find that one in the memo
+    CHECK_MSG(reuses[1] == 0, "the draw after the mask went off reused the last pipeline");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+}
+
+// a quarter of the samples in the odd columns
+static void coverageOdd(int i)
+{
+    glSampleCoverage(0.25f, GL_FALSE);
+    if (i & 1)
+        glEnable(GL_SAMPLE_COVERAGE);
+    else
+        glDisable(GL_SAMPLE_COVERAGE);
+}
+
+// GL_SAMPLE_COVERAGE goes through the same [[sample_mask]] output, so it
+// takes the same variant.
+GPU_TEST(multisample, sample_coverage_switched_on_after_a_plain_draw_applies)
+{
+    GLuint prog = buildFor(RED_FS);
+    int red[3] = { -1, -1, -1 };
+
+    CHECK(prog != 0);
+    if (!prog)
+        return;
+
+    glUseProgram(prog);
+    CHECK(coverageColumns(4, 3, coverageOdd, red, NULL));
+    CHECK_MSG(ALL_SAMPLES(red[0]), "coverage off: red %d, want every sample", red[0]);
+    CHECK_MSG(ONE_SAMPLE(red[1]), "coverage 0.25: red %d, want one sample of four", red[1]);
+    CHECK_MSG(ALL_SAMPLES(red[2]), "coverage off again: red %d, want every sample", red[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+}
+
+static void maskNoneOn(int i)
+{
+    (void)i;
+    glSampleMaski(0, 0x0u);
+    glEnable(GL_SAMPLE_MASK);
+}
+
+// On a single-sampled target GL skips the multisample fragment operations
+// (14.9.3), so the mask changes nothing there and the plain function draws:
+// no variant is compiled for it, and a mask of zero still draws.
+GPU_TEST(multisample, sample_mask_on_a_single_sampled_target_compiles_no_variant)
+{
+    // a source no other test draws: programs with the same MSL share one
+    // Metal function, and with it the variant
+    GLuint prog = buildFor("#version 420\nout vec4 singleSampledOnly;\n"
+                           "void main() { singleSampledOnly = vec4(1, 0, 0, 1); }\n");
+    GLuint before = msStat(MGL_STAT_FN_VARIANT_COMPILES);
+    int red[2] = { -1, -1 };
+
+    CHECK(prog != 0);
+    if (!prog)
+        return;
+
+    glUseProgram(prog);
+    CHECK(coverageColumns(0, 2, maskNoneOn, red, NULL));
+    CHECK_MSG(ALL_SAMPLES(red[0]) && ALL_SAMPLES(red[1]), "reds %d %d, want 255", red[0], red[1]);
+    CHECK_EQ_UINT(msStat(MGL_STAT_FN_VARIANT_COMPILES) - before, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+}
+
+// A shader that writes gl_SampleMask keeps its [[sample_mask]] output in both
+// functions (coverageGuards leaves it alone), and GL's mask is ANDed with it
+// (14.9.3). Guard: the plain and the variant function do the same here, so
+// a key that misses the mask cannot be seen; what fails is a fence put
+// around the shader's own mask, which made both functions ignore GL's.
+GPU_TEST(multisample, a_shader_writing_gl_sample_mask_and_the_gl_mask_switched_between_draws)
+{
+    GLuint prog = buildFor("#version 420\nout vec4 o;\n"
+                           "void main() { gl_SampleMask[0] = 0x3; o = vec4(1, 0, 0, 1); }\n");
+    int red[3] = { -1, -1, -1 };
+
+    CHECK(prog != 0);
+    if (!prog)
+        return;
+
+    glUseProgram(prog);
+    CHECK(coverageColumns(4, 3, maskOdd, red, NULL));
+    CHECK_MSG(TWO_SAMPLES(red[0]), "the shader's 0x3: red %d, want two samples of four", red[0]);
+    CHECK_MSG(ONE_SAMPLE(red[1]), "0x3 and GL's 0x1: red %d, want one sample", red[1]);
+    CHECK_MSG(TWO_SAMPLES(red[2]), "GL's mask off again: red %d, want two samples", red[2]);
+
+    CHECK(coverageColumns(4, 3, maskEven, red, NULL));
+    CHECK_MSG(ONE_SAMPLE(red[0]) && TWO_SAMPLES(red[1]) && ONE_SAMPLE(red[2]),
+              "mask on first: reds %d %d %d, want one, two, one samples", red[0], red[1], red[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+}
+
+// A program pipeline draws through the merged program MGL links from its
+// stages (pipeline_draw.c); its fragment stage has the same two functions.
+GPU_TEST(multisample, sample_mask_switched_on_between_draws_of_a_program_pipeline)
+{
+    static const char *SEP_VS =
+        "#version 450 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "out gl_PerVertex { vec4 gl_Position; };\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    GLuint vp = glCreateShaderProgramv(GL_VERTEX_SHADER, 1, &SEP_VS);
+    GLuint fp = glCreateShaderProgramv(GL_FRAGMENT_SHADER, 1, &RED_FS);
+    GLuint pipe = 0;
+    int red[3] = { -1, -1, -1 };
+
+    glGenProgramPipelines(1, &pipe);
+    glUseProgramStages(pipe, GL_VERTEX_SHADER_BIT, vp);
+    glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, fp);
+    glBindProgramPipeline(pipe);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    CHECK(coverageColumns(4, 3, maskOdd, red, NULL));
+    CHECK_MSG(ALL_SAMPLES(red[0]) && ONE_SAMPLE(red[1]) && ALL_SAMPLES(red[2]),
+              "reds %d %d %d, want every sample, one, every", red[0], red[1], red[2]);
+
+    CHECK(coverageColumns(4, 3, maskEven, red, NULL));
+    CHECK_MSG(ONE_SAMPLE(red[0]) && ALL_SAMPLES(red[1]) && ONE_SAMPLE(red[2]),
+              "mask on first: reds %d %d %d, want one, every, one", red[0], red[1], red[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindProgramPipeline(0);
+    glDeleteProgramPipelines(1, &pipe);
+    glDeleteProgram(vp);
+    glDeleteProgram(fp);
+}
+
+// A program writing gl_CullDistance draws through a twin with a generated
+// geometry stage (cull_distance.c), built from what was linked; its fragment
+// stage takes the variant through the geometry path's own draw pipeline.
+GPU_TEST(multisample, sample_mask_switched_on_between_draws_of_a_culling_program)
+{
+    static const char *CULL_VS =
+        "#version 450\n"
+        "layout(location = 0) in vec2 p;\n"
+        "out float gl_CullDistance[1];\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); gl_CullDistance[0] = 1.0; }\n";
+    char log[1024];
+    GLuint prog = mgl_build_program(CULL_VS, RED_FS, log, sizeof log);
+    int red[3] = { -1, -1, -1 };
+
+    CHECK_MSG(prog != 0, "%s", log);
+    if (!prog)
+        return;
+
+    glUseProgram(prog);
+    CHECK(coverageColumns(4, 3, maskEven, red, NULL));
+    CHECK_MSG(ONE_SAMPLE(red[0]) && ALL_SAMPLES(red[1]) && ONE_SAMPLE(red[2]),
+              "mask on first: reds %d %d %d, want one, every, one", red[0], red[1], red[2]);
+
+    CHECK(coverageColumns(4, 3, maskOdd, red, NULL));
+    CHECK_MSG(ALL_SAMPLES(red[0]) && ONE_SAMPLE(red[1]) && ALL_SAMPLES(red[2]),
+              "reds %d %d %d, want every sample, one, every", red[0], red[1], red[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+}
+
+// sample shading on in every column, the mask in the odd ones
+static void shadedMaskOdd(int i)
+{
+    glEnable(GL_SAMPLE_SHADING);
+    glMinSampleShading(1.0f);
+    maskOdd(i);
+}
+
+static void shadedMaskEven(int i)
+{
+    shadedMaskOdd(i + 1);
+}
+
+// Sample shading draws with a second translation of the fragment stage
+// (mglBuildSampleRateFragment), which has its own coverage variant; the mask
+// must still take effect there, in both orders.
+GPU_TEST(multisample, sample_mask_switched_on_between_sample_shaded_draws)
+{
+    GLuint prog = buildFor(RED_FS);
+    int red[3] = { -1, -1, -1 };
+
+    CHECK(prog != 0);
+    if (!prog)
+        return;
+
+    glUseProgram(prog);
+    CHECK(coverageColumns(4, 3, shadedMaskOdd, red, NULL));
+    CHECK_MSG(ALL_SAMPLES(red[0]) && ONE_SAMPLE(red[1]) && ALL_SAMPLES(red[2]),
+              "reds %d %d %d, want every sample, one, every", red[0], red[1], red[2]);
+
+    CHECK(coverageColumns(4, 3, shadedMaskEven, red, NULL));
+    CHECK_MSG(ONE_SAMPLE(red[0]) && ALL_SAMPLES(red[1]) && ONE_SAMPLE(red[2]),
+              "mask on first: reds %d %d %d, want one, every, one", red[0], red[1], red[2]);
+    glDisable(GL_SAMPLE_SHADING);
+    glMinSampleShading(0.0f);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
     glDeleteProgram(prog);
 }

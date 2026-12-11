@@ -298,8 +298,7 @@ typedef struct {
     // the blend factors, operations and write masks updateBlendStateCache
     // fills, which bumps this each time
     uint64_t            blend_serial;
-    // and the vertex layout, which is _builtLayout while _builtPipeline is
-    // _pipelineState
+    // and the vertex layout, kept beside the entry (_lastLayout, _prevLayout)
 } MGLPipelineInputs;
 
 // (Function variants: the contract is at functionFor:macros:)
@@ -313,6 +312,32 @@ static inline uint32_t fnMacros(GLMContext ctx, bool last_raster, uint32_t selec
     if (last_raster && ctx->state.var.clip_depth == GL_ZERO_TO_ONE)
         m |= MGL_FN_CLIP_ZERO_TO_ONE;
     return m;
+}
+
+// The GL state a fragment function's coverage code serves: the alpha test
+// (compatibility profile 17.3.2), and the sample mask and sample coverage,
+// which apply only with more than one sample (GL 4.6 14.9.3; bindSampleMask
+// sends all ones otherwise). Without any of them the plain function, which
+// has neither (coverageGuards in program.c), draws the same pixels.
+static bool drawNeedsCoverage(GLMContext ctx)
+{
+#ifdef MGL_COMPAT_PROFILE
+    if (ctx->state.caps.alpha_test)
+        return true;
+#endif
+    return (ctx->state.caps.sample_mask || ctx->state.caps.sample_coverage) && mglDrawFramebufferSamples(ctx) > 1;
+}
+
+// The macros a fragment function is asked for per draw OUTSIDE the pipeline
+// key (fnMacros, drawMacroWord): the coverage variant (MGL_FN_COVERAGE). The
+// pipeline memo keeps the pipelines with and without it side by side
+// (swapCoverage:dirty:), so it takes no part in when a pipeline is looked up
+// again; the geometry pipeline's string key adds it itself (the tessellation
+// compute key caches no fragment stage). Kind 3 of the helper's contract
+// (functionFor:macros:). Asked only at the fragment stage's functionFor: calls.
+static inline uint32_t fragmentDrawMacros(GLMContext ctx)
+{
+    return drawNeedsCoverage(ctx) ? MGL_FN_COVERAGE : 0;
 }
 
 // how many macros are selected per stage from GL state (kFnSelectors), and
@@ -333,10 +358,21 @@ enum {
     MGL_PIN_DEFAULT_FB       = 1u << 9,
 };
 
-// the last pipeline lookup's inputs and the open pass's attachments
+// the last pipeline lookup's inputs and the open pass's attachments; and the
+// few lookups before it, so states switched back and forth between draws (a
+// capability beside a vertex layout, a program and the one before it) find
+// their pipelines again. The earlier entries are a ring: a new entry puts the
+// last in place of the oldest, a hit swaps the entry with the last. An entry
+// holds two pipelines, with the plain fragment function and with its coverage
+// variant (drawNeedsCoverage), each made the first time a draw needs it, so
+// the alpha test switched between draws costs no entry.
+#define MGL_PIPE_MEMO_PREV 3
+
 typedef struct {
     MGLPipelineInputs   last;
     bool                last_valid;
+    MGLPipelineInputs   prev[MGL_PIPE_MEMO_PREV];
+    bool                prev_valid[MGL_PIPE_MEMO_PREV];
     uint32_t            color_formats[MAX_COLOR_ATTACHMENTS];
     uint32_t            depth_format, stencil_format;
     uint32_t            samples;
@@ -675,6 +711,7 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     id<MTLRenderCommandEncoder> _currentRenderEncoder;
     Framebuffer *_encoderFramebuffer;   // which framebuffer _currentRenderEncoder writes to
     uint32_t _passDraws;                // draws prepared on _currentRenderEncoder, for its label
+    GLuint   _passSwaps0;               // ctx->stats.coverage_swaps when that encoder was made
     GLuint _passFboName;                // its framebuffer's name, 0 for the window's, taken when it
                                         // began: the framebuffer may be deleted before it ends
     long _swapsSeen;                    // this context's swaps, for the MGL_DEBUG_PASSES markers
@@ -938,7 +975,14 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     id<MTLRenderPipelineState> _encoderPipeline;
     Program                   *_builtProgram;
     id                         _builtVS, _builtFS;
-    MGLVertexLayout            _builtLayout;
+    // the layout _builtPipeline was made for; it, the memo's entries and the
+    // lookups' own point into _layoutPool, so a memo hit moves a pointer
+    // where it copied a kilobyte (spareLayout)
+    MGLVertexLayout           *_builtLayout;
+    // the pool buffer none of those names, which a draw's layout is filled
+    // into; only a lookup gives it a name (_builtLayout), so it is found
+    // again (spareLayout) only after one, not on every vertex array change
+    MGLVertexLayout           *_spareLayout;
 
     // The shadows live in one block of their own (_shadowStore), so the
     // renderer's other state keeps its layout.
@@ -965,6 +1009,23 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     // counts updateBlendStateCache calls
     uint64_t                   _blendSerial;
     id                         _lastFns[5];
+    // the memo's previous entries: their pipelines, vertex layouts and the
+    // functions they named, held for the same reason
+    id<MTLRenderPipelineState> _prevPipes[MGL_PIPE_MEMO_PREV][2];
+    MGLVertexLayout           *_prevLayout[MGL_PIPE_MEMO_PREV];
+    // the last entry's pipelines, plain and coverage variant, and its layout
+    id<MTLRenderPipelineState> _lastPipes[2];
+    MGLVertexLayout           *_lastLayout;
+    // one more than the pointers above can name at once
+    MGLVertexLayout            _layoutPool[MGL_PIPE_MEMO_PREV + 3];
+    // each pipeline in the cache that an entry has held with the other
+    // coverage, both ways (lastPipeFor:): a new entry finds both pipelines
+    // when the memo had them before, however many entries ago. Holds only
+    // pipelines the cache holds, and is emptied with it.
+    NSMapTable                *_coverageTwins;
+    id                         _prevFns[MGL_PIPE_MEMO_PREV][5];
+    // the ring slot of the most recently stored earlier entry
+    int                        _memoHead;
     // the program and link the texture shadow was last checked against
     Program                   *_texShadowProgram;
     GLuint                     _texShadowLink;
@@ -1452,6 +1513,7 @@ void logDirtyBits(GLMContext ctx)
             printDirtyBit(ctx->state.dirty_bits, DIRTY_ALPHA_STATE, "DIRTY_ALPHA_STATE ");
             printDirtyBit(ctx->state.dirty_bits, DIRTY_IMAGE_UNIT_STATE, "DIRTY_IMAGE_UNIT_STATE ");
             printDirtyBit(ctx->state.dirty_bits, DIRTY_BUFFER_BASE_STATE, "DIRTY_BUFFER_BASE_STATE ");
+            printDirtyBit(ctx->state.dirty_bits, DIRTY_COVERAGE, "DIRTY_COVERAGE ");
         }
         DEBUG_PRINT("\n");
     }
@@ -10189,6 +10251,7 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
     }
     // labelled as it ends (describePassEnding), when its draws are known
     _passDraws = 0;
+    _passSwaps0 = ctx->stats.coverage_swaps;
     [self forgetRenderStateShadow];
     [self recordPassSignature];
 
@@ -12195,7 +12258,7 @@ static MTLTessellationPartitionMode mtlPartitionForSpv(GLuint mode);
         fsp = &program->fs_sample_rate;
     else if (fsp)
         fsp = [self fragmentFor: program plain: fsp];
-    draw.fragmentFunction = fsp ? [self functionFor: fsp macros: fnMacros(ctx, false, [self selectedFor: _FRAGMENT_SHADER compute: false])] : nil;
+    draw.fragmentFunction = fsp ? [self functionFor: fsp macros: fnMacros(ctx, false, [self selectedFor: _FRAGMENT_SHADER compute: false]) | fragmentDrawMacros(ctx)] : nil;
     if (_fnFailed)
         return false;
     draw.vertexDescriptor = nil;
@@ -12210,8 +12273,11 @@ static MTLTessellationPartitionMode mtlPartitionForSpv(GLuint mode);
     [self updateBlendStateCache];
     [self bindBlendStateToPipelineStateDescriptor: draw];
 
-    NSMutableString *key = [NSMutableString stringWithFormat: @"%u:%u:%d:%llx", program->name, program->link_serial,
-                                                              cap_stage, (unsigned long long)[self drawSelectionKey: ~0u]];
+    // the coverage macro is outside the selections (fragmentDrawMacros); the
+    // draw pass's fragment function below names it too
+    NSMutableString *key = [NSMutableString stringWithFormat: @"%u:%u:%d:%llx:%x", program->name, program->link_serial,
+                                                              cap_stage, (unsigned long long)[self drawSelectionKey: ~0u],
+                                                              fragmentDrawMacros(ctx)];
 
     appendLayoutKey(key, vd);
     appendDrawKey(key, draw);
@@ -14332,7 +14398,14 @@ static MTLWinding mtlWindingFor(const Program *p)
         {
             [_pipelineCache removeAllObjects];
             if (_pipeMemo)
+            {
                 _pipeMemo->last_valid = false;
+                memset(_pipeMemo->prev_valid, 0, sizeof _pipeMemo->prev_valid);
+            }
+            for (int i = 0; i < MGL_PIPE_MEMO_PREV; i++)
+                _prevPipes[i][0] = _prevPipes[i][1] = nil;
+            _lastPipes[0] = _lastPipes[1] = nil;
+            [_coverageTwins removeAllObjects];
         }
         _pipelineCache[key] = entry;
     }
@@ -14453,7 +14526,8 @@ static MTLWinding mtlWindingFor(const Program *p)
     else if (fragmentFunction && !use_noraster)
         fsp = [self fragmentFor: program plain: fsp];
     if (fragmentFunction)
-        fragmentFunction = [self functionFor: fsp macros: fnMacros(ctx, false, [self selectedFor: _FRAGMENT_SHADER compute: false])];
+        fragmentFunction = [self functionFor: fsp macros: fnMacros(ctx, false, [self selectedFor: _FRAGMENT_SHADER compute: false]) |
+                                                         fragmentDrawMacros(ctx)];
 
     // a mesh program's first stage is its mesh function; the caller builds
     // the mesh pipeline from this descriptor
@@ -16078,14 +16152,16 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
 }
 
 // The label of the render pass now ending, and its MGL_DEBUG_PASSES line:
-//   fbo77 2560x1600 c[CCCC/SSSS] z[C/S] s[C/S] n301
+//   fbo77 2560x1600 c[CCCC/SSSS] z[C/S] s[C/S] n301 v12
 // framebuffer ("win" for the window's), size, then per attachment its load
 // (L load, C clear, D don't care) and store (S store, D don't care, R resolve,
 // B store and resolve, U not yet decided) actions as the pass descriptor has
 // them now, colour attachments by index ('-' for none), z depth, s stencil
 // (z~ for MGL's scratch depth), and n the draws in the pass (counted at the
 // end of processGLState, once the draw's encoder is settled: the draw that
-// opens a pass has already started when the pass is made). Built once per
+// opens a pass has already started when the pass is made), and v the draws
+// in it that took the other of their memo entry's two pipelines, plain or
+// coverage variant (MGL_STAT_COVERAGE_SWAPS). Built once per
 // pass with snprintf; a label can be set until endEncoding.
 - (void) describePassEnding
 {
@@ -16166,8 +16242,8 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
     if (stencil && n < (int) sizeof buf - 16)
         n += snprintf(buf + n, sizeof buf - n, " s[%c/%c]",
                       mglLoadLetter(d.stencilAttachment.loadAction), mglStoreLetter(d.stencilAttachment.storeAction));
-    if (n < (int) sizeof buf - 16)
-        snprintf(buf + n, sizeof buf - n, " n%u", draws);
+    if (n < (int) sizeof buf - 24)
+        snprintf(buf + n, sizeof buf - n, " n%u v%u", draws, ctx->stats.coverage_swaps - _passSwaps0);
 
     if (label)
         _currentRenderEncoder.label = [NSString stringWithUTF8String: buf];
@@ -17119,7 +17195,113 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
     in->blend_serial = _blendSerial;
 }
 
-// The last lookup's pipeline, when nothing it was made from has changed since.
+// A layout buffer in _layoutPool that nothing points at, for a lookup's layout
+- (MGLVertexLayout *) spareLayout
+{
+    for (int i = 0; i < MGL_PIPE_MEMO_PREV + 3; i++)
+    {
+        MGLVertexLayout *l = &_layoutPool[i];
+        bool used = l == _builtLayout || l == _lastLayout;
+
+        for (int s = 0; s < MGL_PIPE_MEMO_PREV && !used; s++)
+            used = l == _prevLayout[s];
+        if (!used)
+            return l;
+    }
+    assert(0);
+    return &_layoutPool[0];
+}
+
+// The last memo entry's pipeline for coverage `cov` (drawNeedsCoverage): the
+// one it holds, or the twin of its other one when an earlier entry held both
+// (_coverageTwins), looked up only when needed; nil when neither is made yet
+- (id<MTLRenderPipelineState>) lastPipeFor: (int) cov
+{
+    id<MTLRenderPipelineState> ps = _lastPipes[cov];
+
+    if (ps == nil && _lastPipes[!cov] && _coverageTwins)
+        ps = _lastPipes[cov] = [_coverageTwins objectForKey: _lastPipes[!cov]];
+    return ps;
+}
+
+// The alpha test changed and nothing else the pipeline is made from
+// (DIRTY_COVERAGE): the last memo entry's pipeline for the coverage the draw
+// now needs takes the current one's place. False, for the full path, when
+// that one is not made yet or anything else may have moved.
+- (bool) swapCoverage: (Program *) p dirty: (GLuint) dirty
+{
+    MGLPipelineMemo *m = _pipeMemo;
+
+    // Guards that no test can trip: anything else dirty, or a selection
+    // that flipped (the texture wrapper, page checks), sends the draw down
+    // the full path, which replaces a swapped pipeline anyway, so they only
+    // save a wasted swap counted as one; and the current pipeline is one of the
+    // last entry's unless a lookup went unfiled (recordPipelineInputs),
+    // which the program and pass checks here already rule out.
+    if (m == NULL || !m->last_valid || _pipelineState == nil || _builtPipeline != _pipelineState ||
+        (_pipelineState != _lastPipes[0] && _pipelineState != _lastPipes[1]) ||
+        _currentRenderEncoder == nil ||
+        (dirty & (DIRTY_PROGRAM | DIRTY_VAO | DIRTY_FBO | DIRTY_ALPHA_STATE | DIRTY_STATE | DIRTY_ALL_BIT)) ||
+        !MGL_FN_DRAW_IS_PIPELINES ||
+        p == NULL || p != m->last.program || p != _builtProgram || p->link_serial != m->last.link_serial ||
+        (p->dirty_bits & DIRTY_PROGRAM) || ctx->state.program_pipeline != NULL ||
+        mglProgramIsMesh(p) || p->tess.active || mglProgramHasGeometry(p))
+        return false;
+
+    // a pass opened since on other attachments
+    if (memcmp(m->last.color_formats, m->color_formats, sizeof m->color_formats) ||
+        m->last.depth_format != m->depth_format || m->last.stencil_format != m->stencil_format ||
+        m->last.pass_samples != m->samples)
+        return false;
+
+    id<MTLRenderPipelineState> ps = [self lastPipeFor: drawNeedsCoverage(ctx)];
+
+    if (ps == nil)
+        return false;
+
+    if (ps != _pipelineState)
+        ctx->stats.coverage_swaps++;
+    _pipelineState = ps;
+    _builtPipeline = ps;
+    return true;
+}
+
+// Stores the pipeline memo's last entry in earlier slot `s`
+- (void) memoSlotTakesLast: (int) s
+{
+    _pipeMemo->prev[s] = _pipeMemo->last;
+    _pipeMemo->prev_valid[s] = _pipeMemo->last_valid;
+    _prevPipes[s][0] = _lastPipes[0];
+    _prevPipes[s][1] = _lastPipes[1];
+    _prevLayout[s] = _lastLayout;
+    for (int f = 0; f < 5; f++)
+        _prevFns[s][f] = _lastFns[f];
+}
+
+// The pipeline memo's earlier entry `s` and its last change places
+- (void) memoSwapLast: (int) s
+{
+    MGLPipelineMemo *m = _pipeMemo;
+    MGLPipelineInputs t = m->prev[s];
+    id<MTLRenderPipelineState> p0 = _prevPipes[s][0], p1 = _prevPipes[s][1];
+    MGLVertexLayout *l = _prevLayout[s];
+    id fns[5];
+
+    for (int f = 0; f < 5; f++)
+        fns[f] = _prevFns[s][f];
+    [self memoSlotTakesLast: s];
+
+    m->last = t;
+    m->last_valid = true;
+    _lastPipes[0] = p0;
+    _lastPipes[1] = p1;
+    _lastLayout = l;
+    for (int f = 0; f < 5; f++)
+        _lastFns[f] = fns[f];
+}
+
+// The last lookup's pipeline, or one of the few before it, when nothing it
+// was made from has changed since.
 // Leaves the blend cache current either way.
 - (bool) reuseLastPipeline: (Program *) p layout: (const MGLVertexLayout *) layout
 {
@@ -17133,22 +17315,61 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
         ctx->state.dirty_bits &= ~DIRTY_ALPHA_STATE;
     }
 
-    if (m == NULL || !m->last_valid || _pipelineState == nil || _currentRenderEncoder == nil ||
-        _builtPipeline != _pipelineState ||
+    if (m == NULL || !m->last_valid || _currentRenderEncoder == nil ||
         p == NULL || ctx->state.program_pipeline != NULL ||
         mglProgramIsMesh(p) || p->tess.active || mglProgramHasGeometry(p) ||
         (p->dirty_bits & DIRTY_PROGRAM) ||
         (ctx->state.framebuffer && (ctx->state.framebuffer->dirty_bits & DIRTY_FBO_BINDING)))
         return false;
 
-    // another program, the commonest change, is turned away before the rest is filled
-    if (p != m->last.program || p->link_serial != m->last.link_serial)
+    // entries of this program with this vertex layout: another program or
+    // another layout, the commonest changes, are turned away before the
+    // rest is filled
+    bool last = p == m->last.program && p->link_serial == m->last.link_serial &&
+                !memcmp(layout, _lastLayout, sizeof *layout);
+    bool cand[MGL_PIPE_MEMO_PREV];
+    bool any_prev = false;
+    int  hit = -1;
+
+    for (int i = 0; i < MGL_PIPE_MEMO_PREV; i++)
+    {
+        cand[i] = m->prev_valid[i] && p == m->prev[i].program && p->link_serial == m->prev[i].link_serial &&
+                  !memcmp(layout, _prevLayout[i], sizeof *layout);
+        any_prev |= cand[i];
+    }
+
+    if (!last && !any_prev)
         return false;
 
     [self fillPipelineInputs: &in program: p];
 
-    if (memcmp(&in, &m->last, sizeof in) || memcmp(layout, &_builtLayout, sizeof *layout))
+    if (!(last && !memcmp(&in, &m->last, sizeof in)))
+    {
+        for (int i = 0; i < MGL_PIPE_MEMO_PREV && hit < 0; i++)
+            if (cand[i] && !memcmp(&in, &m->prev[i], sizeof in))
+                hit = i;
+
+        if (hit < 0)
+            return false;
+
+        // an earlier one: it and the last change places
+        [self memoSwapLast: hit];
+    }
+
+    // the entry is first now; with no pipeline yet for this coverage, the
+    // lookup makes it and recordPipelineInputs stores it in the entry
+    int cov = drawNeedsCoverage(ctx);
+    id<MTLRenderPipelineState> ps = [self lastPipeFor: cov];
+
+    if (ps == nil)
         return false;
+
+    // the same entry as the draw before, with its other pipeline: a swap
+    // that other state changed alongside (MGL_STAT_COVERAGE_SWAPS)
+    if (hit < 0 && _pipelineState && _pipelineState != ps && _pipelineState == _lastPipes[!cov])
+        ctx->stats.coverage_swaps++;
+    _pipelineState = ps;
+    _builtLayout = _lastLayout;
 
     ctx->stats.pipeline_reuses++;
     ctx->state.dirty_bits &= ~(DIRTY_PROGRAM | DIRTY_VAO | DIRTY_FBO | DIRTY_ALPHA_STATE);
@@ -17161,16 +17382,17 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
 }
 
 // After a lookup: what it was made from, for reuseLastPipeline; nothing when
-// it did not come from the cache, or there is no pass to stand for the formats
+// it did not come from the cache, or there is no pass to stand for the formats.
+// The same inputs as the last entry fill its pipeline for this coverage; any
+// others make a new last entry, and the old one goes in place of the oldest.
 - (void) recordPipelineInputs: (Program *) p plain: (bool) plain
                    descriptor: (MTLRenderPipelineDescriptor *) d built: (bool) built
 {
     MGLPipelineMemo *m = _pipeMemo;
+    MGLPipelineInputs in;
 
     if (m == NULL)
         return;
-
-    m->last_valid = false;
 
     if (p == NULL || !plain || _currentRenderEncoder == nil || _builtPipeline == nil ||
         _builtPipeline != _pipelineState || ctx->state.program_pipeline != NULL)
@@ -17189,7 +17411,43 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
     }
 #endif
 
-    [self fillPipelineInputs: &m->last program: p];
+    int cov = drawNeedsCoverage(ctx);
+    // the last entry's program and layout: the rest is compared, and a new
+    // entry's inputs copied, only then; any other is filled in place
+    bool same = m->last_valid && p == m->last.program && p->link_serial == m->last.link_serial &&
+                (_builtLayout == _lastLayout || !memcmp(_builtLayout, _lastLayout, sizeof *_lastLayout));
+
+    if (same)
+        [self fillPipelineInputs: &in program: p];
+    if (same && !memcmp(&in, &m->last, sizeof in))
+    {
+        _lastPipes[cov] = _pipelineState;
+        if (_lastPipes[!cov] && _lastPipes[!cov] != _pipelineState)
+        {
+            if (_coverageTwins == nil)
+                _coverageTwins = [NSMapTable mapTableWithKeyOptions: NSPointerFunctionsStrongMemory |
+                                                                     NSPointerFunctionsObjectPointerPersonality
+                                                       valueOptions: NSPointerFunctionsStrongMemory |
+                                                                     NSPointerFunctionsObjectPointerPersonality];
+            [_coverageTwins setObject: _lastPipes[!cov] forKey: _pipelineState];
+            [_coverageTwins setObject: _pipelineState forKey: _lastPipes[!cov]];
+        }
+        return;
+    }
+
+    if (m->last_valid)
+    {
+        _memoHead = (_memoHead + MGL_PIPE_MEMO_PREV - 1) % MGL_PIPE_MEMO_PREV;
+        [self memoSlotTakesLast: _memoHead];
+    }
+
+    if (same)
+        m->last = in;
+    else
+        [self fillPipelineInputs: &m->last program: p];
+    _lastLayout = _builtLayout;
+    _lastPipes[cov] = _pipelineState;
+    _lastPipes[!cov] = nil;
     for (int i = 0; i < 5; i++)
         if ((__bridge void *)_lastFns[i] != m->last.fn[i])
             _lastFns[i] = (__bridge id)m->last.fn[i];
@@ -17678,6 +17936,14 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
         bool gs_program = mglProgramHasGeometry(ctx->state.program);
 
         Program *prog = ctx->state.program;
+        // the alpha test alone changed: the pipeline with the other fragment
+        // function, when the memo has it, or else the full path
+        if (dirty_on_entry & DIRTY_COVERAGE)
+        {
+            ctx->state.dirty_bits &= ~DIRTY_COVERAGE;
+            if (![self swapCoverage: prog dirty: dirty_on_entry])
+                dirty_on_entry |= DIRTY_STATE;
+        }
 
         // the selections were brought up to date on entry; a change rebuilds
         // the pipeline even when nothing else asks for it
@@ -17685,10 +17951,15 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
             ((dirty_on_entry & (DIRTY_PROGRAM | DIRTY_VAO | DIRTY_FBO | DIRTY_ALPHA_STATE | DIRTY_STATE)) ||
              !MGL_FN_DRAW_IS_PIPELINES);
         bool plain = rebuild && prog && !mglProgramIsMesh(prog) && !prog->tess.active;
-        MGLVertexLayout layout;
+        // filled into the layout buffer no memo entry holds: a lookup keeps
+        // it there (_builtLayout) without a copy
+        if (plain && _spareLayout == NULL)
+            _spareLayout = [self spareLayout];
+
+        MGLVertexLayout *layout = plain ? _spareLayout : NULL;
 
         if (plain)
-            RETURN_FALSE_ON_FAILURE([self fillVertexLayout: &layout]);
+            RETURN_FALSE_ON_FAILURE([self fillVertexLayout: layout]);
 
         // only where the vertex buffers sit moved, which the pipeline doesn't see
         if (plain && !(dirty_on_entry & (DIRTY_PROGRAM | DIRTY_FBO | DIRTY_ALPHA_STATE | DIRTY_STATE | DIRTY_ALL_BIT)) &&
@@ -17696,11 +17967,11 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
             MGL_FN_DRAW_IS_PIPELINES &&
             (__bridge id)prog->spirv[_VERTEX_SHADER].mtl_function == _builtVS &&
             (__bridge id)prog->spirv[_FRAGMENT_SHADER].mtl_function == _builtFS &&
-            !memcmp(&layout, &_builtLayout, sizeof layout))
+            _builtLayout && !memcmp(layout, _builtLayout, sizeof *layout))
         {
             ctx->state.dirty_bits &= ~(DIRTY_VAO | DIRTY_FBO);
         }
-        else if (plain && [self reuseLastPipeline: prog layout: &layout])
+        else if (plain && [self reuseLastPipeline: prog layout: layout])
         {
             // nothing the pipeline is made from changed since the last lookup
             memcpy(_fnPipeline, _fnDraw, sizeof _fnPipeline);
@@ -17711,10 +17982,12 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
             MTLRenderPipelineDescriptor *pipelineStateDescriptor;
 
             ctx->stats.pipeline_lookups++;
-            // until this lookup succeeds, _pipelineState may not be what the
-            // last recorded inputs made
-            if (_pipeMemo)
-                _pipeMemo->last_valid = false;
+            // the memo keeps its entries: each holds its own pipelines, and
+            // recordPipelineInputs files this lookup's result, unless another
+            // context of the group relinked the program meanwhile: the
+            // pipeline may then hold the old link's functions, which the
+            // memo would file under the new link
+            GLuint link_before = prog ? __atomic_load_n(&prog->link_serial, __ATOMIC_ACQUIRE) : 0;
 
             pipelineStateDescriptor = [self generatePipelineDescriptor];
             if (pipelineStateDescriptor == nil)
@@ -17723,6 +17996,17 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
                 _leftOut = _fnFailed;
                 if (!_fnFailed)
                     printf("failure %s:%d\n", __FUNCTION__, __LINE__);
+                // left out: the next draw decides again. The bits that
+                // asked for this lookup are spent, and the coverage macro
+                // (fragmentDrawMacros) is outside the selections and the
+                // memo key, so with no state change the next draw would
+                // otherwise run the pipeline left bound, or the memo's.
+                // DIRTY_STATE, not DIRTY_COVERAGE: the memo's entry may hold
+                // a coverage pipeline from before the change that asked for
+                // this lookup, which swapCoverage would take. Only the
+                // failure path pays the full lookup.
+                else
+                    ctx->state.dirty_bits |= DIRTY_STATE;
                 return false;
             }
 
@@ -17763,7 +18047,7 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
                 MGL_NSINFO(@"MGL INFO: Using synchronous pipeline creation to prevent virtualization crashes");
 
                 built_before = ctx->stats.pipelines_built;
-                _pipelineState = [self cachedPipelineFor: pipelineStateDescriptor layout: plain ? &layout : NULL
+                _pipelineState = [self cachedPipelineFor: pipelineStateDescriptor layout: layout
                                                    error: &error];
                 _builtPipeline = plain ? _pipelineState : nil;
                 memcpy(_fnPipeline, _fnDraw, sizeof _fnPipeline);
@@ -17774,6 +18058,7 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
                     _builtVS = (__bridge id)prog->spirv[_VERTEX_SHADER].mtl_function;
                     _builtFS = (__bridge id)prog->spirv[_FRAGMENT_SHADER].mtl_function;
                     _builtLayout = layout;
+                    _spareLayout = NULL;
                 }
 
                 // a mesh stage's variant that could not be made: told once,
@@ -17862,7 +18147,9 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
                 MGL_NSINFO(@"MGL INFO: Pipeline state created successfully");
             }
 
-            [self recordPipelineInputs: prog plain: plain descriptor: pipelineStateDescriptor
+            [self recordPipelineInputs: prog
+                                 plain: plain && __atomic_load_n(&prog->link_serial, __ATOMIC_ACQUIRE) == link_before
+                            descriptor: pipelineStateDescriptor
                                  built: ctx->stats.pipelines_built != built_before];
 
             ctx->state.dirty_bits &= ~(DIRTY_PROGRAM | DIRTY_VAO | DIRTY_FBO);

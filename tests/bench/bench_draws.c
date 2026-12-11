@@ -5,7 +5,8 @@
  * MGL
  *
  * The per-draw path: texture switching, the no-change floor, uniforms,
- * program switching, redundant state and uniform-location lookups.
+ * program switching, redundant state, uniform-location lookups and the
+ * alpha test switched between draws.
  * All draw into one 1920x1200 colour + depth FBO, depth test on (LEQUAL),
  * small quads from a 40x38 grid in one VAO/VBO/IBO.
  */
@@ -62,7 +63,7 @@ typedef struct {
     float f[DRAWS];
     int ival[DRAWS];
 
-    // program_switch
+    // program_switch; alpha_toggle_* (switch_every is then the pattern)
     int nprogs, switch_every;
     GLuint progs[40];
     unsigned char prog_rgb[40][3];
@@ -77,9 +78,19 @@ typedef struct {
 
     // vao_switch_same_program
     BenchGrid g2;
+
+    // layouts_cycling_*: VAOs over g's buffers, each with its own layout
+    GLuint lvao[6];
 } Draws;
 
-enum { M_TEXSWITCH, M_SAME, M_UNIFORMS, M_PROGSWITCH, M_REDUNDANT, M_LOOKUP, M_TABLE, M_VAOSWITCH };
+enum { M_TEXSWITCH, M_SAME, M_UNIFORMS, M_PROGSWITCH, M_REDUNDANT, M_LOOKUP, M_TABLE, M_VAOSWITCH, M_ALPHA, M_LAYOUTS };
+
+// alpha_toggle_*: which program a draw uses and whether the alpha test is on
+enum { A_ONE, A_TEN, A_FORTY, A_STATES };
+
+// layouts_cycling_*: the alpha test left off, or switched every draw
+enum { L_PLAIN, L_ALPHA };
+#define LAYOUTS 6
 
 // reps: the frame repeats its draws this many times (0 means once), to lift a
 // sub-millisecond frame into the band where GPU time is stable
@@ -286,10 +297,12 @@ static void *draws_setup(const void *param)
         break;
 
     case M_PROGSWITCH:
+    case M_ALPHA:
     {
         uint32_t r = 555;
 
-        s->nprogs = 40;
+        s->nprogs = s->mode == M_ALPHA ? (pa->switch_every == A_ONE || pa->switch_every == A_STATES ? 1 :
+                                          pa->switch_every == A_TEN ? 10 : 40) : 40;
         s->switch_every = pa->switch_every;
         for (int p = 0; p < s->nprogs; p++)
         {
@@ -301,10 +314,14 @@ static void *draws_setup(const void *param)
             snprintf(fs, sizeof fs,
                      "#version 460 core\nuniform sampler2D t0;\nin vec2 v_uv;\nin vec4 v_col;\n"
                      "layout(location = 0) out vec4 o;\n"
-                     "void main() { o = texture(t0, v_uv) * vec4(%d.0 / 255.0, %d.0 / 255.0, %d.0 / 255.0, 1.0); }\n",
-                     s->prog_rgb[p][0], s->prog_rgb[p][1], s->prog_rgb[p][2]);
+                     "void main() { o = texture(t0, v_uv) * vec4(%d.0 / 255.0, %d.0 / 255.0, %d.0 / 255.0, %s); }\n",
+                     s->prog_rgb[p][0], s->prog_rgb[p][1], s->prog_rgb[p][2],
+                     // under the alpha test (GREATER 0.5) every fragment is discarded
+                     s->mode == M_ALPHA ? "0.25" : "1.0");
             if (!(s->progs[p] = bench_program(BENCH_VS, fs, "switch"))) goto fail;
         }
+        if (s->mode == M_ALPHA)
+            glAlphaFunc(GL_GREATER, 0.5f);
         break;
     }
 
@@ -325,6 +342,41 @@ static void *draws_setup(const void *param)
         }
         glUseProgram(0);
         break;
+
+    case M_LAYOUTS:
+    {
+        // location 1 (uv) is unused by FS_VAO4: each VAO reads it with its
+        // own size and offset, a vertex layout of its own that draws alike
+        static const struct { int size, offset; } uv[LAYOUTS] = {
+            { 2, 8 }, { 1, 8 }, { 2, 0 }, { 1, 4 }, { 2, 4 }, { 1, 12 },
+        };
+
+        if (!(s->prog = bench_program(BENCH_VS, FS_VAO4, "layouts"))) goto fail;
+        glUseProgram(s->prog);
+        glUniform4f(glGetUniformLocation(s->prog, "u_a"), 1.0f, 1.0f, 1.0f, 1.0f);
+        glUniform1f(glGetUniformLocation(s->prog, "u_b"), 1.0f);
+        glUniform4f(glGetUniformLocation(s->prog, "u_c"), 0.0f, 0.0f, 0.0f, 0.0f);
+        glUniform1f(glGetUniformLocation(s->prog, "u_d"), 0.5f);
+        glUseProgram(0);
+        glGenVertexArrays(LAYOUTS, s->lvao);
+        for (int l = 0; l < LAYOUTS; l++)
+        {
+            glBindVertexArray(s->lvao[l]);
+            glBindBuffer(GL_ARRAY_BUFFER, s->g.vbo);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->g.ibo);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(BenchVertex), (const void *)offsetof(BenchVertex, x));
+            glEnableVertexAttribArray(1);
+            glVertexAttribPointer(1, uv[l].size, GL_FLOAT, GL_FALSE, sizeof(BenchVertex), (const void *)(uintptr_t)uv[l].offset);
+            glEnableVertexAttribArray(2);
+            glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(BenchVertex), (const void *)offsetof(BenchVertex, c));
+        }
+        glBindVertexArray(0);
+        s->switch_every = pa->switch_every;
+        if (s->switch_every == L_ALPHA)
+            glAlphaFunc(GL_GREATER, 0.5f);
+        break;
+    }
 
     case M_VAOSWITCH:
         if (!bench_grid(&s->g2, GRID_COLS, GRID_ROWS, 4242, 0)) goto fail;
@@ -448,6 +500,76 @@ static void frame_progswitch(void *st, int frame)
     }
 }
 
+// alpha_toggle_*: one program; ten, each drawn with the test off then on;
+// forty in rotation, each drawn with the test on one round and off the next;
+// one program in eight pipeline states that draw alike but for the alpha test
+static int alpha_prog(const Draws *s, int d)
+{
+    return s->switch_every == A_ONE || s->switch_every == A_STATES ? 0 :
+           s->switch_every == A_TEN ? (d / 2) % 10 : d % 40;
+}
+
+// alpha_toggle_8_states: state b of four, each drawing the source colour:
+// blending ONE over ZERO on or off, and the stencil test, which passes
+// everything with its first settings (ALWAYS, KEEP), on or off. Both are state the
+// memo keys on; blend factors are not used, as a change of them is new
+// state to the memo even when it goes back to the old factors.
+static void alpha_states(int b)
+{
+    if (b & 1)
+        glEnable(GL_BLEND);
+    else
+        glDisable(GL_BLEND);
+    if (b & 2)
+        glEnable(GL_STENCIL_TEST);
+    else
+        glDisable(GL_STENCIL_TEST);
+}
+
+static int alpha_on(const Draws *s, int d)
+{
+    return s->switch_every == A_FORTY ? (d + d / 40) & 1 : d & 1;
+}
+
+static void frame_alpha(void *st, int frame)
+{
+    Draws *s = st;
+    int cur = -1, on = -1, blend = -1;
+
+    (void)frame;
+    begin(s);
+    bench_bind_tex(0, s->white, 0);
+    glBlendFunc(GL_ONE, GL_ZERO);
+
+    for (int d = 0; d < DRAWS; d++)
+    {
+        int p = alpha_prog(s, d), a = alpha_on(s, d);
+
+        if (p != cur)
+        {
+            glUseProgram(s->progs[p]);
+            cur = p;
+        }
+        if (a != on)
+        {
+            if (a)
+                glEnable(GL_ALPHA_TEST);
+            else
+                glDisable(GL_ALPHA_TEST);
+            on = a;
+        }
+        if (s->switch_every == A_STATES && (d / 2) % 4 != blend)
+        {
+            blend = (d / 2) % 4;
+            alpha_states(blend);
+        }
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(d));
+    }
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_STENCIL_TEST);
+}
+
 // Each draw is preceded by calls that set exactly what is already set.
 static void frame_redundant(void *st, int frame)
 {
@@ -550,6 +672,34 @@ static void frame_vaoswitch(void *st, int frame)
     }
 }
 
+// layouts_cycling_*: a vertex layout of its own each draw, more than the
+// pipeline memo keeps, so every draw looks its pipeline up
+static void frame_layouts(void *st, int frame)
+{
+    Draws *s = st;
+
+    (void)frame;
+    begin(s);
+    glUseProgram(s->prog);
+
+    for (int d = 0; d < DRAWS; d++)
+    {
+        glBindVertexArray(s->lvao[d % LAYOUTS]);
+        if (s->switch_every == L_ALPHA)
+        {
+            if (d & 1)
+                glEnable(GL_ALPHA_TEST);
+            else
+                glDisable(GL_ALPHA_TEST);
+        }
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(d));
+    }
+    // only the alpha variant touches the alpha test, so the plain one also
+    // runs in a core-only build
+    if (s->switch_every == L_ALPHA)
+        glDisable(GL_ALPHA_TEST);
+}
+
 /* ---------- verification ---------- */
 
 static void tex4_expect(const Draws *s, int d, unsigned char e[4])
@@ -647,6 +797,28 @@ static int draws_verify(void *st, char *msg, size_t n)
         }
         return 1;
 
+    case M_ALPHA:
+    {
+        static const int ta[] = { 0, 1, 40, 41, 777, 778, DRAWS - 2, DRAWS - 1 };
+
+        // a tile drawn with the test on stays the clear colour
+        for (int i = 0; i < 8; i++)
+        {
+            int d = ta[i], p = alpha_prog(s, d);
+
+            if (alpha_on(s, d))
+            {
+                e[0] = e[1] = e[2] = 0; e[3] = 255;
+            }
+            else
+            {
+                e[0] = s->prog_rgb[p][0]; e[1] = s->prog_rgb[p][1]; e[2] = s->prog_rgb[p][2]; e[3] = 64;
+            }
+            if (!check_tile(s, d, e, 1, msg, n)) return 0;
+        }
+        return 1;
+    }
+
     case M_TABLE:
     {
         static const int tt[] = { TABLE_UNIFORMS - 1, 777, DRAWS - 1 };
@@ -656,6 +828,19 @@ static int draws_verify(void *st, char *msg, size_t n)
             e[0] = (unsigned char)(table_sum(tt[i]) * 255.0f + 0.5f);
             e[1] = 0; e[2] = 0; e[3] = 255;
             if (!check_tile(s, tt[i], e, 2, msg, n)) return 0;
+        }
+        return 1;
+    }
+
+    case M_LAYOUTS:
+    {
+        // every tile its colour: alpha 1 passes the test (GREATER 0.5)
+        static const int tl[] = { 0, 1, 5, 777, 1000, DRAWS - 1 };
+
+        for (int i = 0; i < 6; i++)
+        {
+            memcpy(e, s->g.rgba[tl[i]], 4);
+            if (!check_tile(s, tl[i], e, 1, msg, n)) return 0;
         }
         return 1;
     }
@@ -700,6 +885,8 @@ static void draws_teardown(void *st)
     bench_grid_free(&s->g);
     if (s->mode == M_VAOSWITCH)
         bench_grid_free(&s->g2);
+    if (s->mode == M_LAYOUTS)
+        glDeleteVertexArrays(LAYOUTS, s->lvao);
     bench_tex_pool_free(&s->pool);
     free(s);
 }
@@ -717,6 +904,12 @@ static const DrawsParam P_TABLE = { M_TABLE, 0 };
 static const DrawsParam P_VAO = { M_VAOSWITCH, 0 };
 static const DrawsParam P_TEX_LONG = { M_TEXSWITCH, 0, 2 };
 static const DrawsParam P_SAME_LONG = { M_SAME, 0, 20 };
+static const DrawsParam P_L6 = { M_LAYOUTS, L_PLAIN };
+static const DrawsParam P_L6A = { M_LAYOUTS, L_ALPHA };
+static const DrawsParam P_A1 = { M_ALPHA, A_ONE };
+static const DrawsParam P_A10 = { M_ALPHA, A_TEN };
+static const DrawsParam P_A40 = { M_ALPHA, A_FORTY };
+static const DrawsParam P_A8S = { M_ALPHA, A_STATES };
 
 const BenchScenario bench_draws_texture_switch = {
     "draws_texture_switch",
@@ -1433,4 +1626,40 @@ const BenchScenario bench_tex_wrap_rotate_toggle = {
     "tex_wrap_rotate_toggle",
     "1200 draws rotating 12 programs, the sampler alternating every draw between a LOD bias and none (24 pipeline states)",
     wrap_setup, wrap_frame, wrap_verify, wrap_teardown, &P_WRAP_TOGGLE
+};
+
+const BenchScenario bench_layouts_cycling_6 = {
+    "layouts_cycling_6",
+    "1500 draws cycling 6 VAOs with 6 vertex layouts on one program: more than the pipeline memo keeps",
+    draws_setup, frame_layouts, draws_verify, draws_teardown, &P_L6
+};
+
+const BenchScenario bench_layouts_cycling_6_alpha = {
+    "layouts_cycling_6_alpha",
+    "layouts_cycling_6 with the alpha test switched on and off every draw",
+    draws_setup, frame_layouts, draws_verify, draws_teardown, &P_L6A, .needs_compat = 1
+};
+
+const BenchScenario bench_alpha_toggle_one_program = {
+    "alpha_toggle_one_program",
+    "1500 draws with one program, the alpha test switched on and off between every two",
+    draws_setup, frame_alpha, draws_verify, draws_teardown, &P_A1, .needs_compat = 1
+};
+
+const BenchScenario bench_alpha_toggle_10_programs = {
+    "alpha_toggle_10_programs",
+    "1500 draws cycling 10 programs, each drawn with the alpha test off and then on",
+    draws_setup, frame_alpha, draws_verify, draws_teardown, &P_A10, .needs_compat = 1
+};
+
+const BenchScenario bench_alpha_toggle_40_programs = {
+    "alpha_toggle_40_programs",
+    "1500 draws cycling 40 programs every draw, the alpha test switched between every two",
+    draws_setup, frame_alpha, draws_verify, draws_teardown, &P_A40, .needs_compat = 1
+};
+
+const BenchScenario bench_alpha_toggle_8_states = {
+    "alpha_toggle_8_states",
+    "1500 draws with one program in 8 pipeline states: blending, the stencil test and the alpha test each on or off",
+    draws_setup, frame_alpha, draws_verify, draws_teardown, &P_A8S, .needs_compat = 1
 };

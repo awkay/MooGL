@@ -172,7 +172,7 @@ const BenchScenario bench_pass_switch = {
 #define CA_TEX_POOL 32
 
 typedef struct {
-    int range;
+    int range, toggle;
     BenchTarget t;
     BenchGrid g;
     BenchTexPool pool;
@@ -184,7 +184,9 @@ static void *ca_setup(const void *param)
     ClientArrays *s = calloc(1, sizeof *s);
     uint32_t r = 31;
 
-    s->range = param != NULL;
+    // param: CA_RANGE and CA_TOGGLE bits
+    s->range = param && (*(const int *)param & 1);
+    s->toggle = param && (*(const int *)param & 2);
     if (!bench_target(&s->t, 1920, 1200, 1)) goto fail;
     // a quarter of the tiles get alpha 64, which the alpha test discards
     if (!bench_grid(&s->g, GRID_COLS, GRID_ROWS, 77, 4)) goto fail;
@@ -217,6 +219,18 @@ fail:
     return NULL;
 }
 
+// The toggling variant switches the alpha test on every draw and the kind
+// of draw (client pointers or VBO) every second one, so each kind gets both
+static int caTested(const ClientArrays *s, int d)
+{
+    return !s->toggle || (d & 1) == 0;
+}
+
+static int caVbo(const ClientArrays *s, int d)
+{
+    return s->toggle ? (d >> 1) & 1 : d & 1;
+}
+
 static void ca_frame(void *st, int frame)
 {
     ClientArrays *s = st;
@@ -236,7 +250,15 @@ static void ca_frame(void *st, int frame)
 
         bench_bind_tex(0, s->pool.tex[s->pick[d]], 2);
 
-        if (d & 1)
+        if (s->toggle)
+        {
+            if (caTested(s, d))
+                glEnable(GL_ALPHA_TEST);
+            else
+                glDisable(GL_ALPHA_TEST);
+        }
+
+        if (caVbo(s, d))
         {
             // VBO-backed: offsets into the grid's buffers
             glBindBuffer(GL_ARRAY_BUFFER, s->g.vbo);
@@ -279,7 +301,7 @@ static int ca_verify(void *st, char *msg, size_t n)
     // from the last draws of the frame
     for (int d = CA_DRAWS - 1; d >= 0; d--)
     {
-        int kind = d & 1;
+        int kind = caVbo(s, d);
         const unsigned char *tc = s->pool.rgba[s->pick[d]];
 
         for (int q = 0; q < CA_QUADS_PER_DRAW; q++)
@@ -291,7 +313,19 @@ static int ca_verify(void *st, char *msg, size_t n)
 
             snprintf(what, sizeof what, "%s draw %d", kind ? "VBO" : "client-pointer", d);
 
-            if (vc[3] < 128 && !seen_dropped[kind])
+            if (vc[3] < 128 && !caTested(s, d))
+            {
+                // drawn with the test off: kept, its alpha the product
+                if (!seen_kept[kind] || !seen_dropped[kind])
+                {
+                    e[0] = bench_mul8(tc[0], vc[0]);
+                    e[1] = bench_mul8(tc[1], vc[1]);
+                    e[2] = bench_mul8(tc[2], vc[2]);
+                    e[3] = bench_mul8(tc[3], vc[3]);
+                    if (!check_px(&s->t, &s->g, tile, e, 2, what, msg, n)) return 0;
+                }
+            }
+            else if (vc[3] < 128 && !seen_dropped[kind])
             {
                 if (!check_px(&s->t, &s->g, tile, clear, 1, what, msg, n)) return 0;
                 seen_dropped[kind] = 1;
@@ -324,7 +358,7 @@ static void ca_teardown(void *st)
     free(s);
 }
 
-static const int RANGE = 1;
+static const int RANGE = 1, TOGGLE = 2;
 
 const BenchScenario bench_client_arrays_alpha_test = {
     "client_arrays_alpha_test",
@@ -336,6 +370,12 @@ const BenchScenario bench_client_arrays_range_elements = {
     "client_arrays_range_elements",
     "client_arrays_alpha_test drawn with glDrawRangeElements",
     ca_setup, ca_frame, ca_verify, ca_teardown, &RANGE, .needs_compat = 1
+};
+
+const BenchScenario bench_client_arrays_alpha_toggle = {
+    "client_arrays_alpha_toggle",
+    "client_arrays_alpha_test with the alpha test switched on and off every draw, as compat games do",
+    ca_setup, ca_frame, ca_verify, ca_teardown, &TOGGLE, .needs_compat = 1
 };
 
 /* =====================================================================

@@ -13,6 +13,7 @@
  * linearly in N, from an intercept of one clear and one store.
  */
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -306,4 +307,357 @@ const BenchScenario bench_gpu_image_fragment_2560 = {
     "4 full-screen draws a frame into a 2560x1600 target, each fragment a 5x5 mean through "
     "imageLoad, written to a second image through imageStore",
     image_setup, image_frame, image_verify, image_teardown, &kImageFragment, NULL,
+};
+
+/* =====================================================================
+ * fill_overdraw_2560*: 16 full-screen depth-tested quads at 2560x1600 into
+ * RGBA8 + D24S8, a 4-tap texture fragment shader, drawn back to front (each
+ * layer hides the one before) or front to back (the depth test rejects all
+ * but the first). Apple's hidden-surface removal shades only the visible
+ * layer of the back-to-front frame when the fragment function is opaque: no
+ * discard, no [[sample_mask]] output. Fill-bound; read gpu_ms. The 16
+ * layers are drawn FO_REPEAT times a frame, the depth cleared between, so
+ * the frame keeps the GPU busy long enough to time steadily.
+ * ===================================================================== */
+
+#define FO_LAYERS 16
+#define FO_REPEAT 8
+#define FO_W 2560
+#define FO_H 1600
+#define FO_TEX 256
+
+static const char *FO_VS =
+    "#version 460 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "uniform float z;\n"
+    "out vec2 v_uv;\n"
+    "void main() { v_uv = pos * 0.5 + 0.5; gl_Position = vec4(pos, z, 1.0); }\n";
+
+static const char *FO_FS =
+    "#version 460 core\n"
+    "uniform sampler2D t0;\n"
+    "uniform vec4 tint;\n"
+    "in vec2 v_uv;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "void main() {\n"
+    "    const float d = 1.0 / 256.0;\n"
+    "    vec4 c = texture(t0, v_uv) + texture(t0, v_uv + vec2(d, 0.0))\n"
+    "           + texture(t0, v_uv + vec2(0.0, d)) + texture(t0, v_uv + vec2(d, d));\n"
+    "    o = c * 0.25 * tint;\n"
+    "}\n";
+
+typedef struct {
+    int front_to_back;
+    GLuint fbo, color, depth, prog, tex, vao, vbo;
+    GLint z_loc, tint_loc;
+} FillOverdraw;
+
+// layer k sits at z = -0.9 + 0.1k (0 nearest), tinted from this table
+static void fo_tint(int k, float out[4])
+{
+    out[0] = (float)((k * 37) % 16) / 15.0f;
+    out[1] = (float)((k * 11 + 5) % 16) / 15.0f;
+    out[2] = (float)((k * 7 + 3) % 16) / 15.0f;
+    out[3] = 1.0f;
+}
+
+static void *fo_setup(const void *param)
+{
+    static const float quad[12] = { -1, -1,  1, -1,  1, 1,  -1, -1,  1, 1,  -1, 1 };
+    FillOverdraw *s = calloc(1, sizeof *s);
+    unsigned char *px = malloc((size_t)FO_TEX * FO_TEX * 4);
+    uint32_t r = 2560;
+    GLenum status;
+
+    s->front_to_back = param != NULL;
+
+    // white in rgb, noise in alpha: the shaded colour is the tint, while the
+    // four taps still read varied texels
+    for (int i = 0; i < FO_TEX * FO_TEX; i++)
+    {
+        px[i * 4 + 0] = px[i * 4 + 1] = px[i * 4 + 2] = 255;
+        px[i * 4 + 3] = (unsigned char)bench_randi(&r, 256);
+    }
+    glGenTextures(1, &s->tex);
+    glBindTexture(GL_TEXTURE_2D, s->tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, FO_TEX, FO_TEX, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    free(px);
+
+    glGenTextures(1, &s->color);
+    glBindTexture(GL_TEXTURE_2D, s->color);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, FO_W, FO_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenRenderbuffers(1, &s->depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, s->depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, FO_W, FO_H);
+    glGenFramebuffers(1, &s->fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, s->fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->color, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, s->depth);
+    status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE)
+    {
+        bench_fail("framebuffer %dx%d incomplete: 0x%x", FO_W, FO_H, status);
+        goto fail;
+    }
+
+    s->prog = bench_program(FO_VS, FO_FS, "fill_overdraw");
+    if (!s->prog) goto fail;
+    s->z_loc = glGetUniformLocation(s->prog, "z");
+    s->tint_loc = glGetUniformLocation(s->prog, "tint");
+    glUseProgram(s->prog);
+    glUniform1i(glGetUniformLocation(s->prog, "t0"), 0);
+
+    glGenVertexArrays(1, &s->vao);
+    glBindVertexArray(s->vao);
+    glGenBuffers(1, &s->vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    glEnableVertexAttribArray(0);
+    return s;
+fail:
+    free(s);
+    return NULL;
+}
+
+static void fo_frame(void *st, int frame)
+{
+    FillOverdraw *s = st;
+
+    (void)frame;
+    glBindFramebuffer(GL_FRAMEBUFFER, s->fbo);
+    glViewport(0, 0, FO_W, FO_H);
+    glClearColor(0, 0, 0, 1);
+    glClearDepth(1.0);
+    glDepthMask(GL_TRUE);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glUseProgram(s->prog);
+    glBindVertexArray(s->vao);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, s->tex);
+
+    for (int r = 0; r < FO_REPEAT; r++)
+    {
+        if (r > 0)
+            glClear(GL_DEPTH_BUFFER_BIT);
+
+        for (int i = 0; i < FO_LAYERS; i++)
+        {
+            int k = s->front_to_back ? i : FO_LAYERS - 1 - i;
+            float tint[4];
+
+            fo_tint(k, tint);
+            glUniform1f(s->z_loc, -0.9f + 0.1f * (float)k);
+            glUniform4fv(s->tint_loc, 1, tint);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        }
+    }
+    glDisable(GL_DEPTH_TEST);
+}
+
+static int fo_verify(void *st, char *msg, size_t n)
+{
+    FillOverdraw *s = st;
+    static const int at[3][2] = { { 7, 5 }, { FO_W / 2, FO_H / 2 }, { FO_W - 9, FO_H - 3 } };
+    unsigned char e[4], got[4];
+    float tint[4];
+    BenchTarget t = { s->fbo, s->color, 0, FO_W, FO_H };
+
+    glFinish();
+    fo_tint(0, tint);
+    for (int c = 0; c < 4; c++)
+        e[c] = (unsigned char)lroundf(tint[c] * 255.0f);
+    e[3] = 0;    // alpha is the noise average, not checked
+
+    for (int i = 0; i < 3; i++)
+    {
+        bench_read(&t, at[i][0], at[i][1], got);
+        got[3] = 0;
+        if (!bench_near(got, e, 2))
+        {
+            snprintf(msg, n, "pixel %d,%d is %d,%d,%d, expected the nearest layer's %d,%d,%d",
+                     at[i][0], at[i][1], got[0], got[1], got[2], e[0], e[1], e[2]);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void fo_teardown(void *st)
+{
+    free(st);
+}
+
+static const int FRONT_TO_BACK = 1;
+
+const BenchScenario bench_fill_overdraw_2560 = {
+    "fill_overdraw_2560",
+    "8 x 16 full-screen depth-tested 4-tap textured quads at 2560x1600 (RGBA8 + D24S8), back to front",
+    fo_setup, fo_frame, fo_verify, fo_teardown, NULL
+};
+
+const BenchScenario bench_fill_overdraw_2560_front_to_back = {
+    "fill_overdraw_2560_front_to_back",
+    "fill_overdraw_2560 drawn front to back: the depth test rejects all but the first layer",
+    fo_setup, fo_frame, fo_verify, fo_teardown, &FRONT_TO_BACK
+};
+
+/* =====================================================================
+ * alu_heavy_2560: one full-screen quad at 2560x1600 whose fragment shader
+ * is arithmetic: transcendental functions, a normalised light vector, pow,
+ * mix and smoothstep in a loop, as lighting and post-processing shaders are.
+ * Bound by the shader's ALU, so it shows what the compiler's math mode buys.
+ * Drawn AH_REPEAT times a frame, blended additively so hidden-surface removal
+ * shades every one. Read gpu_ms.
+ * ===================================================================== */
+
+#define AH_W 2560
+#define AH_H 1600
+#define AH_REPEAT 6
+
+static const char *AH_FS =
+    "#version 460 core\n"
+    "uniform float t;\n"
+    "in vec2 v_uv;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "void main() {\n"
+    "    vec3 n = normalize(vec3(v_uv * 2.0 - 1.0, 1.0));\n"
+    "    vec3 acc = vec3(0.0);\n"
+    "    for (int i = 0; i < 24; i++) {\n"
+    "        float fi = float(i);\n"
+    "        vec3 l = normalize(vec3(sin(t + fi * 0.7), cos(t * 0.5 + fi), 0.8));\n"
+    "        vec3 h = normalize(l + vec3(0.0, 0.0, 1.0));\n"
+    "        float d = max(dot(n, l), 0.0);\n"
+    "        float s = pow(max(dot(n, h), 0.0), 16.0 + fi);\n"
+    "        float a = exp(-fi * 0.1) * inversesqrt(1.0 + fi * fi * 0.01);\n"
+    "        acc += mix(vec3(d), vec3(s), smoothstep(0.0, 1.0, v_uv.x)) * a;\n"
+    "    }\n"
+    "    o = vec4(clamp(acc * 0.25, 0.0, 1.0), 1.0);\n"
+    "}\n";
+
+typedef struct {
+    GLuint fbo, color, prog, vao, vbo;
+    GLint t_loc;
+} AluHeavy;
+
+static void *ah_setup(const void *param)
+{
+    static const float quad[12] = { -1, -1,  1, -1,  1, 1,  -1, -1,  1, 1,  -1, 1 };
+    AluHeavy *s = calloc(1, sizeof *s);
+    GLenum status;
+
+    (void)param;
+    glGenTextures(1, &s->color);
+    glBindTexture(GL_TEXTURE_2D, s->color);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, AH_W, AH_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &s->fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, s->fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->color, 0);
+    status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE)
+    {
+        bench_fail("framebuffer %dx%d incomplete: 0x%x", AH_W, AH_H, status);
+        goto fail;
+    }
+
+    // FO_VS puts the quad at z, which stays 0 here
+    s->prog = bench_program(FO_VS, AH_FS, "alu_heavy");
+    if (!s->prog) goto fail;
+    s->t_loc = glGetUniformLocation(s->prog, "t");
+
+    glGenVertexArrays(1, &s->vao);
+    glBindVertexArray(s->vao);
+    glGenBuffers(1, &s->vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    glEnableVertexAttribArray(0);
+    return s;
+fail:
+    free(s);
+    return NULL;
+}
+
+static void ah_frame(void *st, int frame)
+{
+    AluHeavy *s = st;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, s->fbo);
+    glViewport(0, 0, AH_W, AH_H);
+    glUseProgram(s->prog);
+    glBindVertexArray(s->vao);
+    glUniform1f(s->t_loc, (float)(frame % 64) * 0.1f);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+    for (int r = 0; r < AH_REPEAT; r++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_BLEND);
+}
+
+// The shader's own sum, on the CPU, at one pixel; within a few steps of 255
+static int ah_verify(void *st, char *msg, size_t n)
+{
+    AluHeavy *s = st;
+    BenchTarget tg = { s->fbo, s->color, 0, AH_W, AH_H };
+    const int px = AH_W / 3, py = AH_H / 4;
+    float u = ((float)px + 0.5f) / AH_W, v = ((float)py + 0.5f) / AH_H, t = 0;
+    float nx = u * 2 - 1, ny = v * 2 - 1, nz = 1, len = sqrtf(nx * nx + ny * ny + nz * nz);
+    float acc = 0, sx = u <= 0 ? 0 : u >= 1 ? 1 : u * u * (3 - 2 * u);
+    unsigned char got[4];
+
+    nx /= len; ny /= len; nz /= len;
+
+    // one unblended draw at t = 0 over what the frames left
+    glUseProgram(s->prog);
+    glUniform1f(s->t_loc, 0.0f);
+    glBindFramebuffer(GL_FRAMEBUFFER, s->fbo);
+    glViewport(0, 0, AH_W, AH_H);
+    glBindVertexArray(s->vao);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFinish();
+
+    for (int i = 0; i < 24; i++)
+    {
+        float fi = (float)i;
+        float lx = sinf(t + fi * 0.7f), ly = cosf(t * 0.5f + fi), lz = 0.8f;
+        float ll = sqrtf(lx * lx + ly * ly + lz * lz);
+        float hx, hy, hz, hl, d, sp, a;
+
+        lx /= ll; ly /= ll; lz /= ll;
+        hx = lx; hy = ly; hz = lz + 1; hl = sqrtf(hx * hx + hy * hy + hz * hz);
+        hx /= hl; hy /= hl; hz /= hl;
+        d = fmaxf(nx * lx + ny * ly + nz * lz, 0);
+        sp = powf(fmaxf(nx * hx + ny * hy + nz * hz, 0), 16 + fi);
+        a = expf(-fi * 0.1f) / sqrtf(1 + fi * fi * 0.01f);
+        acc += (d + (sp - d) * sx) * a;
+    }
+    acc *= 0.25f;
+    acc = acc < 0 ? 0 : acc > 1 ? 1 : acc;
+
+    bench_read(&tg, px, py, got);
+    unsigned char e[4] = { (unsigned char)lroundf(acc * 255), (unsigned char)lroundf(acc * 255),
+                           (unsigned char)lroundf(acc * 255), 255 };
+    if (!bench_near(got, e, 3))
+    {
+        snprintf(msg, n, "pixel %d,%d is %d,%d,%d, expected about %d", px, py, got[0], got[1], got[2], e[0]);
+        return 0;
+    }
+    return 1;
+}
+
+static void ah_teardown(void *st)
+{
+    free(st);
+}
+
+const BenchScenario bench_alu_heavy_2560 = {
+    "alu_heavy_2560",
+    "6 additive full-screen quads at 2560x1600, a lighting-style fragment shader of 24 loops of sin/cos/pow/exp",
+    ah_setup, ah_frame, ah_verify, ah_teardown, NULL
 };

@@ -447,6 +447,10 @@ GPU_TEST(sync, a_fence_goes_off_only_after_the_work_before_it)
     mgl_target_bind(&t);
     glBindVertexArray(vao);
     glUseProgram(p);
+    // blended, so hidden-surface removal cannot drop all but the top layer
+    // and n draws cost n times the GPU time
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glFinish();
 
@@ -463,7 +467,10 @@ GPU_TEST(sync, a_fence_goes_off_only_after_the_work_before_it)
         n *= 2;
     }
     if (g < 10.0)
+    {
+        glDisable(GL_BLEND);
         SKIP("the work takes too little GPU time to measure");
+    }
 
     // the same work, a fence and no flush
     for (int attempt = 0; attempt < 3 && !ok; attempt++)
@@ -492,6 +499,7 @@ GPU_TEST(sync, a_fence_goes_off_only_after_the_work_before_it)
             printf("    note: try %d of 3: the fence went off %.1f ms after it was made, and glFinish then "
                    "waited %.1f ms\n", attempt + 1, signalled, f);
     }
+    glDisable(GL_BLEND);
 
     CHECK_MSG(w == GL_ALREADY_SIGNALED || w == GL_CONDITION_SATISFIED, "the fence did not go off: 0x%x", w);
     if (w == GL_ALREADY_SIGNALED || w == GL_CONDITION_SATISFIED)

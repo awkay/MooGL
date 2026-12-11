@@ -147,6 +147,15 @@ void mglDisable(GLMContext ctx, GLenum cap)
     if (!changed)
         return;
 
+    // the alpha test picks the fragment function's coverage variant
+    // (drawNeedsCoverage), and the pipeline memo has the pipeline with the
+    // other one (swapCoverage); the shader is sent the test at every draw
+    if (cap == GL_ALPHA_TEST)
+    {
+        ctx->state.dirty_bits |= DIRTY_COVERAGE;
+        return;
+    }
+
     ctx->state.dirty_bits |= capInPipeline(cap) ? DIRTY_STATE | DIRTY_RENDER_STATE | DIRTY_ALPHA_STATE
                                                 : DIRTY_RENDER_STATE;
 
@@ -214,6 +223,15 @@ void mglEnable(GLMContext ctx, GLenum cap)
 
     if (!changed)
         return;
+
+    // the alpha test picks the fragment function's coverage variant
+    // (drawNeedsCoverage), and the pipeline memo has the pipeline with the
+    // other one (swapCoverage); the shader is sent the test at every draw
+    if (cap == GL_ALPHA_TEST)
+    {
+        ctx->state.dirty_bits |= DIRTY_COVERAGE;
+        return;
+    }
 
     ctx->state.dirty_bits |= capInPipeline(cap) ? DIRTY_STATE | DIRTY_RENDER_STATE | DIRTY_ALPHA_STATE
                                                 : DIRTY_RENDER_STATE;

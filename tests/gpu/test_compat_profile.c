@@ -11,6 +11,7 @@
  */
 
 #include <math.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2742,6 +2743,63 @@ GPU_TEST(compat_profile, wide_lines_take_no_name)
         }
     }
 
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    closeCompat(c, &t);
+}
+
+// Wide lines draw through a twin of the program with a generated geometry
+// stage (wide_lines.c). Its fragment stage takes the alpha test's coverage
+// variant like any other (drawNeedsCoverage in MGLRenderer.m): switched on
+// between two wide lines of one program it discards the second, and switched
+// off again it keeps the third. Both orders; the fresh context's first wide
+// line is the one that needs the variant.
+GPU_TEST(compat_profile, alpha_test_switched_between_wide_lines)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    static const float rows[3] = { -0.5f, 0.0f, 0.5f };    // pixel rows 8, 16, 24
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glAlphaFunc(GL_GREATER, 0.5f);
+    glLineWidth(5.0f);
+
+    for (int order = 1; order >= 0; order--)
+    {
+        unsigned char got[3][4];
+
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        for (int i = 0; i < 3; i++)
+        {
+            // order 0: off, on, off; order 1: on, off, on
+            if ((i == 1) != (order == 1))
+                glEnable(GL_ALPHA_TEST);
+            else
+                glDisable(GL_ALPHA_TEST);
+
+            glBegin(GL_LINES);
+            glColor4f(1, 0, 0, 0.25f);
+            glVertex2f(-1, rows[i]);
+            glVertex2f(1, rows[i]);
+            glEnd();
+        }
+
+        for (int i = 0; i < 3; i++)
+        {
+            bool tested = (i == 1) != (order == 1);
+
+            pixel(&t, W / 2, 8 + 8 * i, got[i]);
+            CHECK_MSG(tested ? IS(got[i], 0, 0, 0) : IS(got[i], 255, 0, 0),
+                      "order %d line %d (test %s): %d %d %d", order, i, tested ? "on" : "off",
+                      got[i][0], got[i][1], got[i][2]);
+        }
+    }
+
+    glDisable(GL_ALPHA_TEST);
+    glLineWidth(1.0f);
     CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
     closeCompat(c, &t);
 }
