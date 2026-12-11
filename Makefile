@@ -451,7 +451,10 @@ ifneq ($(SDK_ROOT),)
 TEST_CFLAGS += -isysroot $(SDK_ROOT)
 endif
 
-$(test_build_dir)/%.o: $(test_dir)/%.c
+# Order-only on the generated files: test, bench and probe sources include
+# glm_context.h, which includes the generated glm_dispatch.h. Without it a
+# parallel build from a clean tree compiled them before generation ran.
+$(test_build_dir)/%.o: $(test_dir)/%.c | $(generated)
 	@mkdir -p $(dir $@)
 	$(CC) -MMD $(TEST_CFLAGS) -c $< -o $@
 
@@ -501,7 +504,7 @@ glfw_static := $(glfw_dir)/build/src/libglfw3.a
 GEARS_LIBS := $(glfw_static) -L$(build_dir) -lmoogl -Wl,-rpath,@executable_path -Wl,-rpath,$(CURDIR)/$(build_dir) \
   -framework Cocoa -framework Foundation -framework Metal -framework QuartzCore -framework IOKit
 
-$(gears_build_dir)/%.o: $(gears_dir)/%.c
+$(gears_build_dir)/%.o: $(gears_dir)/%.c | $(generated)
 	@mkdir -p $(dir $@)
 	$(CC) -MMD $(GEARS_CFLAGS) -c $< -o $@
 
@@ -625,7 +628,7 @@ gears-test: gears
 probe_srcs := $(wildcard $(test_dir)/probes/*.c)
 probe_exes := $(patsubst $(test_dir)/probes/%.c,$(build_dir)/%,$(probe_srcs))
 
-$(build_dir)/%: $(test_dir)/probes/%.c $(mgl_lib)
+$(build_dir)/%: $(test_dir)/probes/%.c $(mgl_lib) | $(generated)
 	$(CC) $(CFLAGS) -o $@ $< -L$(build_dir) -lmoogl -Wl,-rpath,$(abspath $(build_dir))
 
 # Roadmap finish criteria you can run. A phase is done when its gates are clear.

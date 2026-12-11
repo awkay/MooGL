@@ -1076,6 +1076,54 @@ GPU_TEST(atomics, a_read_after_atomics_on_a_failed_buffer_does_not_hang)
     checkAtomicsOnAFailedBuffer(0);
 }
 
+/* Under the switch's code 4 the buffer is reported ignored but really runs.
+   A barrier after atomics signals and waits in that same buffer
+   (orderAfterAtomics); the signal is left out as an ignored buffer's are, so
+   the wait must be too, or the buffer waits on itself until the system kills
+   it after 5 s. A real ignored buffer never runs, so never waits. */
+GPU_TEST(atomics, a_barrier_after_atomics_on_an_ignored_buffer_does_not_wait_on_itself)
+{
+    char log[2048] = "";
+    GLuint add = mgl_build_compute_program(ATOMIC_ADD_CS, log, sizeof log);
+    GLuint tex = 0, before = 0, after = 0;
+    struct timespec t0, t1;
+
+    CHECK_MSG(add != 0, "program: %s", log);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, 8, 8);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindImageTexture(0, tex, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+    glUseProgram(add);
+    glUniform1ui(glGetUniformLocation(add, "n"), 1u);
+    glDispatchCompute(1, 1, 1);
+    glFinish();
+
+    MGLget(NULL, MGL_STAT_ATOMIC_ORDERINGS, &before);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETION_CODE, 4);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETIONS, 1);
+    glDispatchCompute(1, 1, 1);
+    glUseProgram(0);
+    glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+    glFlush();
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETIONS, 0);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETION_CODE, 0);
+    glFinish();
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    MGLget(NULL, MGL_STAT_ATOMIC_ORDERINGS, &after);
+
+    double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+
+    CHECK_MSG(after - before == 1, "%u orderings at the barrier, want 1 (the shape is gone)", after - before);
+    CHECK_MSG(secs < 1.0, "the ignored buffer took %.2f s: it waited on its own signal", secs);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(add);
+}
+
 /* Guard: a pack-buffer read of an R32UI attachment drawn by a program with no
    atomics -- an object-id picking buffer -- must not wait for the GPU. It
    failed against a CPU wait keyed on the R32 formats; with the ordering on

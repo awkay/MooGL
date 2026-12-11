@@ -17322,7 +17322,8 @@ static void allowFormatViews(GLMContext glm_ctx, Texture *tex, MTLPixelFormat at
 
     if (_atomicsUnsignalled)
         [self signalAtomics];
-    [cb encodeWaitForEvent: _atomicEvent value: _atomicValue];
+    if (![self liveBufferIgnoredByTest])
+        [cb encodeWaitForEvent: _atomicEvent value: _atomicValue];
     _atomicsOrderedEpoch = ctx->gpu_epoch;
 
     // a draw or dispatch being set up has its atomics after this wait
@@ -23891,12 +23892,19 @@ static void mglCaptureAtExit(void)
 // signalled after all is never lowered.
 - (void) signal: (id<MTLSharedEvent>) e value: (uint64_t) v
 {
-    // MGL_TEST_FAIL_COMPLETION_CODE 4: the buffer is to be reported ignored,
-    // so its signals are left out, as Metal never runs an ignored buffer
-    if (!(__builtin_expect(ctx->test_fail_completions > 0, 0) &&
-          ctx->test_fail_code == MTLCommandBufferErrorAccessRevoked))
+    if (![self liveBufferIgnoredByTest])
         [[self idleCommandBuffer] encodeSignalEvent: e value: v];
     [self promise: e value: v];
+}
+
+// MGL_TEST_FAIL_COMPLETION_CODE 4: the live buffer is to be reported ignored.
+// Metal never runs an ignored buffer, but this one does run, so what it would
+// not do is left out: its signals (signal:value:), and its waits for events
+// (orderAfterAtomics), which could wait for a signal of its own left out.
+- (bool) liveBufferIgnoredByTest
+{
+    return __builtin_expect(ctx->test_fail_completions > 0, 0) &&
+           ctx->test_fail_code == MTLCommandBufferErrorAccessRevoked;
 }
 
 - (void)resetMetalState
