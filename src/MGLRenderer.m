@@ -467,6 +467,18 @@ static bool bufferShadowable(Program *p)
 #define MGL_GS_INDEX_LISTS_KEPT 32
 #define MGL_GS_INDEX_BYTES_KEPT ((NSUInteger)64 << 20)
 
+// A signal in a command buffer that failed never comes, and whatever waits for
+// it would wait for good: glClientWaitSync on the CPU, or a later command
+// buffer on the GPU (glWaitSync, the next frame's wait for the last one to be
+// shown, the present queue's wait for the frame), which the system kills after
+// 5 s as one more GPU error. So the value is raised from the CPU. The events
+// are only ever raised (values go up), so a signal that did come is kept.
+static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
+{
+    if (e.signaledValue < v)
+        e.signaledValue = v;
+}
+
 // the buffer slot senders run for every slot a binder looks at, so they are
 // called directly rather than through objc_msgSend
 @interface MGLRenderer ()
@@ -532,8 +544,23 @@ static bool bufferShadowable(Program *p)
 
     // AGX GPU Error Tracking - Prevent command queue from entering error state
     NSUInteger _consecutiveGPUErrors;
-    NSTimeInterval _lastGPUErrorTime;
-    BOOL _gpuErrorRecoveryMode;
+    // command buffers that came back failed since the last one that did not
+    uint32_t _lostCommandBuffers;
+    // Set by a completion handler when Metal reports a command buffer ignored
+    // (MTLCommandBufferErrorAccessRevoked): the queue that buffer was on. The
+    // GL thread replaces the queue before its next command buffer (workQueue),
+    // if it is still the current one; a handler of a queue already replaced
+    // changes nothing.
+    void *_ignoredQueue;
+    // Held by the present thread from making its command buffer to committing
+    // it, and by replaceCommandQueue for the swap (see there)
+    os_unfair_lock _queueLock;
+    NSUInteger _queueDepth;
+    // The event values the live command buffer is to signal, as (event,
+    // value) pairs (signal:value:). If the buffer fails they are raised from
+    // the CPU, since a signal in a lost buffer never comes; if it is dropped
+    // uncommitted they are sent again on a buffer of their own.
+    NSMutableArray<NSArray *> *_promises;
 
     // PROACTIVE TEXTURE STORAGE - Essential textures created during initialization
     NSMutableArray *_proactiveTextures;
@@ -600,7 +627,7 @@ static bool bufferShadowable(Program *p)
     id<MTLCommandBuffer> _lastCommitted;  // the last of MGL's main command buffers committed, for glFinish
     bool _frontDrawn;                     // FRONT of a double-buffered window was written since it was last shown
     bool _frontQueued;                    // FRONT's image went to the present queue, which hands it back
-    id<MTLEvent> _shownEvent;             // signalled once a vsync swap has copied its frame to the drawable
+    id<MTLSharedEvent> _shownEvent;       // signalled once a vsync swap has copied its frame to the drawable
     uint64_t _shownValue;
     // the default framebuffer's draw buffer the last window pass was made for
     GLenum _passDefaultDrawBuffer;
@@ -3972,12 +3999,6 @@ static bool levelFitsMetal(id<MTLTexture> texture, const Texture *tex, NSUIntege
         return nil;
     }
 
-    // Check if we're in a recovery state that would make texture creation futile
-    if ([self shouldSkipGPUOperations]) {
-        MGL_NSINFO(@"MGL AGX: GPU operations temporarily suspended during recovery");
-        return nil;
-    }
-
     NSUInteger width, height, depth;
 
     MTLTextureDescriptor *tex_desc;
@@ -4726,7 +4747,7 @@ static bool levelFitsMetal(id<MTLTexture> texture, const Texture *tex, NSUIntege
                             MGL_NSINFO(@"MGL EMERGENCY: Creating dedicated command buffer for texture blit");
 
                             // Create a separate command buffer just for this emergency blit
-                            id<MTLCommandBuffer> emergencyCommandBuffer = [_commandQueue commandBuffer];
+                            id<MTLCommandBuffer> emergencyCommandBuffer = [[self workQueue] commandBuffer];
                             if (emergencyCommandBuffer) {
                                 id<MTLBlitCommandEncoder> blitEncoder = [emergencyCommandBuffer blitCommandEncoder];
                                 mglLabel(blitEncoder, @"MGL emergency texture fill");
@@ -4744,7 +4765,7 @@ static bool levelFitsMetal(id<MTLTexture> texture, const Texture *tex, NSUIntege
 
                                     // Commit and wait for the dedicated emergency command buffer
                                     ctx->stats.commits++;
-                                    [self commitTimed: emergencyCommandBuffer];
+                                    [self commitSide: emergencyCommandBuffer];
                                     _lastCommitted = emergencyCommandBuffer;
                                     if (emergencyCommandBuffer.status < MTLCommandBufferStatusCompleted)
                                         ctx->stats.gpu_waits++;
@@ -5779,7 +5800,7 @@ static bool textureReadyForCast(id<MTLTexture> t, MTLPixelFormat atomic)
     // run at once in a command buffer of their own.
     [self flushCommandBuffer: true];
 
-    id<MTLCommandBuffer> cmd = [_commandQueue commandBuffer];
+    id<MTLCommandBuffer> cmd = [[self workQueue] commandBuffer];
     id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
     mglLabel(blit, @"MGL texture remake");
 
@@ -5812,7 +5833,7 @@ static bool textureReadyForCast(id<MTLTexture> t, MTLPixelFormat atomic)
 
     [blit endEncoding];
     ctx->stats.commits++;
-    [self commitTimed: cmd];
+    [self commitSide: cmd];
     _lastCommitted = cmd;
     if (cmd.status < MTLCommandBufferStatusCompleted)
         ctx->stats.gpu_waits++;
@@ -6518,7 +6539,7 @@ static bool mtlFormatIsStencil(MTLPixelFormat f)
     bool is1D = t.textureType == MTLTextureType1D || t.textureType == MTLTextureType1DArray;
     bool cube = t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray;
     NSUInteger slices = t.arrayLength * (cube ? 6 : 1);
-    id<MTLCommandBuffer> cb = [_commandQueue commandBuffer];
+    id<MTLCommandBuffer> cb = [[self workQueue] commandBuffer];
 
     if ((t.usage & MTLTextureUsageRenderTarget) && !is1D)
     {
@@ -6576,6 +6597,16 @@ static bool mtlFormatIsStencil(MTLPixelFormat f)
         NSUInteger row_bytes = ((t.width + bw - 1) / bw) * d->bytes_per_block;
         id<MTLBuffer> zeros = [_device newBufferWithLength: MAX(band_bytes, row_bytes)
                                                    options: MTLResourceStorageModePrivate];
+
+        // the zeros are a courtesy: GL leaves storage without data undefined,
+        // and a nil source would take the blit, and the process, down with it
+        if (zeros == nil)
+        {
+            MGL_NSERR(@"MGL: no buffer to zero a new %lux%lu texture with; it is left as Metal made it",
+                      (unsigned long)t.width, (unsigned long)t.height);
+            return;
+        }
+
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         mglLabel(blit, @"MGL zero fill");
 
@@ -6611,7 +6642,7 @@ static bool mtlFormatIsStencil(MTLPixelFormat f)
         return;
 
     ctx->stats.commits++;
-    [self commitTimed: cb];
+    [self commitSide: cb];
     _lastCommitted = cb;
 }
 
@@ -7722,7 +7753,7 @@ static void splitDepthStencilRow(const uint8_t *in, NSUInteger bpp, bool to_floa
             splitDepthStencilRow(s8 + (z * height + y) * srcBytesPerRow, bpp, to_float,
                                  dp + (z * height + y) * d_row, sp + (z * height + y) * s_row, width);
 
-    id<MTLCommandBuffer> cmd = [_commandQueue commandBuffer];
+    id<MTLCommandBuffer> cmd = [[self workQueue] commandBuffer];
     id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
     mglLabel(blit, @"MGL upload");
 
@@ -7740,7 +7771,7 @@ static void splitDepthStencilRow(const uint8_t *in, NSUInteger bpp, bool to_floa
     [blit endEncoding];
 
     ctx->stats.commits++;
-    [self commitTimed: cmd];
+    [self commitSide: cmd];
     _lastCommitted = cmd;
     if (cmd.status < MTLCommandBufferStatusCompleted)
         ctx->stats.gpu_waits++;
@@ -7961,17 +7992,20 @@ static const char *uploadMSL =
 // Later work on this queue runs after it, so nothing waits for it here
 - (void) commitUpload: (id<MTLCommandBuffer>) cmd
 {
+    // counted with every other lost command buffer, and told once per run
     [cmd addCompletedHandler: ^(id<MTLCommandBuffer> done) {
-        if (done.error)
-            MGL_NSERR(@"MGL Error: texture upload failed: %@", done.error);
+        [self noteCompletion: done.error queue: done.commandQueue];
         [self addGPUTimeOf: done owed: true];
     }];
     ctx->stats.commits++;
+    // its handler above adds its GPU time, so it is not committed through
+    // commitSide:, which would add a second
+    [self noteCommitQueue: cmd];
     [cmd commit];
     if (cmd)
         [self oweGPUTime];
     _lastCommitted = cmd;
-    noteUpload(_commandQueue, cmd);
+    noteUpload(cmd.commandQueue, cmd);
 }
 
 - (bool) uploadBytes:(const void *)src
@@ -8025,8 +8059,8 @@ static const char *uploadMSL =
     NSUInteger dstBytesPerImage = dstBytesPerRow * rows;
     NSUInteger totalBytes = dstBytesPerImage * depth;
 
-    id<MTLCommandBuffer> cmd = _batchingUploads ? (_uploadBatch ?: (_uploadBatch = [_commandQueue commandBuffer]))
-                                                : [_commandQueue commandBuffer];
+    id<MTLCommandBuffer> cmd = _batchingUploads ? (_uploadBatch ?: (_uploadBatch = [[self workQueue] commandBuffer]))
+                                                : [[self workQueue] commandBuffer];
     if (cmd == nil)
     {
         MGL_NSERR(@"MGL Error: no command buffer for texture upload");
@@ -9408,13 +9442,6 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
     // I can't remember why this is here...
     @autoreleasepool {
 
-    // AGX ERROR THROTTLING: Check if we should skip render encoder creation
-    // BUT allow limited render encoder creation for essential functionality
-    if ([self shouldSkipGPUOperations]) {
-        MGL_NSINFO(@"MGL AGX: Render encoder creation requested during GPU recovery - attempting essential creation");
-        // Continue with essential render encoder creation even during recovery
-    }
-
     // CRITICAL SAFETY: Check command buffer before creating render encoder
     if (!_currentCommandBuffer) {
         MGL_NSERR(@"MGL ERROR: Cannot create render encoder - no command buffer available");
@@ -10081,7 +10108,7 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
         // ending them can copy image shadows back, which asks for this
         // buffer and may already have made the fresh one
         if (_currentCommandBuffer == nil || _currentCommandBuffer.status >= MTLCommandBufferStatusCommitted)
-            _currentCommandBuffer = [_commandQueue commandBuffer];
+            _currentCommandBuffer = [[self workQueue] commandBuffer];
     }
 
     // every encoder, event, fence and scratch tie on the live buffer comes
@@ -10628,37 +10655,6 @@ static char clearColorKind(MTLPixelFormat f)
             }
         }
 
-        // CRITICAL FIX: Validate _commandQueue before dereferencing to prevent NULL pointer crashes
-        if (!_commandQueue) {
-            MGL_NSINFO(@"MGL AGX CRITICAL: _commandQueue is NULL - cannot create command buffer");
-            [self recordGPUError];
-            return false;
-        }
-
-        // Additional validation: Ensure _commandQueue is a valid Metal object
-        @try {
-            // Test if _commandQueue is valid by checking its class
-            Class queueClass = [_commandQueue class];
-            if (!queueClass) {
-                MGL_NSINFO(@"MGL AGX CRITICAL: _commandQueue is invalid (no class) - recreating");
-                _commandQueue = [_device newCommandQueue];
-                if (!_commandQueue) {
-                    MGL_NSINFO(@"MGL AGX CRITICAL: Failed to recreate command queue");
-                    [self recordGPUError];
-                    return false;
-                }
-            }
-        } @catch (NSException *exception) {
-            MGL_NSINFO(@"MGL AGX CRITICAL: _commandQueue validation exception: %@ - recreating", exception);
-            [self recordGPUError];
-            _commandQueue = [_device newCommandQueue];
-            if (!_commandQueue) {
-                MGL_NSINFO(@"MGL AGX CRITICAL: Failed to recreate command queue after exception");
-                [self recordGPUError];
-                return false;
-            }
-        }
-
         // Anything recorded on the outgoing buffer is lost unless it is
         // committed first. This is where compute dispatches used to disappear:
         // the dispatch set DIRTY_ALL, the next processGLState asked for a fresh
@@ -10674,7 +10670,7 @@ static char clearColorKind(MTLPixelFormat f)
             [self commitCurrentCommandBuffer];
         }
 
-        _currentCommandBuffer = [_commandQueue commandBuffer];
+        _currentCommandBuffer = [[self workQueue] commandBuffer];
         if (!_currentCommandBuffer) {
             MGL_NSINFO(@"MGL AGX ERROR: Failed to create Metal command buffer - command queue may be in error state");
             [self recordGPUError];
@@ -10727,17 +10723,32 @@ static char clearColorKind(MTLPixelFormat f)
         return false;
     }
 
-    // fences recorded on a command buffer that was dropped still go off, after
-    // everything already on the queue
-    if (_pendingSignalValue && _currentEvent)
+    // Every value a command buffer dropped uncommitted was to signal (its
+    // promises, and the fence recorded on it) still goes off, after
+    // everything already on the queue, and is raised if that buffer fails too.
+    // Anything left in _promises here belongs to a buffer that was dropped: a
+    // commit takes them.
+    if ((_pendingSignalValue && _currentEvent) || _promises.count)
     {
-        id<MTLCommandBuffer> s = [_commandQueue commandBuffer];
+        id<MTLCommandBuffer> s = [[self workQueue] commandBuffer];
 
-        [s encodeSignalEvent: _currentEvent value: _pendingSignalValue];
-        ctx->stats.commits++;
-        [self commitTimed: s];
-        _lastCommitted = s;
+        if (_pendingSignalValue && _currentEvent)
+            [self promise: _currentEvent value: _pendingSignalValue];
         _pendingSignalValue = 0;
+
+        NSArray<NSArray *> *promises = _promises;
+
+        _promises = nil;
+        for (NSArray *p in promises)
+            [s encodeSignalEvent: p[0] value: [p[1] unsignedLongLongValue]];
+        [s addCompletedHandler: ^(id<MTLCommandBuffer> done) {
+            if (done.error)
+                for (NSArray *p in promises)
+                    raiseLostSignal(p[0], [p[1] unsignedLongLongValue]);
+        }];
+        ctx->stats.commits++;
+        [self commitSide: s];
+        _lastCommitted = s;
     }
 
     _currentEvent = NULL;
@@ -11082,7 +11093,7 @@ static int blitIntegerKind(MTLPixelFormat f)
         if (tex && ms)
         {
             // nothing can write a multisampled texture's bytes but a pass
-            id<MTLCommandBuffer> cb = [_commandQueue commandBuffer];
+            id<MTLCommandBuffer> cb = [[self workQueue] commandBuffer];
             MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
 
             pass.colorAttachments[0].texture = tex;
@@ -11092,14 +11103,14 @@ static int blitIntegerKind(MTLPixelFormat f)
             if (mtl_type == MTLTextureType2DMultisampleArray)
                 pass.renderTargetArrayLength = 1;
             [[cb renderCommandEncoderWithDescriptor: pass] endEncoding];
-            [self commitTimed: cb];
+            [self commitSide: cb];
             _lastCommitted = cb;
         }
         else if (tex && depth)
         {
             NSUInteger slices = mtl_type == MTLTextureTypeCube || mtl_type == MTLTextureTypeCubeArray ? 6 : 1;
             id<MTLBuffer> zero = [_device newBufferWithLength: 4 options: MTLResourceStorageModeShared];
-            id<MTLCommandBuffer> cb = [_commandQueue commandBuffer];
+            id<MTLCommandBuffer> cb = [[self workQueue] commandBuffer];
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
             mglLabel(blit, @"MGL zero fill");
 
@@ -11109,7 +11120,7 @@ static int blitIntegerKind(MTLPixelFormat f)
                           sourceSize: MTLSizeMake(1, 1, 1) toTexture: tex destinationSlice: f
                     destinationLevel: 0 destinationOrigin: MTLOriginMake(0, 0, 0)];
             [blit endEncoding];
-            [self commitTimed: cb];
+            [self commitSide: cb];
         }
         else if (tex)
         {
@@ -15034,7 +15045,6 @@ static MTLTextureType sparseTextureType(GLenum target)
 {
     [self endComputeEncoding];
     [self endRenderEncoding];
-
     return [self liveCommandBuffer];
 }
 
@@ -15963,7 +15973,7 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
         // Re-initialize basic Metal objects
         if (_device && _commandQueue) {
             MGL_NSERR(@"MGL CRITICAL: Re-creating Metal command buffer");
-            _currentCommandBuffer = [_commandQueue commandBuffer];
+            _currentCommandBuffer = [[self workQueue] commandBuffer];
 
             if (!_currentCommandBuffer) {
                 MGL_NSERR(@"MGL CRITICAL: Failed to create new command buffer during recovery");
@@ -16397,9 +16407,8 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
             // end encoding on current render encoder
             [self endRenderEncoding];
 
-            // Use GPU throttling to prevent crashes when creating new render encoder
             if (![self validateMetalObjects]) {
-                MGL_NSERR(@"MGL WARNING: GPU throttling active - deferring render encoder creation");
+                MGL_NSERR(@"MGL WARNING: no Metal device or queue - deferring render encoder creation");
                 ctx->state.dirty_bits &= ~DIRTY_STATE;
                 return true;
             }
@@ -17630,9 +17639,8 @@ void mtlDispatchComputeIndirect(GLMContext glm_ctx, GLintptr indirect)
         return;
     }
 
-    // GPU ERROR THROTTLING: Check for excessive recent failures
     if (![self validateMetalObjects]) {
-        MGL_NSERR(@"MGL WARNING: GPU throttling active - skipping command buffer commit");
+        MGL_NSERR(@"MGL WARNING: no Metal device or queue - skipping command buffer commit");
         [self cleanupCommandBufferWaiting: finish];
         return;
     }
@@ -17671,48 +17679,14 @@ void mtlDispatchComputeIndirect(GLMContext glm_ctx, GLintptr indirect)
             return;
         }
 
-        // CRITICAL FIX: Safe error checking after commit with proper exception handling
-        @try {
-        NSError* commitError = nil;
-        @try {
-            commitError = _currentCommandBuffer.error;
-        } @catch (NSException *e) {
-            MGL_NSERR(@"MGL WARNING: Exception accessing command buffer error: %@", e);
-            [self recordGPUError];
-            [self cleanupCommandBufferWaiting: finish];
-            return;
-        }
+    // A buffer Metal ignores can carry its error already. The queue is
+    // replaced before the next command buffer, as when the completion handler
+    // reports it (workQueue); nothing waits here.
+    NSError *commitError = _currentCommandBuffer.error;
 
-        if (commitError) {
-            MGL_NSERR(@"MGL ERROR: Command buffer failed after commit: %@", commitError);
-
-            // CRITICAL FIX: Record error before any cleanup operations
-            [self recordGPUError];
-
-            // Intelligent error recovery based on error type
-            if (([commitError.domain containsString:@"IOGPUCommandQueueErrorDomain"] ||
-                 [commitError.domain containsString:@"MTLCommandBufferErrorDomain"]) && commitError.code == 4) {
-
-                MGL_NSERR(@"MGL CRITICAL: GPU ignoring submissions due to excessive errors (%@) - implementing AGX recovery", commitError.domain);
-
-                // CRITICAL: AGX driver requires complete command queue recreation
-                [NSThread sleepForTimeInterval:1.0];  // Longer pause for AGX driver
-
-                // Force complete Metal state reset to clear the error condition
-                [self resetMetalState];
-
-                // Create fresh command buffer after AGX recovery
-                [self newCommandBuffer];
-
-                MGL_NSINFO(@"MGL RECOVERY: AGX driver error state cleared, continuing operations");
-            } else {
-                // Record other GPU errors for throttling (already done above)
-            }
-        }
-        } @catch (NSException *exception) {
-            MGL_NSERR(@"MGL ERROR: Error checking command buffer status: %@", exception);
-            [self recordGPUError];
-        }
+    if (commitError && [commitError.domain isEqualToString: MTLCommandBufferErrorDomain] &&
+        commitError.code == MTLCommandBufferErrorAccessRevoked)
+        __atomic_store_n(&_ignoredQueue, (__bridge void *)_currentCommandBuffer.commandQueue, __ATOMIC_RELEASE);
 
     // glFinish means the GPU is done, not merely that the work was handed over.
     // This argument used to be ignored entirely, so a compute dispatch was still
@@ -18837,7 +18811,7 @@ static MTLFXSpatialScalerColorProcessingMode scalerModeFor(MTLPixelFormat f)
     uint64_t value = ++_presentValue;
 
     // a dispatch just before the swap leaves its compute encoder open
-    [[self idleCommandBuffer] encodeSignalEvent: _presentEvent value: value];
+    [self signal: _presentEvent value: value];
     [self commitCommandBufferWithAGXRecovery: _currentCommandBuffer];
     ctx->stats.frames_presented++;
 
@@ -18889,9 +18863,8 @@ static const char *presentMSL =
 
         @autoreleasepool {
             id<CAMetalDrawable> d = [_layer nextDrawable];
-            id<MTLCommandBuffer> cb = d ? [_commandQueue commandBuffer] : nil;
 
-            if (cb && _presentPipeline == nil)
+            if (d && _presentPipeline == nil)
             {
                 id<MTLLibrary> lib = [_device newLibraryWithSource: @(presentMSL) options: nil error: nil];
                 MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
@@ -18902,8 +18875,19 @@ static const char *presentMSL =
                 _presentPipeline = [_device newRenderPipelineStateWithDescriptor: pd error: nil];
             }
 
-            if (cb == nil || _presentPipeline == nil)
+            // from making the buffer to its commit, under _queueLock: a
+            // queue replacement (replaceCommandQueue) swaps the queue under it
+            // and drains the old one after, so this frame goes to the old
+            // queue ahead of that drain, or to the new one
+            os_unfair_lock_lock(&_queueLock);
+
+            // never workQueue, which replaces the queue: that is for the GL
+            // thread only
+            id<MTLCommandBuffer> cb = d && _presentPipeline ? [_commandQueue commandBuffer] : nil;
+
+            if (cb == nil)
             {
+                os_unfair_lock_unlock(&_queueLock);
                 os_unfair_lock_lock(&_presentLock);
                 addSpare(pool, t);
                 os_unfair_lock_unlock(&_presentLock);
@@ -18937,6 +18921,7 @@ static const char *presentMSL =
             }];
             [cb commit];
             [self oweGPUTime];
+            os_unfair_lock_unlock(&_queueLock);
         }
     }
 }
@@ -19028,7 +19013,7 @@ static const char *presentMSL =
         // CRITICAL FIX: Enhanced command buffer validation for AGX compatibility
         if (!_currentCommandBuffer) {
             MGL_NSINFO(@"MGL AGX: Command buffer is NULL in mtlSwapBuffers, creating new buffer");
-            _currentCommandBuffer = [_commandQueue commandBuffer];
+            _currentCommandBuffer = [[self workQueue] commandBuffer];
             if (!_currentCommandBuffer) {
                 MGL_NSINFO(@"MGL AGX ERROR: Failed to create command buffer in mtlSwapBuffers");
                 return;
@@ -19106,8 +19091,8 @@ static const char *presentMSL =
                 // the screen, as when both were drawn into one texture: a
                 // GPU-bound frame overlapping the copy makes it miss the vsync
                 if (_shownEvent == nil)
-                    _shownEvent = [_device newEvent];
-                [[self idleCommandBuffer] encodeSignalEvent: _shownEvent value: ++_shownValue];
+                    _shownEvent = [_device newSharedEvent];
+                [self signal: _shownEvent value: ++_shownValue];
                 shownSignalled = true;
             }
 
@@ -22902,8 +22887,6 @@ static CGSize framebufferSizeFor(GLMContext c, CGSize drawable)
 
     // Initialize AGX GPU error tracking
     _consecutiveGPUErrors = 0;
-    _lastGPUErrorTime = 0;
-    _gpuErrorRecoveryMode = NO;
     MGL_NSINFO(@"MGL INFO: AGX GPU error tracking initialized");
 
     [self bindObjFuncsToGLMContext: glm_ctx];
@@ -22999,6 +22982,7 @@ static CGSize framebufferSizeFor(GLMContext c, CGSize drawable)
         maxCommandBuffers = 16;  // Limit concurrent buffers for virtualization safety
     }
 
+    _queueDepth = maxCommandBuffers;
     _commandQueue = [_device newCommandQueueWithMaxCommandBufferCount:maxCommandBuffers];
     _barrierArmed = _renderWaited = _computeWaited = -1;
     if (!_commandQueue) {
@@ -23073,7 +23057,7 @@ static CGSize framebufferSizeFor(GLMContext c, CGSize drawable)
 
     // Create initial command buffer for AGX safety
     @try {
-        _currentCommandBuffer = [_commandQueue commandBuffer];
+        _currentCommandBuffer = [[self workQueue] commandBuffer];
         if (!_currentCommandBuffer) {
             MGL_NSERR(@"MGL ERROR: Failed to create initial Metal command buffer");
         }
@@ -23365,42 +23349,6 @@ static void mglCaptureAtExit(void)
             return NO;
         }
 
-        // GPU ERROR THROTTLING: Track recent GPU failures to prevent error cascades
-        static NSUInteger consecutiveGpuErrors = 0;
-        static NSTimeInterval lastErrorTime = 0;
-        static NSTimeInterval throttleWindow = 2.0; // 2 second throttle window
-        static NSUInteger maxErrorsPerWindow = 3;
-
-        // Get current error tracking from command buffer if available
-        if (_currentCommandBuffer && _currentCommandBuffer.error) {
-            NSTimeInterval currentTime = [[NSDate date] timeIntervalSince1970];
-
-            // Check if this is within the throttle window
-            if (currentTime - lastErrorTime < throttleWindow) {
-                consecutiveGpuErrors++;
-                MGL_NSINFO(@"MGL GPU THROTTLING: %lu consecutive GPU errors detected", (unsigned long)consecutiveGpuErrors);
-
-                // If we've exceeded the error threshold, temporarily disable operations
-                if (consecutiveGpuErrors > maxErrorsPerWindow) {
-                    MGL_NSERR(@"MGL CRITICAL: GPU error threshold exceeded - throttling operations for %.1f seconds", throttleWindow);
-
-                    // Force a reset and temporary pause
-                    [self resetMetalState];
-
-                    // Reset counter after pause
-                    if (currentTime - lastErrorTime > throttleWindow) {
-                        consecutiveGpuErrors = 0;
-                    } else {
-                        return NO; // Skip this operation to prevent more errors
-                    }
-                }
-            } else {
-                // Reset counter if outside throttle window
-                consecutiveGpuErrors = 1;
-                lastErrorTime = currentTime;
-            }
-        }
-
         // Check for virtualization environment changes
         if (@available(macOS 11.0, *)) {
             // Device registry ID changes indicate virtualization issues
@@ -23480,11 +23428,7 @@ static void mglCaptureAtExit(void)
                 // can. Left outstanding they get tied to whichever buffer closes
                 // next, and go back to the free list while the GPU still reads
                 // them. A completion handler cannot be added after the commit.
-                [_scratchPool recycleWhenComplete: _currentCommandBuffer];
-
-                [self sealCurrentCommandBuffer];
-                ctx->stats.commits++;
-                [self commitTimed: _currentCommandBuffer];
+                [self commitCurrentCommandBuffer];
             }
 
             _currentCommandBuffer = nil;
@@ -23519,6 +23463,172 @@ static void mglCaptureAtExit(void)
     }
 }
 
+// The queue to make the next live command buffer on. After a few GPU errors
+// close together Metal stops taking work from a queue: every later command
+// buffer on it completes at once with MTLCommandBufferErrorAccessRevoked
+// ("Ignored (for causing prior/excessive GPU errors)"), for as long as the
+// queue lives, while a new queue takes work at once. A completion handler
+// only notes which queue that was (_ignoredQueue); the queue is replaced
+// here, on the GL thread. Every command buffer the renderer makes comes from
+// here (the live one, after the outgoing one is committed, and every side
+// buffer: uploads, zero fills, remakes, stand-in clears, re-sent signals),
+// except the present thread's, which takes the queue under _queueLock. So no
+// buffer made after a report goes to the ignored queue. One test of a word
+// per command buffer made; nothing per draw.
+- (id<MTLCommandQueue>) workQueue
+{
+    if (__builtin_expect(__atomic_load_n(&_ignoredQueue, __ATOMIC_ACQUIRE) != NULL, 0))
+    {
+        void *ignored = __atomic_exchange_n(&_ignoredQueue, NULL, __ATOMIC_ACQ_REL);
+
+        // A handler of a queue already replaced (one that completed during
+        // or after the drain below) reports it late: nothing to do. The old
+        // queue lives until its drain returns, after the new one is made, so
+        // the current queue cannot have its address.
+        if (ignored == (__bridge void *)_commandQueue)
+            [self replaceCommandQueue];
+    }
+
+    return _commandQueue;
+}
+
+// What hangs on the old queue, and what becomes of it:
+// - command buffers already committed, and their completion handlers: they
+//   keep the old queue alive and complete (ignored) on it; waited for below,
+//   so no work on the new queue overtakes them;
+// - fences and frame events they were to signal: raised by their handlers
+//   (raiseLostSignal), whatever queue waits on them;
+// - scratch memory tied to them: recycled by their handlers, as ever;
+// - uploads in flight (noteUpload): keyed by the queue they went to, and
+//   complete before the wait below returns;
+// - the present thread: makes and commits its buffer under _queueLock, which
+//   the swap below takes, so its frame goes to the old queue ahead of the
+//   drain, or to the new queue;
+// - side buffers (uploads, zero fills, remakes, stand-in clears, re-sent
+//   signals): made through workQueue, so none made after the report goes to
+//   the old queue;
+// - an upload batch (_uploadBatch) or live buffer already open on the old
+//   queue: lost with it, as all work sent to an ignored queue is (counted in
+//   MGL_STAT_IGNORED_QUEUE_COMMITS). Neither is cut short here: a caller may
+//   be encoding into it, or hold scratch tied to its completion;
+// - handlers of old-queue buffers that complete during or after the drain:
+//   they may report the old queue ignored again, which workQueue passes over,
+//   since it is no longer the current one.
+- (void) replaceCommandQueue
+{
+    id<MTLCommandQueue> old = _commandQueue;
+    id<MTLCommandQueue> q = [_device newCommandQueueWithMaxCommandBufferCount: _queueDepth ? _queueDepth : 64];
+
+    if (q == nil)
+    {
+        MGL_NSERR(@"MGL: a new command queue could not be made; work stays on the old one");
+        return;
+    }
+
+    os_unfair_lock_lock(&_queueLock);
+    _commandQueue = q;
+    os_unfair_lock_unlock(&_queueLock);
+
+    // Command buffers on two queues are not ordered against each other: what
+    // the GL thread sends next waits for everything on the old queue. On an
+    // ignored queue this wait is over at once.
+    if (old)
+    {
+        id<MTLCommandBuffer> drain = [old commandBuffer];
+
+        [drain commit];
+        ctx->stats.gpu_waits++;
+        [drain waitUntilCompleted];
+    }
+
+    ctx->stats.queue_resets++;
+    MGL_NSERR(@"MGL: Metal stopped taking work from the command queue after GPU errors; it was replaced");
+}
+
+// Runs on Metal's completion thread for every command buffer sent: tells lost
+// work on stderr once per run of failures, and notes an ignored queue.
+- (void) noteCompletion: (NSError *) error queue: (id<MTLCommandQueue>) queue
+{
+    if (error)
+    {
+        if (__atomic_add_fetch(&_lostCommandBuffers, 1, __ATOMIC_RELAXED) == 1)
+            MGL_NSERR(@"MGL: a command buffer failed on the GPU and its work is lost: %@",
+                      error.localizedDescription);
+        MGL_NSINFO(@"MGL AGX ERROR: Command buffer completed with error: %@", error);
+        if ([error.domain isEqualToString: MTLCommandBufferErrorDomain] &&
+            error.code == MTLCommandBufferErrorAccessRevoked)
+            __atomic_store_n(&_ignoredQueue, (__bridge void *)queue, __ATOMIC_RELEASE);
+    }
+    else
+    {
+        uint32_t lost = __atomic_exchange_n(&_lostCommandBuffers, 0, __ATOMIC_RELAXED);
+
+        if (lost)
+            MGL_NSERR(@"MGL: the GPU takes work again; the work of %u command buffers was lost", lost);
+    }
+}
+
+// A command buffer going to a queue Metal was reported to ignore (the report
+// not yet acted on: workQueue), or to one already replaced, is lost: counted
+// (MGL_STAT_IGNORED_QUEUE_COMMITS). Every buffer made through workQueue after
+// a report is on the new queue, so this stays at zero but for a buffer that
+// was open on the old queue when the report came.
+- (void) noteCommitQueue: (id<MTLCommandBuffer>) cb
+{
+    void *q = (__bridge void *)cb.commandQueue;
+
+    if (__builtin_expect(q != (__bridge void *)_commandQueue ||
+                         q == __atomic_load_n(&_ignoredQueue, __ATOMIC_ACQUIRE), 0))
+    {
+        ctx->stats.ignored_queue_commits++;
+        MGL_NSINFO(@"MGL: a command buffer went to a queue Metal ignores; its work is lost");
+    }
+}
+
+// Every side command buffer (made through workQueue, committed outside the
+// live buffer's path: zero fills, remakes, stand-in clears, re-sent signals)
+// is committed here: checked against an ignored queue, then timed
+// (commitTimed:). An upload, whose handler adds its own time, does the same
+// in commitUpload:.
+- (void) commitSide: (id<MTLCommandBuffer>) cb
+{
+    // a side path can reach its commit with no buffer (no queue yet): its
+    // nil queue is not a lost commit
+    if (cb == nil)
+        return;
+    [self noteCommitQueue: cb];
+    [self commitTimed: cb];
+}
+
+// The live command buffer is to signal e with v; see signal:value:
+- (void) promise: (id<MTLSharedEvent>) e value: (uint64_t) v
+{
+    if (_promises == nil)
+        _promises = [NSMutableArray new];
+    [_promises addObject: @[ e, @(v) ]];
+}
+
+// The one way an event value goes on the live command buffer. Whatever
+// becomes of the buffer, the value is reached:
+// - run: the GPU signals it;
+// - failed or ignored: its completion handler raises it from the CPU
+//   (commitCommandBufferWithAGXRecovery, raiseLostSignal);
+// - its commit throws: raised at once;
+// - dropped uncommitted: sent again on a buffer of its own (newCommandBuffer),
+//   whose handler raises it if that one fails too.
+// A new kind of signal (a shared event other code waits on) goes through here
+// and needs nothing else. Raising is only ever upwards, so a value the GPU
+// signalled after all is never lowered.
+- (void) signal: (id<MTLSharedEvent>) e value: (uint64_t) v
+{
+    // MGL_TEST_FAIL_COMPLETION_CODE 4: the buffer is to be reported ignored,
+    // so its signals are left out, as Metal never runs an ignored buffer
+    if (!(__builtin_expect(ctx->test_fail_completions > 0, 0) &&
+          ctx->test_fail_code == MTLCommandBufferErrorAccessRevoked))
+        [[self idleCommandBuffer] encodeSignalEvent: e value: v];
+    [self promise: e value: v];
+}
+
 - (void)resetMetalState
 {
     // PROPER FIX: Full Metal state reset for AGX driver recovery
@@ -23526,15 +23636,7 @@ static void mglCaptureAtExit(void)
 
     [self cleanupCommandBuffer];
 
-    // CRITICAL: Recreate command queue to clear AGX driver error state
-    MGL_NSINFO(@"MGL AGX RECOVERY: Recreating command queue to clear GPU error state");
-    _commandQueue = nil;
-    _commandQueue = [_device newCommandQueue];
-    if (!_commandQueue) {
-        MGL_NSERR(@"MGL CRITICAL: Failed to recreate command queue during AGX recovery");
-    } else {
-        MGL_NSINFO(@"MGL AGX RECOVERY: Command queue successfully recreated");
-    }
+    [self replaceCommandQueue];
 
     // Reset pipeline state
     _pipelineState = nil;
@@ -23560,7 +23662,7 @@ static void mglCaptureAtExit(void)
     [self endRenderEncoding];
 
     if (_pendingSignalValue && _currentEvent)
-        [cb encodeSignalEvent: _currentEvent value: _pendingSignalValue];
+        [self signal: _currentEvent value: _pendingSignalValue];
 
     _pendingSignalValue = 0;
     _sealCount++;
@@ -23571,8 +23673,8 @@ static void mglCaptureAtExit(void)
 // this renderer commits is counted: those of commitCommandBufferWithAGXRecovery
 // (the frame's work), and the side buffers of uploads, texture remakes, zero
 // fills, fence signals and the present copy, each of which commits through
-// commitTimed: (or adds its time from a handler it already has and calls
-// oweGPUTime after its commit).
+// commitSide:, which times it with commitTimed: (or adds its time from a
+// handler it already has and calls oweGPUTime after its commit).
 //
 // A buffer's time is GPUEndTime - GPUStartTime, which Metal sets before its
 // completed handlers run. Buffers overlap on the GPU (the next one's
@@ -23692,9 +23794,21 @@ static void mglCaptureAtExit(void)
         return;
     }
 
-    // a fence recorded on the current command buffer rides on it
+    // MGL_TEST_FAIL_COMPLETIONS: reported as a buffer the system killed
+    // (MTLCommandBufferErrorTimeout), or with MGL_TEST_FAIL_COMPLETION_CODE 4
+    // as one it ignored, whose fence signal never comes
+    bool fail = ctx->test_fail_completions > 0;
+    NSInteger failCode = ctx->test_fail_code ? (NSInteger)ctx->test_fail_code : MTLCommandBufferErrorTimeout;
+    NSArray<NSArray *> *promises = nil;
+
+    // a fence recorded on the current command buffer rides on it; it and the
+    // frame events it signals are raised from the CPU if it fails
     if (commandBuffer == _currentCommandBuffer)
+    {
         [self sealCurrentCommandBuffer];
+        promises = _promises;
+        _promises = nil;
+    }
     _lastCommitted = commandBuffer;
 
     // Pre-commit validation for AGX driver
@@ -23716,6 +23830,9 @@ static void mglCaptureAtExit(void)
     // comes first; the other does nothing
     __block int released = 0;
 
+    if (fail)
+        ctx->test_fail_completions--;
+
     // contextGone waits for the count to reach zero before freeing the
     // context, and forgets it (ctx = NULL) once that wait is over or given up
     __atomic_add_fetch(&_handlersInFlight, 1, __ATOMIC_RELAXED);
@@ -23724,6 +23841,27 @@ static void mglCaptureAtExit(void)
     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
         GLMContext doneCtx = __atomic_load_n(&blockSelf->ctx, __ATOMIC_ACQUIRE);
         bool first = __atomic_exchange_n(&released, 1, __ATOMIC_ACQ_REL) == 0;
+        NSError *error = buffer.error;
+
+        if (error == nil && fail)
+            error = [NSError errorWithDomain: MTLCommandBufferErrorDomain code: failCode userInfo: nil];
+
+        // A buffer the system killed for hanging the GPU, or one of its
+        // victims, has lost its work. Under the default reset strategy,
+        // NO_RESET_NOTIFICATION, GL reports nothing and recommends that context
+        // state is not lost (GL 4.6 core section 2.3.2, footnote 7). The loss is told on
+        // stderr once per run of failed buffers. A buffer the system ignored
+        // marks its queue for replacement before the next command buffer
+        // (workQueue); nothing else is reset or refused. Noted before the
+        // signals below are raised, so a thread woken by one finds the queue
+        // already marked.
+        [blockSelf noteCompletion: error queue: buffer.commandQueue];
+
+        // before the idle epoch moves on: nothing waiting on this buffer is
+        // to find its fences still unsignalled
+        if (error)
+            for (NSArray *p in promises)
+                raiseLostSignal(p[0], [p[1] unsignedLongLongValue]);
 
         if (doneCtx)
             mglNoteIdleEpoch(doneCtx, doneEpoch);
@@ -23732,46 +23870,19 @@ static void mglCaptureAtExit(void)
         if (first)
             __atomic_sub_fetch(&blockSelf->_handlersInFlight, 1, __ATOMIC_RELEASE);
 
-        if (buffer.error) {
-            MGL_NSINFO(@"MGL AGX ERROR: Command buffer completed with error: %@", buffer.error);
+        if (error)
             [blockSelf recordGPUError];
-
-            // Specific handling for AGX driver rejection
-            if ([buffer.error.domain isEqualToString:@"MTLCommandBufferErrorDomain"] &&
-                buffer.error.code == 4) { // "Ignored (for causing prior/excessive GPU errors)"
-                MGL_NSINFO(@"MGL AGX RECOVERY: Triggering reset due to driver rejection");
-
-                // Force more aggressive recovery for AGX driver
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [NSThread sleepForTimeInterval:0.2]; // Brief pause for AGX driver
-                    // the context may have gone meanwhile, or be going on
-                    // another thread: contextGone clears it under this lock
-                    @synchronized (blockSelf) {
-                        if (__atomic_load_n(&blockSelf->ctx, __ATOMIC_ACQUIRE) == NULL)
-                            return;
-                        [blockSelf resetMetalState];
-                    }
-                });
-            }
-        } else {
+        else
             [blockSelf recordGPUSuccess];
-
-            // AGX Recovery: Clear recovery mode on success
-            if (blockSelf->_gpuErrorRecoveryMode) {
-                MGL_NSINFO(@"MGL AGX RECOVERY: Exiting GPU recovery mode after successful completion");
-                blockSelf->_gpuErrorRecoveryMode = NO;
-            }
-        }
     }];
 
-    // Commit with exception handling
     @try {
         MGL_NSINFO(@"MGL AGX: Committing command buffer (status: %ld)", (long)status);
         ctx->stats.commits++;
+        [self noteCommitQueue: commandBuffer];
         [commandBuffer commit];
-        MGL_NSINFO(@"MGL AGX: Command buffer committed successfully");
     } @catch (NSException *exception) {
-        MGL_NSINFO(@"MGL AGX ERROR: Command buffer commit exception: %@", exception);
+        MGL_NSERR(@"MGL: a command buffer could not be committed: %@", exception);
         [self recordGPUError];
 
         // the handler of a buffer that was never committed will not run
@@ -23781,82 +23892,16 @@ static void mglCaptureAtExit(void)
             __atomic_sub_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELEASE);
             mglGPUReportOwe(-1);
         }
-
-        // AGX-specific recovery for commit failures
-        if ([[exception name] containsString:@"CommandBuffer"] ||
-            [[exception name] containsString:@"GPU"]) {
-            MGL_NSINFO(@"MGL AGX RECOVERY: Immediate reset due to commit exception");
-            dispatch_async(dispatch_get_main_queue(), ^{
-                @synchronized (blockSelf) {
-                    if (__atomic_load_n(&blockSelf->ctx, __ATOMIC_ACQUIRE) == NULL)
-                        return;
-                    [blockSelf resetMetalState];
-                }
-            });
-        }
+        for (NSArray *p in promises)
+            raiseLostSignal(p[0], [p[1] unsignedLongLongValue]);
     }
 }
 
-// AGX GPU Error Throttling - Prevent command queue from entering error state
-- (BOOL)shouldSkipGPUOperations
-{
-    NSTimeInterval currentTime = [[NSDate date] timeIntervalSince1970];
-
-    // PROPER FIX: More realistic recovery window based on actual AGX behavior
-    if (currentTime - _lastGPUErrorTime > 15.0) {
-        if (_consecutiveGPUErrors > 0) {
-            MGL_NSINFO(@"MGL AGX: Recovery timeout - attempting GPU operations (had %lu errors)", (unsigned long)_consecutiveGPUErrors);
-        }
-        _consecutiveGPUErrors = 0;
-        _gpuErrorRecoveryMode = NO;
-        return NO;
-    }
-
-    // PROPER FIX: Threshold based on actual AGX driver tolerance
-    // AGX driver starts rejecting after just a few errors in virtualization
-    if (_consecutiveGPUErrors >= 3 || _gpuErrorRecoveryMode) {
-        if (!_gpuErrorRecoveryMode) {
-            MGL_NSINFO(@"MGL AGX: Entering recovery mode after %lu consecutive errors", (unsigned long)_consecutiveGPUErrors);
-            _gpuErrorRecoveryMode = YES;
-
-            // PROPER FIX: Clear problematic state but don't give up completely
-            [self clearProblematicGPUState];
-        }
-        return YES;
-    }
-
-    return NO;
-}
-
-// PROPER FIX: Clear problematic state without giving up on GPU operations entirely
-- (void)clearProblematicGPUState
-{
-    MGL_NSINFO(@"MGL AGX: Clearing problematic GPU state for recovery");
-
-    // Close the encoders and hand the buffer back rather than dropping it.
-    [self cleanupCommandBuffer];
-
-    // Don't recreate command queue immediately - let it rest
-    // The AGX driver needs time to recover from error state
-}
-
-// AGX DRIVER COMPATIBILITY: Accept virtualization limitations and provide minimal functionality
-- (void)enableMinimalFunctionalityMode
-{
-    MGL_NSINFO(@"MGL AGX: Enabling minimal functionality mode for AGX virtualization compatibility");
-
-    // Stop fighting the AGX driver - accept virtualization limitations
-    // Don't recreate command queues - they will continue to fail
-    // Don't submit command buffers - they will continue to be rejected
-
-    // Provide minimal framebuffer clearing without GPU operations
-    // This prevents magenta screens while accepting virtualization constraints
-}
-
+// The count only feeds the log (MGL_LOG_LEVEL=2): a failed command buffer is
+// no reason to refuse later work.
 - (void)recordGPUError
 {
     _consecutiveGPUErrors++;
-    _lastGPUErrorTime = [[NSDate date] timeIntervalSince1970];
     MGL_NSINFO(@"MGL AGX: Recorded GPU error (%lu consecutive)", (unsigned long)_consecutiveGPUErrors);
 }
 
@@ -23865,7 +23910,6 @@ static void mglCaptureAtExit(void)
     if (_consecutiveGPUErrors > 0) {
         MGL_NSINFO(@"MGL AGX: GPU operation succeeded, resetting error count (was %lu)", (unsigned long)_consecutiveGPUErrors);
         _consecutiveGPUErrors = 0;
-        _gpuErrorRecoveryMode = NO;
     }
 }
 

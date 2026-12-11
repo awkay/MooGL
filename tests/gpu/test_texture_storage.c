@@ -9,8 +9,10 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <unistd.h>
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 
 /* ---------- DSA texture creation ---------- */
 
@@ -1878,4 +1880,42 @@ GPU_TEST(texture_storage, a_wrong_size_level_samples_zero_until_the_chain_agrees
 
         glDeleteTextures(1, &tex);
     }
+}
+
+// Commits n command buffers that fail as after a GPU hang, and checks they went
+static void failCommandBuffers(int n)
+{
+    int sent = mgl_fail_command_buffers(n, 0);
+
+    CHECK_MSG(sent >= n, "%d command buffers committed, want %d", sent, n);
+}
+
+// A command buffer that fails says nothing about memory. After three failed
+// in a row, texture creation was refused for 15 seconds and glTexStorage3D
+// answered GL_OUT_OF_MEMORY, which ended conformance runs: the system kills
+// the long vertex-stage loop of KHR-GL46.texture_cube_map_array.image_op_*
+// as a GPU hang now and then, and ignores the next few submissions.
+GPU_TEST(texture_storage, storage_after_failed_command_buffers)
+{
+    enum { W = 32, LF = 6, N = W * W * 4 * LF };
+    static GLfloat data[N], got[N];
+    GLuint tex;
+
+    for (int i = 0; i < N; i++)
+        data[i] = (GLfloat)i;
+
+    failCommandBuffers(4);
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, tex);
+    glTexStorage3D(GL_TEXTURE_CUBE_MAP_ARRAY, 1, GL_RGBA32F, W, W, LF);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glTexSubImage3D(GL_TEXTURE_CUBE_MAP_ARRAY, 0, 0, 0, 0, W, W, LF, GL_RGBA, GL_FLOAT, data);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    memset(got, 0, sizeof got);
+    glGetTexImage(GL_TEXTURE_CUBE_MAP_ARRAY, 0, GL_RGBA, GL_FLOAT, got);
+    CHECK_MSG(memcmp(got, data, sizeof got) == 0, "read back %g at [1], want 1", got[1]);
+
+    glDeleteTextures(1, &tex);
 }

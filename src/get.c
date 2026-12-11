@@ -696,6 +696,15 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
         case 0x821C: RET_TYPE_VAR(type, minor_version); break; // GL_MINOR_VERSION
         case 0x821D: RET_TYPE_VAR(type, num_extensions); break; // GL_NUM_EXTENSIONS
         case 0x821E: RET_TYPE_VAR(type, context_flags); break; // GL_CONTEXT_FLAGS
+        // GL 4.6 section 2.3.2 and table 23.74: fixed at context creation. MooGL
+        // makes no robust contexts, so it never reports a reset
+        // (GetGraphicsResetStatus is always NO_ERROR, CONTEXT_FLAGS has no
+        // robust-access bit); KHR_robustness allows exactly this strategy.
+        case 0x8256: RET_TYPE_CONST(type, GL_NO_RESET_NOTIFICATION); break; // GL_RESET_NOTIFICATION_STRATEGY
+        // KHR_robustness, "New Tokens": accepted by GetBooleanv, GetIntegerv
+        // and GetFloatv in GL as in ES; issue 7: the way to ask whether robust
+        // access is on, which is the CONTEXT_FLAGS bit (issue 5d aliases them)
+        case 0x90F3: RET_TYPE_CONST(type, (ctx->state.var.context_flags & GL_CONTEXT_FLAG_ROBUST_ACCESS_BIT) ? GL_TRUE : GL_FALSE); break; // GL_CONTEXT_ROBUST_ACCESS
         case 0x88FF: RET_TYPE_VAR(type, max_array_texture_layers); break; // GL_MAX_ARRAY_TEXTURE_LAYERS
         case 0x8904: RET_TYPE_CONST(type, (GLint)ctx->state.var.min_program_texel_offset); break; // GL_MIN_PROGRAM_TEXEL_OFFSET
         case 0x8905: RET_TYPE_VAR(type, max_program_texel_offset); break; // GL_MAX_PROGRAM_TEXEL_OFFSET

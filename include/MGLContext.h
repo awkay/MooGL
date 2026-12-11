@@ -63,11 +63,18 @@ enum {
     MGL_STAT_FRAMES_UPSCALED,       // frames shown through MetalFX's spatial scaler (MGL_RENDER_SCALE)
     MGL_STAT_UPSCALERS_MADE,        // MetalFX spatial scalers made, or tried and failed: one per change of size or format (MGL_RENDER_SCALE)
     MGL_STAT_INVALIDATED_LOADS,     // render-pass attachments not loaded because glInvalidate*Framebuffer named them
+    MGL_STAT_QUEUE_RESETS,          // command queues replaced after Metal stopped taking work from one
+    MGL_STAT_IGNORED_QUEUE_COMMITS, // command buffers committed to a queue already reported ignored, or replaced: lost
 
-    // test-only switches, for MGLset
-    MGL_TEST_POISON_TEX_PARAMS,     // nonzero: the texture parameters a stage is sent are followed by 0xFF bytes
+    // test-only switches, for MGLset. A fixed base, so that a counter added
+    // above does not move them: a test or tool built against an older header
+    // would otherwise set a different switch than it names. New switches go
+    // at the end. Nothing depends on their following on from the counters.
+    MGL_TEST_POISON_TEX_PARAMS = 0x1000, // nonzero: the texture parameters a stage is sent are followed by 0xFF bytes
     MGL_TEST_SHOWN_TEXTURE,         // a GL texture name, or 0: each frame the window shows is also drawn into it, as into the drawable
     MGL_TEST_UPSCALER_FAILS,        // 1: MGL_RENDER_SCALE finds MetalFX missing; 2: making its scaler fails; 0: neither
+    MGL_TEST_FAIL_COMPLETIONS,      // n: the next n command buffers committed complete with an error, as after a GPU hang
+    MGL_TEST_FAIL_COMPLETION_CODE,  // the MTLCommandBufferError those report: 0 or 2 a hang; 4 ignored, which also drops their fence signals
 
     // context options, for MGLset and MGLget. Public: each has a fixed value
     // that is never renumbered, so counters and test switches added above

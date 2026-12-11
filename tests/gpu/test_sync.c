@@ -383,6 +383,48 @@ GPU_TEST(sync, fence_goes_off_without_a_flush)
     glDeleteSync(s);
 }
 
+// A command buffer Metal ignores (it does so after a few GPU errors close
+// together) never runs, so the fence signal it carries never comes, and
+// glClientWaitSync ran to its full timeout (forever with the largest one). The
+// fence on lost work goes off: the only answer that cannot deadlock an
+// application, and the one GL asks of a lost context (GL 4.6 section 2.3.2,
+// "may not block indefinitely"), by analogy: the context here is not lost. The switch reports
+// the buffer ignored and leaves its signal out, as Metal does.
+GPU_TEST(sync, a_fence_on_ignored_work_goes_off)
+{
+    GLsync s;
+    GLenum r;
+    GLint status = GL_UNSIGNALED;
+    struct timespec t0, t1;
+    double ms;
+
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glFinish();
+
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETION_CODE, 4);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETIONS, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    CHECK(s != NULL);
+    glFlush();
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    r = glClientWaitSync(s, GL_SYNC_FLUSH_COMMANDS_BIT, 2000000000ull);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETIONS, 0);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETION_CODE, 0);
+
+    CHECK_MSG(r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED,
+              "glClientWaitSync gave %#x after %.0f ms, want the fence gone off", r, ms);
+    glGetSynciv(s, GL_SYNC_STATUS, 1, NULL, &status);
+    CHECK_MSG(status == GL_SIGNALED, "status %#x, want SIGNALED", status);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteSync(s);
+    glFinish();
+}
+
 // A fence goes off only once the work issued before it is done, though its
 // signal now rides at the end of the command buffer rather than ending the pass
 GPU_TEST(sync, a_fence_goes_off_only_after_the_work_before_it)

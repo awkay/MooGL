@@ -180,6 +180,8 @@ static const struct { GLenum id; const char *name; } kStats[] = {
     { MGL_STAT_FRAMES_UPSCALED, "frames_upscaled" },
     { MGL_STAT_UPSCALERS_MADE, "upscalers_made" },
     { MGL_STAT_INVALIDATED_LOADS, "invalidated_loads" },
+    { MGL_STAT_QUEUE_RESETS, "queue_resets" },
+    { MGL_STAT_IGNORED_QUEUE_COMMITS, "ignored_queue_commits" },
     { MGL_STAT_GPU_UNION_NS, "gpu_union_ns" },
 };
 

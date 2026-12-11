@@ -12,6 +12,7 @@
 
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 
 #define W 32
 #define H 32
@@ -136,6 +137,280 @@ GPU_TEST(draw, fullscreen_quad_fills_target)
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
     mgl_target_destroy(&t);
+}
+
+// Commits n command buffers that fail as after a GPU hang, and checks they went
+static void failCommandBuffers(int n)
+{
+    int sent = mgl_fail_command_buffers(n, 0);
+
+    CHECK_MSG(sent >= n, "%d command buffers committed, want %d", sent, n);
+}
+
+// Failed command buffers do not stop the draws after them. Three in a row
+// used to put the driver in a "recovery mode" whose first act, at the next
+// render pass, committed the command buffer it was about to encode into and
+// then dropped the draw for want of one.
+GPU_TEST(draw, draws_after_failed_command_buffers)
+{
+    MGLTestTarget t;
+    char log[2048] = { 0 };
+    GLuint prog, vao, vbo = 0;
+    unsigned char *px, c[4];
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+
+    prog = mgl_build_program(VS_PASSTHRU, FS_SOLID, log, sizeof log);
+    if (!prog) { mgl_target_destroy(&t); SKIP("shader pipeline unavailable"); }
+
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+
+    failCommandBuffers(4);
+
+    glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(prog);
+    glBindVertexArray(vao);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    if (!px) { SKIP("readback failed"); }
+
+    mgl_pixel_at(px, &t, W / 2, H / 2, c);
+    CHECK_MSG(c[1] > 200 && c[0] < 60, "centre = %d,%d,%d - want green", c[0], c[1], c[2]);
+
+    free(px);
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// After a few GPU errors close together Metal ignores every later command
+// buffer on that queue, for as long as the queue lives; a new queue takes work
+// at once. A buffer reported ignored has the queue replaced before the next
+// command buffer is made, on the GL thread: once, and the draw after it lands.
+// The switch only reports the buffer ignored; the queue itself still works.
+GPU_TEST(draw, an_ignored_queue_is_replaced_before_the_next_command_buffer)
+{
+    MGLTestTarget t;
+    char log[2048] = { 0 };
+    GLuint prog, vao, vbo = 0, before = 0, after = 0, later = 0;
+    unsigned char *px, c[4];
+    int sent;
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+
+    prog = mgl_build_program(VS_PASSTHRU, FS_SOLID, log, sizeof log);
+    if (!prog) { mgl_target_destroy(&t); SKIP("shader pipeline unavailable"); }
+
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+
+    MGLget(NULL, MGL_STAT_QUEUE_RESETS, &before);
+    sent = mgl_fail_command_buffers(1, 4);
+    CHECK_MSG(sent >= 1, "%d command buffers committed, want 1", sent);
+
+    glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(prog);
+    glBindVertexArray(vao);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    px = mgl_read_rgba8(&t);
+    MGLget(NULL, MGL_STAT_QUEUE_RESETS, &after);
+    CHECK_MSG(after - before == 1, "%u queues replaced, want 1", after - before);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, W / 2, H / 2, c);
+        CHECK_MSG(c[1] > 200 && c[0] < 60, "centre = %d,%d,%d - want green", c[0], c[1], c[2]);
+        free(px);
+    }
+
+    // the new queue is kept
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFinish();
+    MGLget(NULL, MGL_STAT_QUEUE_RESETS, &later);
+    CHECK_MSG(later == after, "%u more queues replaced with no error, want none", later - after);
+
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// Every command buffer the renderer makes, not only the live one, comes after
+// the queue is replaced. Here the first one after the report is a depth
+// texture's upload, a side buffer: on a really ignored queue it would be lost,
+// and the texture would keep the wrong contents for good. The switch leaves
+// the queue working, so MGL_STAT_IGNORED_QUEUE_COMMITS, which counts buffers
+// committed to a queue reported ignored, is what shows it. The fence on the
+// reported buffer goes off once the report is in, and waiting for it makes no
+// command buffer.
+GPU_TEST(draw, an_upload_after_an_ignored_queue_goes_to_the_new_queue)
+{
+    float src[16 * 16], got[16 * 16];
+    GLuint tex, lost0 = 0, lost1 = 0, reset0 = 0, reset1 = 0;
+    GLsync s;
+    GLenum r;
+
+    for (int i = 0; i < 16 * 16; i++)
+        src[i] = (float)i / 256.0f;
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glFinish();
+
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETION_CODE, 4);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETIONS, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+    r = glClientWaitSync(s, 0, 2000000000ull);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETIONS, 0);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETION_CODE, 0);
+    glDeleteSync(s);
+    CHECK_MSG(r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED, "the reported buffer's fence: 0x%x", r);
+
+    MGLget(NULL, MGL_STAT_IGNORED_QUEUE_COMMITS, &lost0);
+    MGLget(NULL, MGL_STAT_QUEUE_RESETS, &reset0);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, 16, 16, 0, GL_DEPTH_COMPONENT, GL_FLOAT, src);
+    memset(got, 0, sizeof got);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, GL_FLOAT, got);
+    MGLget(NULL, MGL_STAT_IGNORED_QUEUE_COMMITS, &lost1);
+    MGLget(NULL, MGL_STAT_QUEUE_RESETS, &reset1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    CHECK_MSG(reset1 - reset0 == 1, "%u queues replaced, want 1", reset1 - reset0);
+    CHECK_MSG(lost1 == lost0, "%u command buffers went to the ignored queue, want none", lost1 - lost0);
+    CHECK_MSG(memcmp(got, src, sizeof src) == 0, "depth texel 17: %g, want %g", got[17], src[17]);
+
+    glDeleteTextures(1, &tex);
+}
+
+// Command buffers of the replaced queue that complete during or after its
+// drain may report it ignored too; the new queue is kept. Three buffers of
+// slow fragment work are reported ignored while the GL thread keeps sending
+// small ones: one replacement, not one per report.
+GPU_TEST(draw, late_reports_of_a_replaced_queue_leave_the_new_one)
+{
+    static const char *fs =
+        "#version 460 core\n"
+        "uniform int n;\n"
+        "layout(location = 0) out vec4 o;\n"
+        "void main() {\n"
+        "    float a = gl_FragCoord.x;\n"
+        "    for (int i = 0; i < n; i++) a = sin(a) * 1.0001 + 0.5;\n"
+        "    o = vec4(0.0, a > 100.0 ? 0.0 : 1.0, 0.0, 1.0);\n"
+        "}\n";
+    MGLTestTarget t;
+    char log[2048] = { 0 };
+    GLuint prog, vao, vbo = 0, r0 = 0, r1 = 0, r2 = 0;
+    GLint n;
+
+    if (!mgl_target_create(&t, 1024, 1024, GL_RGBA8, 0)) SKIP("no target");
+    prog = mgl_build_program(VS_PASSTHRU, fs, log, sizeof log);
+    if (!prog) { mgl_target_destroy(&t); SKIP("shader pipeline unavailable"); }
+
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glUseProgram(prog);
+    glBindVertexArray(vao);
+    n = glGetUniformLocation(prog, "n");
+    glUniform1i(n, 200);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFinish();
+
+    MGLget(NULL, MGL_STAT_QUEUE_RESETS, &r0);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETION_CODE, 4);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETIONS, 3);
+    for (int i = 0; i < 3; i++)
+    {
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glFlush();
+    }
+    glUniform1i(n, 1);
+    glViewport(0, 0, 8, 8);
+    for (int i = 0; i < 200; i++)
+    {
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glFlush();
+        usleep(500);
+    }
+    glFinish();
+    MGLget(NULL, MGL_STAT_QUEUE_RESETS, &r1);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETIONS, 0);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETION_CODE, 0);
+    for (int i = 0; i < 10; i++)
+    {
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glFlush();
+    }
+    glFinish();
+    MGLget(NULL, MGL_STAT_QUEUE_RESETS, &r2);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    CHECK_MSG(r1 - r0 == 1, "%u queues replaced for three reports from one queue, want 1", r1 - r0);
+    CHECK_MSG(r2 == r1, "%u more replaced with no report, want none", r2 - r1);
+
+    glDeleteProgram(prog);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+extern int mgl_log_level;
+
+// Work lost on the GPU is told on stderr at the default log level, once when
+// it starts and once, with the count, when the GPU takes work again.
+GPU_TEST(draw, failed_command_buffers_are_reported)
+{
+    MGLTestTarget t;
+    FILE *out;
+    int saved_fd, saved_level = mgl_log_level;
+    char text[8192] = { 0 };
+    size_t len;
+    const char *first, *p;
+    int firsts = 0;
+
+    if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
+    out = tmpfile();
+    if (!out) { mgl_target_destroy(&t); SKIP("no temporary file"); }
+
+    fflush(stderr);
+    saved_fd = dup(2);
+    dup2(fileno(out), 2);
+    mgl_log_level = 1;
+
+    failCommandBuffers(3);
+    // a buffer that completes, after the failed ones
+    mgl_target_bind(&t);
+    glClear(GL_COLOR_BUFFER_BIT);
+    // glFinish returns once this buffer's completion handler, which prints
+    // the count, has run: no sleep is needed
+    glFinish();
+
+    fflush(stderr);
+    mgl_log_level = saved_level;
+    dup2(saved_fd, 2);
+    close(saved_fd);
+
+    rewind(out);
+    len = fread(text, 1, sizeof text - 1, out);
+    text[len] = 0;
+    fclose(out);
+    mgl_target_destroy(&t);
+
+    first = "a command buffer failed on the GPU and its work is lost";
+    for (p = strstr(text, first); p; p = strstr(p + 1, first))
+        firsts++;
+    CHECK_MSG(firsts == 1, "the loss was told %d times, want once:\n%s", firsts, text);
+    CHECK_MSG(strstr(text, "the work of 3 command buffers was lost") != NULL,
+              "no count of the lost buffers:\n%s", text);
 }
 
 GPU_TEST(draw, triangles_ignore_a_written_point_size)

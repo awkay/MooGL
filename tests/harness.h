@@ -86,6 +86,12 @@ const char *mgl_open_work_check(MGLOpenWork how, const unsigned char *px, int w,
 // no GL error may be raised. Returns the number of failures, explained in why.
 int mgl_draw_three_ways(GLuint prog, const unsigned char want[4], char *why, int why_size);
 
+// Commits n command buffers, each with one compute dispatch, that the driver
+// is told completed with Metal error code (0: as after a GPU hang; 4: ignored,
+// whose fence signals are also left out), and waits for them. Returns how many
+// command buffers were committed, or -1 if its kernel did not build.
+int mgl_fail_command_buffers(int n, unsigned code);
+
 #ifdef __cplusplus
 }
 #endif

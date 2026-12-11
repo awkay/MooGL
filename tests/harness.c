@@ -506,3 +506,47 @@ int mgl_draw_three_ways(GLuint prog, const unsigned char want[4], char *why, int
 
     return failed;
 }
+
+// Commits n command buffers, each carrying one compute dispatch and no draw,
+// that the driver is told completed with the Metal error code
+// (MGL_TEST_FAIL_COMPLETIONS, MGL_TEST_FAIL_COMPLETION_CODE), and waits for
+// them. glFinish returns only once their completion handlers have run, so no
+// sleep is needed after it.
+int mgl_fail_command_buffers(int n, unsigned code)
+{
+    static const char *cs =
+        "#version 450\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(std430, binding = 0) buffer B { uint v; };\n"
+        "void main() { v = 1u; }\n";
+    char log[1024];
+    GLuint prog = mgl_build_compute_program(cs, log, sizeof log), ssbo, before = 0, after = 0;
+
+    if (!prog)
+        return -1;
+
+    glGenBuffers(1, &ssbo);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 16, NULL, GL_DYNAMIC_DRAW);
+    glUseProgram(prog);
+    glFinish();
+
+    MGLget(NULL, MGL_STAT_COMMITS, &before);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETION_CODE, code);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETIONS, (GLuint)n);
+    for (int i = 0; i < n; i++)
+    {
+        glDispatchCompute(1, 1, 1);
+        glFlush();
+    }
+    glFinish();
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETIONS, 0);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETION_CODE, 0);
+    MGLget(NULL, MGL_STAT_COMMITS, &after);
+
+    glUseProgram(0);
+    glDeleteBuffers(1, &ssbo);
+    glDeleteProgram(prog);
+
+    return (int)(after - before);
+}

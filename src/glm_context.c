@@ -571,6 +571,8 @@ void MGLset(GLMContext ctx, GLenum param, GLuint value)
         case MGL_TEST_POISON_TEX_PARAMS: ctx->test_poison_tex_params = value != 0; break;
         case MGL_TEST_SHOWN_TEXTURE: ctx->test_shown_texture = value; break;
         case MGL_TEST_UPSCALER_FAILS: ctx->test_upscaler_fails = value; break;
+        case MGL_TEST_FAIL_COMPLETIONS: ctx->test_fail_completions = value; break;
+        case MGL_TEST_FAIL_COMPLETION_CODE: ctx->test_fail_code = value; break;
         case MGL_SWAP_UNDEFINED: ctx->swap_undefined = value != 0; break;
     }
 }
@@ -762,6 +764,8 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
         case MGL_STAT_FRAMES_UPSCALED: *data = ctx->stats.frames_upscaled; break;
         case MGL_STAT_UPSCALERS_MADE: *data = ctx->stats.upscalers_made; break;
         case MGL_STAT_INVALIDATED_LOADS: *data = ctx->stats.invalidated_loads; break;
+        case MGL_STAT_QUEUE_RESETS: *data = ctx->stats.queue_resets; break;
+        case MGL_STAT_IGNORED_QUEUE_COMMITS: *data = ctx->stats.ignored_queue_commits; break;
 
         default:
             // MGLget is an MGL entry point, not GL, so there is no error to set
