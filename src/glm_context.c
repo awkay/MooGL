@@ -566,42 +566,49 @@ void MGLset(GLMContext ctx, GLenum param, GLuint value)
     }
 }
 
-// MGL_RENDER_SCALE: read when a windowing layer turns it on for a context, so
-// nothing about a context changes unless both the variable and the layer ask
+enum { DECIMAL_OK, DECIMAL_NOT_A_NUMBER, DECIMAL_TOO_PRECISE };
+
 // A number written as digits with at most one decimal point, read the same in
 // every locale: strtod follows LC_NUMERIC, so in a decimal-comma locale it
 // refused "0.67" and took "0,67". Exactly what strtod gives for such a string
-// in the C locale (one correctly rounded division), for up to 15 digits.
-static bool parseDecimal(const char *s, double *out)
+// in the C locale (one correctly rounded division) for up to 15 significant
+// digits; leading zeros do not count, more digits are refused.
+static int parseDecimal(const char *s, double *out)
 {
     uint64_t digits = 0;
     double scale = 1.0;
-    int count = 0;
+    int count = 0, seen = 0;
     bool point = false;
 
     for (; *s; s++)
     {
         if (*s >= '0' && *s <= '9')
         {
-            if (++count > 15)
-                return false;
-            digits = digits * 10 + (uint64_t)(*s - '0');
+            seen++;
+            if (digits != 0 || *s != '0')
+            {
+                if (++count > 15)
+                    return DECIMAL_TOO_PRECISE;
+                digits = digits * 10 + (uint64_t)(*s - '0');
+            }
             if (point)
                 scale *= 10.0;
         }
         else if (*s == '.' && !point)
             point = true;
         else
-            return false;
+            return DECIMAL_NOT_A_NUMBER;
     }
 
-    if (count == 0)
-        return false;
+    if (seen == 0)
+        return DECIMAL_NOT_A_NUMBER;
 
     *out = (double)digits / scale;
-    return true;
+    return DECIMAL_OK;
 }
 
+// MGL_RENDER_SCALE: read when a windowing layer turns it on for a context, so
+// nothing about a context changes unless both the variable and the layer ask
 float MGLenableRenderScale(GLMContext ctx)
 {
     const char *v = getenv("MGL_RENDER_SCALE"), *filter = getenv("MGL_RENDER_SCALE_FILTER");
@@ -619,26 +626,38 @@ float MGLenableRenderScale(GLMContext ctx)
     if (v == NULL || *v == 0)
         return 1.0f;
 
-    if (!parseDecimal(v, &f))
+    // a refused value is echoed, but not all of a long one
+    const char *more = strlen(v) > 40 ? "..." : "";
+
+    switch (parseDecimal(v, &f))
     {
-        MGL_ERR("MGL: MGL_RENDER_SCALE=\"%s\" ignored: it is not a decimal number such as 0.67 "
-                "(digits and one point; no comma, sign, exponent or spaces), so the window is not scaled\n", v);
-        return 1.0f;
+        case DECIMAL_NOT_A_NUMBER:
+            MGL_ERR("MGL: MGL_RENDER_SCALE=\"%.40s%s\" ignored: it is not a decimal number such as 0.67 "
+                    "(digits and one point; no comma, sign, exponent or spaces), so the window is not scaled\n", v, more);
+            return 1.0f;
+
+        case DECIMAL_TOO_PRECISE:
+            MGL_ERR("MGL: MGL_RENDER_SCALE=\"%.40s%s\" ignored: it has more than 15 significant digits, "
+                    "so the window is not scaled\n", v, more);
+            return 1.0f;
     }
 
     if (!(f >= 0.5 && f <= 1.0))
     {
-        MGL_ERR("MGL: MGL_RENDER_SCALE=%s ignored: it takes a factor from 0.5 to 1, so the window is not scaled\n", v);
+        MGL_ERR("MGL: MGL_RENDER_SCALE=\"%.40s%s\" ignored: it takes a factor from 0.5 to 1, so the window is not scaled\n",
+                v, more);
         return 1.0f;
     }
 
-    if (f >= 1.0)
+    // below 1 as a double can still be 1 as the float the size is made from
+    if ((float)f >= 1.0f)
         return 1.0f;
 
     ctx->render_scale = (float)f;
     ctx->render_scale_linear = filter && !strcmp(filter, "linear");
     if (filter && *filter && strcmp(filter, "linear") && strcmp(filter, "metalfx"))
-        MGL_ERR("MGL: MGL_RENDER_SCALE_FILTER=\"%s\" ignored: it takes linear or metalfx; upscaling with metalfx\n", filter);
+        MGL_ERR("MGL: MGL_RENDER_SCALE_FILTER=\"%.40s%s\" ignored: it takes linear or metalfx; upscaling with metalfx\n",
+                filter, strlen(filter) > 40 ? "..." : "");
 
     return ctx->render_scale;
 }

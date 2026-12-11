@@ -4380,7 +4380,7 @@ GPU_TEST(framebuffer, render_scale_sizes_the_default_framebuffer_of_a_context_th
 
     // asks with it unset, 1, or out of range
     const char *values[] = { NULL, "1", "1.0", "0.3", "2", "abc", "0.5x", "", "0,5", " 0.5", "0.5 ", "5e-1",
-                             "0x0.8p0", "+0.5", ".", "nan", "inf", "0.5.5" };
+                             "0x0.8p0", "+0.5", ".", "nan", "inf", "0.5.5", "0.5000000000000001", "0.99999999" };
 
     for (size_t i = 0; i < sizeof values / sizeof values[0]; i++)
     {
@@ -4393,6 +4393,20 @@ GPU_TEST(framebuffer, render_scale_sizes_the_default_framebuffer_of_a_context_th
                   "MGL_RENDER_SCALE=%s: factor %g, reports %dx%d, viewport %dx%d",
                   values[i] ? values[i] : "(unset)", f, w, h, vp[2], vp[3]);
         destroyGLMContext(c);
+    }
+
+    // leading zeros are not significant digits: these are 0.5 written at the
+    // most precision taken (15 significant digits), and with extra zeros
+    {
+        const char *half[] = { "0.500000000000001", "000000000000000000.5", ".5", "0.50" };
+
+        for (size_t i = 0; i < sizeof half / sizeof half[0]; i++)
+        {
+            GLMContext c = scaleContext(half[i], 1, 200, 100, &f);
+
+            CHECK_MSG(f == 0.5f, "MGL_RENDER_SCALE=%s gives factor %g", half[i], f);
+            destroyGLMContext(c);
+        }
     }
 
     // in a decimal-comma locale the factor is still written with a point:
