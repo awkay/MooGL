@@ -2140,6 +2140,8 @@ struct GLMMetalFuncs {
     // the CPU copy has nothing newer for
     bool (*mtlRefreshTexture)(GLMContext glm_ctx, Texture *tex);
     void (*mtlInvalidateAttachments)(GLMContext glm_ctx, Framebuffer *fbo, GLuint mask);
+    // CGL's kCGLCPSurfaceOpacity: false for a surface the application made non-opaque
+    void (*mtlSetSurfaceOpaque)(GLMContext glm_ctx, bool opaque);
     bool (*mtlClearTexRegion)(GLMContext glm_ctx, Texture *tex, GLuint face, GLuint level, size_t x, size_t y, size_t z, size_t w, size_t h, size_t d, const void *texel);
     void (*mtlTexSubImage)(GLMContext glm_ctx, Texture *tex, Buffer *buf, size_t src_offset, size_t src_pitch, size_t src_image_size, size_t src_size, GLuint slice, GLuint level, size_t width, size_t height, size_t depth, size_t xoffset, size_t yoffset, size_t zoffset);
     void (*mtlCopyTexSubImage)(GLMContext glm_ctx, Texture *tex, GLint level, GLint xoffset, GLint yoffset, GLint slice, GLint x, GLint y, GLsizei width, GLsizei height);
@@ -2223,6 +2225,11 @@ typedef struct GLMContextRec_t {
     // single buffered, as a CGL pixel format without double buffering asks:
     // glFlush and glFinish show what was drawn
     bool present_on_flush;
+
+    // MGL_SWAP_UNDEFINED (environment or MGLset): the back buffer is undefined
+    // after a swap, as GLX, EGL's default and CGL without kCGLPFABackingStore
+    // allow; the window then copies no frame back into it
+    bool swap_undefined;
 
     // the GL version to report, when not 4.6: Apple's legacy CGL contexts
     // said 2.1, and old apps take the paths that number leads them down
@@ -2397,7 +2404,12 @@ enum {
     // test-only switches, for MGLset
     MGL_TEST_POISON_TEX_PARAMS,     // nonzero: the texture parameters a stage is sent are followed by 0xFF bytes
     MGL_TEST_SHOWN_TEXTURE,         // a GL texture name, or 0: each frame the window shows is also drawn into it, as into the drawable
-    MGL_TEST_UPSCALER_FAILS         // 1: MGL_RENDER_SCALE finds MetalFX missing; 2: making its scaler fails; 0: neither
+    MGL_TEST_UPSCALER_FAILS,        // 1: MGL_RENDER_SCALE finds MetalFX missing; 2: making its scaler fails; 0: neither
+
+    // context options, for MGLset and MGLget. Public: each has a fixed value
+    // that is never renumbered, so counters and test switches added above
+    // cannot move them; give a new option the next value explicitly
+    MGL_SWAP_UNDEFINED = 0x10000    // nonzero: the back buffer is undefined after a swap (initially the MGL_SWAP_UNDEFINED environment variable)
 };
 
 // One side of the default framebuffer of ctx's window for a window side of n

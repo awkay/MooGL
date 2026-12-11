@@ -1859,7 +1859,7 @@ GPU_TEST(buffer, an_unaligned_copy_out_of_a_staged_write_takes_the_cpu_path)
 {
     static const float green[4] = { 0, 1, 0, 1 };
     MGLTestTarget t;
-    GLuint p, vao, vbo, src, dst, waits;
+    GLuint p, vao, vbo, src, dst, waits, commits;
     unsigned char back[6];
 
     if (!mgl_target_create(&t, SW, SH, GL_RGBA8, 0)) SKIP("no target");
@@ -1870,9 +1870,15 @@ GPU_TEST(buffer, an_unaligned_copy_out_of_a_staged_write_takes_the_cpu_path)
     glBufferData(GL_COPY_WRITE_BUFFER, 64 * 1024, NULL, GL_DYNAMIC_DRAW);
     glBindBuffer(GL_COPY_READ_BUFFER, src);
 
+    // the CPU path sends the staged write and waits for it: one commit, and
+    // at most one wait (none is counted when the command buffer has already
+    // completed by the time it looks, which work this small can)
     waits = busyStat(MGL_STAT_GPU_WAITS);
+    commits = busyStat(MGL_STAT_COMMITS);
     glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 258, 2, 6);
-    CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - waits, 1);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_COMMITS) - commits, 1);
+    CHECK_MSG(busyStat(MGL_STAT_GPU_WAITS) - waits <= 1, "the copy waited %u times, want at most 1",
+              busyStat(MGL_STAT_GPU_WAITS) - waits);
 
     glGetBufferSubData(GL_COPY_WRITE_BUFFER, 2, sizeof back, back);
     CHECK(memcmp(back, (const unsigned char *)green + 2, sizeof back) == 0);
@@ -1886,7 +1892,7 @@ GPU_TEST(buffer, a_copy_into_a_small_buffer_out_of_a_staged_write_takes_the_cpu_
 {
     static const float blue[4] = { 0, 0, 1, 1 };
     MGLTestTarget t;
-    GLuint p, vao, vbo, src, dst, waits;
+    GLuint p, vao, vbo, src, dst, waits, commits;
     unsigned char c[4];
 
     if (!mgl_target_create(&t, SW, SH, GL_RGBA8, 0)) SKIP("no target");
@@ -1899,9 +1905,13 @@ GPU_TEST(buffer, a_copy_into_a_small_buffer_out_of_a_staged_write_takes_the_cpu_
     glBufferSubData(GL_COPY_WRITE_BUFFER, 0, sizeof blue, blue);
     glBindBuffer(GL_COPY_READ_BUFFER, src);
 
+    // as above: one commit, at most one wait
     waits = busyStat(MGL_STAT_GPU_WAITS);
+    commits = busyStat(MGL_STAT_COMMITS);
     glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 256, 0, 16);
-    CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - waits, 1);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_COMMITS) - commits, 1);
+    CHECK_MSG(busyStat(MGL_STAT_GPU_WAITS) - waits <= 1, "the copy waited %u times, want at most 1",
+              busyStat(MGL_STAT_GPU_WAITS) - waits);
 
     glBindBufferRange(GL_UNIFORM_BUFFER, 0, dst, 0, 16);
     glClearColor(0, 0, 0, 1);

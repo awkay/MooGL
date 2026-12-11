@@ -42,6 +42,7 @@
 #include "MGLContext.h"
 
 extern void *CppCreateMGLRendererHeadless(void *glm_ctx);
+extern void *CppCreateMGLRendererHeadlessSize(void *glm_ctx, int width, int height);
 
 /* ---------- the scenarios ---------- */
 
@@ -84,6 +85,11 @@ extern const BenchScenario bench_upscale_fill_s050;
 extern const BenchScenario bench_upscale_present_s100;
 extern const BenchScenario bench_upscale_present_s050;
 extern const BenchScenario bench_upscale_present_lin050;
+extern const BenchScenario bench_swap_full_redraw;
+extern const BenchScenario bench_swap_full_redraw_undefined;
+extern const BenchScenario bench_swap_full_redraw_clear;
+extern const BenchScenario bench_swap_full_redraw_invalidate;
+extern const BenchScenario bench_swap_full_redraw_blit;
 
 static const BenchScenario *const kScenarios[] = {
     &bench_draws_texture_switch,
@@ -117,6 +123,11 @@ static const BenchScenario *const kScenarios[] = {
     &bench_gpu_fill_2560_x4,
     &bench_gpu_fill_2560_x16,
     &bench_gpu_fill_2560_x64,
+    &bench_swap_full_redraw,
+    &bench_swap_full_redraw_undefined,
+    &bench_swap_full_redraw_clear,
+    &bench_swap_full_redraw_invalidate,
+    &bench_swap_full_redraw_blit,
     &bench_present_vsync,
     &bench_upscale_fill_s100,
     &bench_upscale_fill_s075,
@@ -474,7 +485,8 @@ static void run_one(const BenchScenario *sc, Result *r)
     }
 
     MGLsetCurrentContext(ctx);
-    if (!CppCreateMGLRendererHeadless(ctx))
+    if (!(sc->width ? CppCreateMGLRendererHeadlessSize(ctx, sc->width, sc->height)
+                    : CppCreateMGLRendererHeadless(ctx)))
     {
         append_problem(r, "headless renderer failed");
         loud(sc->name, r->problem);

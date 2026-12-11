@@ -4422,3 +4422,419 @@ GPU_TEST(framebuffer, render_scale_sizes_the_default_framebuffer_of_a_context_th
         setenv("MGL_RENDER_SCALE", saved, 1);
     free(saved);
 }
+
+static GLuint back_buffer_restores(void)
+{
+    GLuint n = 0;
+
+    MGLget(NULL, MGL_STAT_BACK_BUFFER_RESTORES, &n);
+    return n;
+}
+
+// A pixel of the window's buffer buf at (x, y)
+static void window_pixel(GLenum buf, int x, int y, GLubyte px[4])
+{
+    glReadBuffer(buf);
+    glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glReadBuffer(GL_BACK);
+}
+
+static int window_pixel_is(GLenum buf, int x, int y, int r, int g, int b)
+{
+    GLubyte px[4];
+
+    window_pixel(buf, x, y, px);
+    return px[0] == r && px[1] == g && px[2] == b;
+}
+
+// a solid colour over the window, or over its left half
+static void draw_window_colour(GLuint prog, GLfloat r, GLfloat g, GLfloat b, bool left_half)
+{
+    GLint vp[4];
+
+    glGetIntegerv(GL_VIEWPORT, vp);
+    if (left_half)
+    {
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, 0, vp[2] / 2, vp[3]);
+    }
+    glUseProgram(prog);
+    glUniform4f(glGetUniformLocation(prog, "colour"), r, g, b, 1.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_SCISSOR_TEST);
+}
+
+// Guard, not a regression test: without MGL_SWAP_UNDEFINED the back buffer
+// keeps the frame shown across a swap (MGL's choice; GLX and EGL leave it
+// undefined), copied in when a frame draws over part of it without clearing.
+// It passes without the MGL_SWAP_UNDEFINED work and must keep passing.
+GPU_TEST(framebuffer, a_swap_keeps_the_frame_shown_in_back_by_default)
+{
+    GLuint prog = solid_colour_program(), vao, vbo, before;
+    GLint vp[4];
+
+    if (!prog)
+        return;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+    glViewport(0, 0, 64, 64);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    vao = mgl_fullscreen_quad(&vbo);
+    CHECK(vao != 0);
+
+    clear_default_buffer(GL_BACK, 1, 0, 0);
+    MGLswapBuffers(NULL);
+    before = back_buffer_restores();
+    draw_window_colour(prog, 0, 1, 0, true);
+    CHECK_MSG(window_pixel_is(GL_BACK, vp[2] / 4, vp[3] / 2, 0, 255, 0), "the half drawn is not green");
+    CHECK_MSG(window_pixel_is(GL_BACK, 3 * vp[2] / 4, vp[3] / 2, 255, 0, 0),
+              "the half not drawn lost the red frame shown");
+    CHECK_EQ_UINT(back_buffer_restores() - before, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    glClearColor(0, 0, 0, 0);
+}
+
+// MGL_SWAP_UNDEFINED: the back buffer is undefined after a swap, as GLX,
+// EGL_BUFFER_DESTROYED and CGL without kCGLPFABackingStore have it. Nothing is
+// copied into it, and an application that redraws all of it draws correctly.
+GPU_TEST(framebuffer, swap_undefined_copies_nothing_into_the_back_buffer)
+{
+    GLuint prog = solid_colour_program(), vao, vbo, before, was = 1;
+    GLint vp[4];
+
+    if (!prog)
+        return;
+
+    // a public option: its value is fixed, whatever counters are added
+    CHECK_EQ_UINT(MGL_SWAP_UNDEFINED, 0x10000);
+    MGLget(NULL, MGL_SWAP_UNDEFINED, &was);
+    CHECK_MSG(was == 0, "MGL_SWAP_UNDEFINED is on before the test turned it on");
+    MGLset(NULL, MGL_SWAP_UNDEFINED, 1);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+    glViewport(0, 0, 64, 64);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    vao = mgl_fullscreen_quad(&vbo);
+    CHECK(vao != 0);
+
+    clear_default_buffer(GL_BACK, 1, 0, 0);
+    MGLswapBuffers(NULL);
+    before = back_buffer_restores();
+
+    // a frame drawn over all of the window, then blended over half of it
+    draw_window_colour(prog, 0, 1, 0, false);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+    draw_window_colour(prog, 0, 0, 1, true);
+    glDisable(GL_BLEND);
+    CHECK_MSG(window_pixel_is(GL_BACK, vp[2] / 4, vp[3] / 2, 0, 255, 255), "the blended half is not cyan");
+    CHECK_MSG(window_pixel_is(GL_BACK, 3 * vp[2] / 4, vp[3] / 2, 0, 255, 0), "the other half is not green");
+    MGLswapBuffers(NULL);
+    CHECK_MSG(window_pixel_is(GL_FRONT, vp[2] / 4, vp[3] / 2, 0, 255, 255) &&
+              window_pixel_is(GL_FRONT, 3 * vp[2] / 4, vp[3] / 2, 0, 255, 0),
+              "the frame shown is not the frame drawn");
+
+    // reading the back buffer after a swap copies nothing either
+    {
+        GLubyte px[4];
+
+        window_pixel(GL_BACK, 4, 4, px);
+    }
+    CHECK_EQ_UINT(back_buffer_restores() - before, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    MGLset(NULL, MGL_SWAP_UNDEFINED, 0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    glClearColor(0, 0, 0, 0);
+}
+
+// GL 4.6 17.4.4: glInvalidateFramebuffer of the window's COLOR (BACK_LEFT
+// when double-buffered) makes the back buffer's contents undefined, so the
+// frame it owes after a swap is not copied in. FRONT or DEPTH alone leave the
+// debt.
+GPU_TEST(framebuffer, invalidating_the_window_back_buffer_drops_the_frame_it_owes)
+{
+    static const GLenum colour[] = { GL_COLOR }, back_left[] = { GL_BACK_LEFT };
+    static const GLenum others[] = { GL_FRONT_LEFT, GL_DEPTH, GL_STENCIL };
+    GLuint prog = solid_colour_program(), vao, vbo, before;
+    GLint vp[4];
+
+    if (!prog)
+        return;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+    glViewport(0, 0, 64, 64);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    vao = mgl_fullscreen_quad(&vbo);
+    CHECK(vao != 0);
+
+    // COLOR, then BACK_LEFT: a whole-window draw after it costs no copy
+    for (int i = 0; i < 2; i++)
+    {
+        clear_default_buffer(GL_BACK, 1, 0, 0);
+        MGLswapBuffers(NULL);
+        before = back_buffer_restores();
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, i ? back_left : colour);
+        draw_window_colour(prog, 0, 1, 0, false);
+        CHECK_MSG(window_pixel_is(GL_BACK, vp[2] / 2, vp[3] / 2, 0, 255, 0),
+                  "after invalidating %s, the window drawn is not green", i ? "BACK_LEFT" : "COLOR");
+        CHECK_MSG(back_buffer_restores() == before, "invalidating %s still copied the frame shown into BACK",
+                  i ? "BACK_LEFT" : "COLOR");
+    }
+
+    // FRONT, depth and stencil: BACK still keeps the frame shown
+    clear_default_buffer(GL_BACK, 1, 0, 0);
+    MGLswapBuffers(NULL);
+    before = back_buffer_restores();
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 3, others);
+    draw_window_colour(prog, 0, 1, 0, true);
+    CHECK_MSG(window_pixel_is(GL_BACK, 3 * vp[2] / 4, vp[3] / 2, 255, 0, 0),
+              "invalidating FRONT, DEPTH and STENCIL lost BACK's copy of the frame shown");
+    CHECK_EQ_UINT(back_buffer_restores() - before, 1);
+
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    glClearColor(0, 0, 0, 0);
+}
+
+// A blit that overwrites all of BACK after a swap (GL 4.6 18.3.1: every
+// destination pixel it covers is written, write masks do not apply) needs no
+// copy of the frame shown first; a scissored one, or one whose source does not
+// reach every pixel, still keeps the rest
+GPU_TEST(framebuffer, a_blit_over_all_of_the_window_copies_nothing_into_back)
+{
+    MGLTestTarget blue;
+    GLuint before;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+    CHECK(mgl_target_create(&blue, 64, 64, GL_RGBA8, 0));
+    mgl_target_bind(&blue);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    // stretched over more than the window, with colour writes masked, which a
+    // blit ignores: every pixel of BACK is written
+    clear_default_buffer(GL_BACK, 1, 0, 0);
+    MGLswapBuffers(NULL);
+    before = back_buffer_restores();
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, blue.fbo);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glBlitFramebuffer(0, 0, 64, 64, 0, 0, 8192, 8192, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    CHECK_MSG(window_pixel_is(GL_BACK, 10, 10, 0, 0, 255) && window_pixel_is(GL_BACK, 40, 40, 0, 0, 255),
+              "a blit over all of the window did not leave it blue");
+    CHECK_MSG(back_buffer_restores() == before, "a blit over all of BACK still copied the frame shown into it first");
+
+    // scissored to the left half: the right half keeps the frame shown
+    clear_default_buffer(GL_BACK, 1, 0, 0);
+    MGLswapBuffers(NULL);
+    before = back_buffer_restores();
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, blue.fbo);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 32, 8192);
+    glBlitFramebuffer(0, 0, 64, 64, 0, 0, 8192, 8192, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    CHECK_MSG(window_pixel_is(GL_BACK, 10, 10, 0, 0, 255), "the scissored blit did not write the left half");
+    CHECK_MSG(window_pixel_is(GL_BACK, 48, 10, 255, 0, 0), "the scissored blit lost the frame shown outside it");
+    CHECK_EQ_UINT(back_buffer_restores() - before, 1);
+
+    // a source that reaches only part of the window: the rest keeps the frame
+    clear_default_buffer(GL_BACK, 1, 0, 0);
+    MGLswapBuffers(NULL);
+    before = back_buffer_restores();
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, blue.fbo);
+    glBlitFramebuffer(0, 0, 64, 64, 0, 0, 32, 32, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    CHECK_MSG(window_pixel_is(GL_BACK, 48, 48, 255, 0, 0), "a small blit lost the frame shown outside it");
+    CHECK_EQ_UINT(back_buffer_restores() - before, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    mgl_target_destroy(&blue);
+    glClearColor(0, 0, 0, 0);
+}
+
+// The tests below look for a pass on BACK that wrongly does not load it
+// (DontCare). On this tile-based GPU a tile the pass draws nothing into keeps
+// its old pixels whatever the load, so each one draws a pixel in the same tile
+// as the pixel it checks: that tile is then loaded or left undefined.
+
+static void window_setup(GLuint *vao, GLuint *vbo)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDrawBuffer(GL_BACK);
+    glReadBuffer(GL_BACK);
+    glViewport(0, 0, 64, 64);
+    *vao = mgl_fullscreen_quad(vbo);
+}
+
+// one colour into a scissored rectangle of the window
+static void draw_window_rect(GLuint prog, int x, int y, int w, int h, GLfloat r, GLfloat g, GLfloat b)
+{
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(x, y, w, h);
+    glUseProgram(prog);
+    glUniform4f(glGetUniformLocation(prog, "colour"), r, g, b, 1.0f);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDisable(GL_SCISSOR_TEST);
+}
+
+static void window_teardown(GLuint prog, GLuint vao, GLuint vbo)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    glClearColor(0, 0, 0, 0);
+}
+
+// GL 4.6 17.4.4 makes undefined only what BACK held before the invalidate.
+// Passes end lazily, so the window's pass can still be open while an FBO is
+// bound for drawing; an invalidate of the window through the read binding
+// then must not throw away the draws that join that pass afterwards.
+GPU_TEST(framebuffer, an_invalidate_of_the_window_through_the_read_binding_keeps_later_draws)
+{
+    static const GLenum colour[] = { GL_COLOR };
+    GLuint prog = solid_colour_program(), vao, vbo;
+    MGLTestTarget other;
+
+    if (!prog)
+        return;
+    window_setup(&vao, &vbo);
+    CHECK(mgl_target_create(&other, 64, 64, GL_RGBA8, 0));
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    clear_default_buffer(GL_BACK, 1, 0, 0);
+    MGLswapBuffers(NULL);
+
+    draw_window_colour(prog, 0, 1, 0, false);               // green, the window's pass stays open
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, other.fbo);
+    glInvalidateFramebuffer(GL_READ_FRAMEBUFFER, 1, colour); // the read binding is the window
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    draw_window_colour(prog, 0, 0, 1, true);                // blue, left half, the same pass
+    CHECK(window_pixel_is(GL_BACK, 16, 32, 0, 0, 255));
+    draw_window_rect(prog, 17, 33, 1, 1, 1, 1, 0);          // a new pass touching that tile
+    CHECK_MSG(window_pixel_is(GL_BACK, 16, 32, 0, 0, 255), "the blue drawn after the invalidate was lost");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    mgl_target_destroy(&other);
+    window_teardown(prog, vao, vbo);
+}
+
+// An invalidate while the window's own pass is open is ignored (that pass has
+// chosen how it loads): what the pass draws after it is kept by the next one
+GPU_TEST(framebuffer, an_invalidate_while_the_window_pass_is_open_is_ignored)
+{
+    static const GLenum colour[] = { GL_COLOR };
+    GLuint prog = solid_colour_program(), vao, vbo;
+    GLubyte px[4];
+
+    if (!prog)
+        return;
+    window_setup(&vao, &vbo);
+    clear_default_buffer(GL_BACK, 1, 0, 0);
+    MGLswapBuffers(NULL);
+    draw_window_colour(prog, 0, 1, 0, false);               // green, the pass stays open
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, colour);
+    draw_window_rect(prog, 0, 0, 34, 64, 0, 0, 1);          // blue, x 0..33, the same pass
+    window_pixel(GL_BACK, 0, 0, px);                        // ends the pass
+    draw_window_rect(prog, 34, 33, 1, 1, 1, 1, 0);          // a new pass touching the tile
+    CHECK_MSG(window_pixel_is(GL_BACK, 33, 32, 0, 0, 255), "the pass open at the invalidate lost its draws");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    window_teardown(prog, vao, vbo);
+}
+
+// After an invalidate, what one pass draws into BACK is kept by the next
+GPU_TEST(framebuffer, draws_after_an_invalidate_survive_the_next_pass)
+{
+    static const GLenum colour[] = { GL_COLOR };
+    GLuint prog = solid_colour_program(), vao, vbo;
+    GLubyte px[4];
+
+    if (!prog)
+        return;
+    window_setup(&vao, &vbo);
+    clear_default_buffer(GL_BACK, 1, 0, 0);
+    MGLswapBuffers(NULL);
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, colour);
+    draw_window_rect(prog, 0, 0, 34, 64, 0, 0, 1);          // blue, x 0..33
+    window_pixel(GL_BACK, 0, 0, px);                        // ends the pass
+    draw_window_rect(prog, 34, 33, 1, 1, 0, 1, 0);          // a new pass touching the tile
+    CHECK_MSG(window_pixel_is(GL_BACK, 33, 32, 0, 0, 255), "the next pass lost what was drawn after the invalidate");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    window_teardown(prog, vao, vbo);
+}
+
+// A blit into BACK after an invalidate is kept by the next pass on BACK
+GPU_TEST(framebuffer, a_blit_into_back_after_an_invalidate_survives_the_next_pass)
+{
+    static const GLenum colour[] = { GL_COLOR };
+    GLuint prog = solid_colour_program(), vao, vbo;
+    MGLTestTarget blue;
+
+    if (!prog)
+        return;
+    window_setup(&vao, &vbo);
+    CHECK(mgl_target_create(&blue, 64, 64, GL_RGBA8, 0));
+    mgl_target_bind(&blue);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    clear_default_buffer(GL_BACK, 1, 0, 0);
+    MGLswapBuffers(NULL);
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, colour);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, blue.fbo);
+    glBlitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    mgl_target_bind(&blue);                                 // a pass on another target between
+    draw_window_colour(prog, 1, 1, 0, false);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    draw_window_rect(prog, 57, 33, 1, 1, 0, 1, 0);          // a new pass on BACK touching the tile
+    CHECK_MSG(window_pixel_is(GL_BACK, 56, 32, 0, 0, 255), "a blit into the invalidated BACK was lost by the draw after it");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    mgl_target_destroy(&blue);
+    window_teardown(prog, vao, vbo);
+}
+
+// An invalidate of BACK before a swap is of the old BACK: after the swap the
+// new BACK owes the frame shown as usual, and a partial draw keeps the rest
+GPU_TEST(framebuffer, an_invalidate_before_a_swap_does_not_reach_the_next_frame)
+{
+    static const GLenum colour[] = { GL_COLOR };
+    GLuint prog = solid_colour_program(), vao, vbo, before;
+    GLubyte px[4];
+
+    if (!prog)
+        return;
+    window_setup(&vao, &vbo);
+    clear_default_buffer(GL_BACK, 1, 0, 0);
+    MGLswapBuffers(NULL);
+    draw_window_colour(prog, 0, 1, 0, false);               // green, the frame to be shown
+    window_pixel(GL_BACK, 0, 0, px);                        // ends the pass
+    glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, colour);
+    MGLswapBuffers(NULL);
+    before = back_buffer_restores();
+    draw_window_rect(prog, 0, 0, 34, 64, 0, 0, 1);          // blue, x 0..33
+    CHECK_EQ_UINT(back_buffer_restores() - before, 1);
+    CHECK_MSG(window_pixel_is(GL_BACK, 34, 32, 0, 255, 0), "the next frame lost the frame shown");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    window_teardown(prog, vao, vbo);
+}

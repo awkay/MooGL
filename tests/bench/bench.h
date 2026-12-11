@@ -37,6 +37,8 @@ typedef struct BenchScenario {
     // window and its context, and present swaps it. Such a scenario opens a
     // window on the display, so it runs only when --filter names it.
     void (*present)(void *st);
+    // The headless window's size in pixels; 0 for the default 1024x768.
+    int width, height;
 } BenchScenario;
 
 // Records why setup failed; mgl_bench prints it.

@@ -579,6 +579,8 @@ static bool bufferShadowable(Program *p)
     // single-buffered window shows when it has no FRONT yet
     id<MTLTexture> _lastDefaultTarget;
     bool _backOwes;                       // BACK has yet to take the frame shown at the last swap
+    bool _backInvalid;                    // glInvalidateFramebuffer named BACK; nothing has written it since
+    bool _surfaceTransparent;             // kCGLCPSurfaceOpacity 0: the layer is not opaque
     id<MTLTexture> _windowDepth, _windowStencil;   // the window's one depth and stencil buffer
     bool _cbUsed;                         // something was recorded on, or tied to, _currentCommandBuffer
     id<MTLCommandBuffer> _lastCommitted;  // the last of MGL's main command buffers committed, for glFinish
@@ -6867,6 +6869,31 @@ static void readableSpan(long s0, long sw, long d0, long dw, long size, long *c0
                 window[windows++] = ds;
         }
 
+        // a blit that overwrites every pixel of BACK makes the frame it owes
+        // moot: GL 4.6 18.3.1, a blit writes each destination pixel it covers
+        // whatever the write masks, so only the scissor and the part of the
+        // source that can be read limit what it covers. The debt is dropped
+        // only once the blit into BACK has been encoded: one that fails leaves
+        // it, to be paid as before
+        id<MTLTexture> back = _drawBuffers[_BACK].drawbuffer;
+        bool covers = false;
+
+        if (_backOwes && drawfbo == NULL && readtexid && back && windows && window[windows - 1] == _BACK)
+        {
+            long cx0, cx1, cy0, cy1;
+
+            readableSpan(srcX0, sw, dstX0, dw, (long)readtexid.width, &cx0, &cx1);
+            readableSpan(srcY0, sh, dstY0, dh, (long)readtexid.height, &cy0, &cy1);
+            if (ctx->state.caps.scissor_test)
+            {
+                cx0 = MAX(cx0, (long)ctx->state.scissor[0].x);
+                cy0 = MAX(cy0, (long)ctx->state.scissor[0].y);
+                cx1 = MIN(cx1, (long)ctx->state.scissor[0].x + ctx->state.scissor[0].width);
+                cy1 = MIN(cy1, (long)ctx->state.scissor[0].y + ctx->state.scissor[0].height);
+            }
+            covers = cx0 <= 0 && cy0 <= 0 && cx1 >= (long)back.width && cy1 >= (long)back.height;
+        }
+
         for (int k = 0; readtexid && k < (drawfbo ? MAX_COLOR_ATTACHMENTS : windows); k++)
         {
             id<MTLTexture> drawtexid = nil;
@@ -6874,8 +6901,13 @@ static void readableSpan(long s0, long sw, long d0, long dw, long size, long *c0
 
             if (drawfbo == NULL)
             {
-                // BACK takes the frame shown before either buffer changes
-                [self payBackDebt];
+                // BACK takes the frame shown before either buffer changes,
+                // unless this blit writes all of it
+                if (!covers)
+                    [self payBackDebt];
+                // what the blit writes into BACK is kept
+                if (window[k] == _BACK)
+                    _backInvalid = false;
                 drawtexid = _lastDefaultTarget = [self defaultBuffer: window[k]];
                 if (window[k] == _FRONT && !ctx->present_on_flush)
                     drawtexid = _lastDefaultTarget = [self frontToWrite];
@@ -6939,7 +6971,15 @@ static void readableSpan(long s0, long sw, long d0, long dw, long size, long *c0
                                    linear: filter == GL_LINEAR && !(sw == dw && sh == dh)] == false)
             {
                 ctx->error_func(ctx, __FUNCTION__, GL_INVALID_OPERATION);
+                continue;
             }
+
+            // all of BACK is written: the frame it owed is moot. Not
+            // reached when the blit fails, which leaves the debt to be paid
+            // as before (checked by forcing shaderBlitFrom: to fail; nothing
+            // a test can do through GL makes it fail)
+            if (covers && drawfbo == NULL && window[k] == _BACK)
+                _backOwes = false;
         }
     }
 
@@ -9436,8 +9476,9 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
         return false;
     }
 
-    // a pass on the window's buffers: BACK may still owe the frame last shown
-    if (_backOwes && ctx->state.framebuffer == NULL)
+    // a pass on the window's buffers: BACK may still owe the frame last shown,
+    // or its contents may be undefined
+    if ((_backOwes || _backInvalid) && ctx->state.framebuffer == NULL)
         [self settleBackDebtFor: _renderPassDescriptor];
 
     MGL_NSDEBUG(@"MGL DEBUG: About to create render encoder with descriptor and command buffer");
@@ -16999,6 +17040,13 @@ void mtlSetView(GLMContext glm_ctx, void *view)
     }
 }
 
+void mtlSetSurfaceOpaque(GLMContext glm_ctx, bool opaque)
+{
+    @autoreleasepool {
+        [(__bridge id) glm_ctx->mtl_funcs.mtlObj mtlSetSurfaceOpaque: opaque];
+    }
+}
+
 // for CGL: see mtlSetView: sublayer:
 void mtlSetSublayerView(GLMContext glm_ctx, void *view)
 {
@@ -17694,6 +17742,11 @@ static void addSpare(NSMutableArray<id<MTLTexture>> *pool, id<MTLTexture> t)
 
     _backOwes = false;
 
+    // BACK's contents are undefined: after a swap, when the application said
+    // it does not need them kept (MGL_SWAP_UNDEFINED), or after it invalidated BACK
+    if (ctx->swap_undefined || _backInvalid)
+        return;
+
     id<MTLTexture> back = _drawBuffers[_BACK].drawbuffer, front = _drawBuffers[_FRONT].drawbuffer;
 
     // a resize since: GL has nothing to keep
@@ -17710,11 +17763,14 @@ static void addSpare(NSMutableArray<id<MTLTexture>> *pool, id<MTLTexture> t)
 
 // A pass about to start on the window: a clear of all of BACK (a clear load
 // action, or one whose old contents are invalidated) makes the debt moot; any
-// other use of BACK, or a change to FRONT, which holds the frame owed, pays it
+// other use of BACK, or a change to FRONT, which holds the frame owed, pays it.
+// When BACK's contents are undefined (MGL_SWAP_UNDEFINED after a swap, or
+// glInvalidateFramebuffer) the pass does not load BACK, and nothing is copied.
 - (void) settleBackDebtFor: (MTLRenderPassDescriptor *) pass
 {
     id<MTLTexture> back = _drawBuffers[_BACK].drawbuffer, front = _drawBuffers[_FRONT].drawbuffer;
     bool usesBack = false, clearsBack = false, changesFront = false;
+    bool undefined = _backInvalid || (_backOwes && ctx->swap_undefined);
 
     for (int i = 0; i < 2; i++)
     {
@@ -17727,6 +17783,8 @@ static void addSpare(NSMutableArray<id<MTLTexture>> *pool, id<MTLTexture> t)
         else if (a.texture == back)
         {
             usesBack = true;
+            if (undefined && a.loadAction == MTLLoadActionLoad)
+                a.loadAction = MTLLoadActionDontCare;
             clearsBack = a.loadAction != MTLLoadActionLoad;
         }
     }
@@ -17735,6 +17793,10 @@ static void addSpare(NSMutableArray<id<MTLTexture>> *pool, id<MTLTexture> t)
         [self payBackDebt];
     else if (usesBack)
         _backOwes = false;
+
+    // what the pass draws into BACK is kept from here on
+    if (usesBack)
+        _backInvalid = false;
 }
 
 // FRONT becomes the frame shown; queued says the present queue holds it and
@@ -17786,6 +17848,7 @@ static void addSpare(NSMutableArray<id<MTLTexture>> *pool, id<MTLTexture> t)
     _drawBuffers[_BACK].height = (GLuint)next.height;
     _lastDefaultTarget = next;
     _backOwes = true;
+    _backInvalid = false;
 }
 
 // MetalFX's spatial scaler descriptor class, or nil where MetalFX is missing
@@ -20006,10 +20069,44 @@ static NSUInteger regionSlice(Texture *tex, GLuint face, size_t y, size_t z, siz
     return true;
 }
 
+// glInvalidateFramebuffer named the window's back buffer (GL 4.6 17.4.4: its
+// contents become undefined): the next pass on BACK does not load it and, if
+// BACK owes the frame shown, that frame is not copied in.
+//
+// Callable at any time from the context's thread, whatever is bound: it
+// records that BACK's present contents are undefined, unless a pass drawing
+// into BACK is open, in which case it does nothing. That pass has chosen how
+// it loads, and draws that join it after the invalidate must be kept, so the
+// test is the open pass's attachments, never the draw binding (the window's
+// pass can still be open while an FBO is bound). Ignoring an invalidate is
+// always allowed: it only permits the contents to be discarded. Not for a
+// single-buffered window, whose COLOR is FRONT_LEFT (the caller filters it).
+- (void) noteBackInvalidated
+{
+    id<MTLTexture> back = _drawBuffers[_BACK].drawbuffer;
+
+    if (_currentRenderEncoder && back)
+        for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+            if (_renderPassDescriptor.colorAttachments[i].texture == back)
+                return;
+    _backInvalid = true;
+}
+
 - (void) invalidateAttachments: (Framebuffer *) fbo mask: (GLuint) mask
 {
     // a pass already open on it has chosen how it loads
-    _invalidFbo = (_currentRenderEncoder && ctx->state.framebuffer == fbo) ? NULL : fbo;
+    bool open = _currentRenderEncoder && ctx->state.framebuffer == fbo;
+
+    // the window: colour bit 0 is its back buffer; the hook decides from the
+    // open pass itself
+    if (fbo == NULL)
+    {
+        if (mask & 1u)
+            [self noteBackInvalidated];
+        return;
+    }
+
+    _invalidFbo = open ? NULL : fbo;
     _invalidMask = mask;
 }
 
@@ -21586,6 +21683,7 @@ void mtlMultiDrawElementsIndirect(GLMContext glm_ctx, GLenum mode, GLenum type, 
     glm_ctx->mtl_funcs.mtlRefreshTexture = mtlRefreshTexture;
     glm_ctx->mtl_funcs.mtlClearTexRegion = mtlClearTexRegion;
     glm_ctx->mtl_funcs.mtlInvalidateAttachments = mtlInvalidateAttachments;
+    glm_ctx->mtl_funcs.mtlSetSurfaceOpaque = mtlSetSurfaceOpaque;
 
     glm_ctx->mtl_funcs.mtlDrawArrays = mtlDrawArrays;
     glm_ctx->mtl_funcs.mtlDrawElements = mtlDrawElements;
@@ -21715,6 +21813,40 @@ static CGFloat viewScale(NSView *view)
     return scale < 1.0 ? 1.0 : scale;
 }
 
+// GL surfaces on macOS are opaque unless the application asks for one that
+// is not: kCGLCPSurfaceOpacity 0 through CGL or NSOpenGL, or a window it made
+// non-opaque (GLFW_TRANSPARENT_FRAMEBUFFER and SDL_WINDOW_TRANSPARENT both make
+// the NSWindow so). Alpha in an opaque surface does not show the desktop
+// through. An opaque layer is also what lets a full-screen window go to the
+// display directly instead of through the window server's compositor.
+// Main thread: it asks AppKit about the window.
+- (void) updateLayerOpacity
+{
+    if (_layer == nil)
+        return;
+
+    NSWindow *w = [_view window];
+    BOOL opaque = !_surfaceTransparent && (w == nil || [w isOpaque]);
+
+    if (_layer.opaque == opaque)
+        return;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions: YES];
+    _layer.opaque = opaque;
+    [CATransaction commit];
+}
+
+- (void) mtlSetSurfaceOpaque: (bool) opaque
+{
+    _surfaceTransparent = !opaque;
+
+    if ([NSThread isMainThread])
+        [self updateLayerOpacity];
+    else
+        dispatch_async(dispatch_get_main_queue(), ^{ [self updateLayerOpacity]; });
+}
+
 // Moves the window's layer to another view, as NSOpenGLContext's setView
 // does. Needs the main thread, like any AppKit view change.
 - (void) mtlSetView: (NSView *) view
@@ -21754,6 +21886,7 @@ static CGFloat viewScale(NSView *view)
         [view setLayerContentsRedrawPolicy: NSViewLayerContentsRedrawDuringViewResize];
     }
     [CATransaction commit];
+    [self updateLayerOpacity];
 
     if (ctx->mtl_funcs.mtlView)
         CFBridgingRelease(ctx->mtl_funcs.mtlView);
@@ -22092,6 +22225,7 @@ static CGSize framebufferSizeFor(GLMContext c, CGSize drawable)
     [_view setLayer: _layer];
     [_view setWantsLayer: YES];
     [_view setLayerContentsRedrawPolicy: NSViewLayerContentsRedrawDuringViewResize];
+    [self updateLayerOpacity];
 
     MGL_NSINFO(@"MGL INFO: metal layer %.0fx%.0f scale %.0f drawable %.0fx%.0f",
           bounds.size.width, bounds.size.height, scaleFactor,

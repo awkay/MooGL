@@ -268,6 +268,7 @@ Set these when starting a program. Variables starting `MTL_` are Apple's Metal s
 | `MGL_RENDER_SCALE_FILTER=linear` | Upscales with bilinear filtering instead of MetalFX's spatial scaler. |
 | `MGL_BUILD_TIMES=1` | Prints at exit how long shader compiles, links, translation, Metal compiles and pipelines took. |
 | `MGL_DEBUG_FRAMES=n` | Prints every n seconds one frame's clears, draws and blits with their state. |
+| `MGL_SWAP_UNDEFINED=1` | The window's back buffer is undefined after a swap, as GL allows: MooGL no longer copies the frame shown back into it. It helps a program that redraws the whole window every frame without clearing it first (about 0.12 ms of GPU time per swap at 2560x1600). It breaks a program that relies on the back buffer surviving a swap, for example one that redraws only part of the window. Only the back buffer's colour is affected; a CGL context whose pixel format asks for `kCGLPFABackingStore` keeps it anyway. |
 | `MGL_SHADER_CACHE=0` | Turns the shader cache off. |
 | `MGL_SHADER_CACHE_DIR=path` | Keeps the cache in `path` instead of `~/Library/Caches/MooGL/<program>`. |
 | `MGL_SHADER_CACHE_MAX_MB=n` | The cache folder's size cap (default 256). |

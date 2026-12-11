@@ -48,6 +48,9 @@ void MGLsetCurrentContext(GLMContext ctx);
 void MGLswapBuffers(GLMContext ctx);
 void MGLsetSwapInterval(GLMContext ctx, int interval);
 void mglSetPresentOnFlush(GLMContext ctx, bool on);
+void mglSetSurfaceOpaque(GLMContext ctx, bool opaque);
+bool mglSwapUndefinedFromEnvironment(void);
+void mglSetSwapUndefined(GLMContext ctx, bool on);
 void mglSetReportedVersion(GLMContext ctx, int major, int minor);
 void *CppCreateMGLRendererHeadless(void *glm_ctx);
 void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels);
@@ -94,6 +97,7 @@ struct _CGLPixelFormatObject {
     GLuint refs;
     GLint depth, stencil, profile;
     GLboolean double_buffer;
+    GLboolean backing_store;    // kCGLPFABackingStore: BACK must keep its contents across a swap
 };
 
 struct _CGLContextObject {
@@ -180,6 +184,7 @@ CGLError CGLChoosePixelFormat(const CGLPixelFormatAttribute *attribs, CGLPixelFo
             case kCGLPFADepthSize: p->depth = value; break;
             case kCGLPFAStencilSize: p->stencil = value; break;
             case kCGLPFADoubleBuffer: p->double_buffer = 1; break;
+            case kCGLPFABackingStore: p->backing_store = 1; break;
             case kCGLPFAOpenGLProfile:
                 if (value != kCGLOGLPVersion_Legacy && value != kCGLOGLPVersion_GL3_Core &&
                     value != kCGLOGLPVersion_GL4_Core)
@@ -254,6 +259,9 @@ CGLError CGLDescribePixelFormat(CGLPixelFormatObj pix, GLint pix_num, CGLPixelFo
         case kCGLPFADepthSize: *value = pix->depth > 0 ? 32 : 0; break;
         case kCGLPFAStencilSize: *value = pix->stencil > 0 ? 8 : 0; break;
         case kCGLPFADoubleBuffer: *value = pix->double_buffer; break;
+        // BACK keeps the frame shown across a swap unless MGL_SWAP_UNDEFINED
+        // is set, and a format that asks for it keeps it even then
+        case kCGLPFABackingStore: *value = pix->backing_store || !mglSwapUndefinedFromEnvironment(); break;
         case kCGLPFAOpenGLProfile: *value = pix->profile; break;
         case kCGLPFAAccelerated: *value = 1; break;
         case kCGLPFAVirtualScreenCount: *value = 1; break;
@@ -314,6 +322,18 @@ CGLError CGLCreateContext(CGLPixelFormatObj pix, CGLContextObj share, CGLContext
     c->surface_order = 1;
     MGLsetSwapInterval(c->glm, 1);
     mglSetPresentOnFlush(c->glm, !pix->double_buffer);
+    // kCGLPFABackingStore asks for BACK to survive a swap ("back buffer
+    // contents are valid after swap", CGLTypes.h), which MGL_SWAP_UNDEFINED
+    // would take away: the application's explicit request wins
+    if (pix->backing_store && mglSwapUndefinedFromEnvironment())
+    {
+        static bool said;
+
+        mglSetSwapUndefined(c->glm, false);
+        if (!said)
+            MGL_INFO("MGL: MGL_SWAP_UNDEFINED ignored for a context whose pixel format asks for kCGLPFABackingStore\n");
+        said = true;
+    }
     if (pix->profile == kCGLOGLPVersion_Legacy)
         mglSetReportedVersion(c->glm, 2, 1);
 
@@ -514,6 +534,9 @@ CGLError CGLSetParameter(CGLContextObj ctx, CGLContextParameter pname, const GLi
             return kCGLNoError;
         case kCGLCPSurfaceOpacity:
             ctx->surface_opacity = params[0];
+            // 1 is opaque, the default; 0 lets what is behind the window show
+            // through where alpha is below 1 (CGLTypes.h)
+            mglSetSurfaceOpaque(ctx->glm, params[0] != 0);
             return kCGLNoError;
         case kCGLCPSurfaceOrder:
             ctx->surface_order = params[0];

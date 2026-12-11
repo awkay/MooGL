@@ -25,7 +25,10 @@
 #include <AGL/agl.h>
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#include "MGLContext.h"
 
 #ifndef GL_CONTEXT_PROFILE_MASK
 #define GL_CONTEXT_PROFILE_MASK 0x9126
@@ -178,6 +181,62 @@ static void singleBuffered(void)
     CGLDestroyPixelFormat(pix);
 }
 
+// kCGLPFABackingStore asks for the back buffer to survive a swap
+// (CGLTypes.h: "back buffer contents are valid after swap"). With
+// MGL_SWAP_UNDEFINED in the environment, a context of such a format keeps it
+// anyway, and its pixel format says so; one that did not ask follows the
+// variable. Without it, every format keeps the back buffer.
+static void backingStore(void)
+{
+    CGLPixelFormatAttribute keep[] = {
+        kCGLPFADoubleBuffer, kCGLPFABackingStore, kCGLPFAOpenGLProfile,
+        (CGLPixelFormatAttribute)kCGLOGLPVersion_Legacy, (CGLPixelFormatAttribute)0
+    };
+    CGLPixelFormatAttribute plain[] = {
+        kCGLPFADoubleBuffer, kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_Legacy,
+        (CGLPixelFormatAttribute)0
+    };
+    const char *was = getenv("MGL_SWAP_UNDEFINED");
+    char *saved = was ? strdup(was) : NULL;
+
+    printf("CGL backing store\n");
+    for (int env = 0; env < 2; env++)
+    {
+        if (env)
+            setenv("MGL_SWAP_UNDEFINED", "1", 1);
+        else
+            unsetenv("MGL_SWAP_UNDEFINED");
+
+        for (int asks = 0; asks < 2; asks++)
+        {
+            CGLPixelFormatObj pix = NULL;
+            CGLContextObj ctx = NULL;
+            GLint npix = 0, described = -1;
+            GLuint undefined = 2;
+            char what[160];
+
+            check(CGLChoosePixelFormat(asks ? keep : plain, &pix, &npix) == kCGLNoError && pix, "a format");
+            check(CGLCreateContext(pix, NULL, &ctx) == kCGLNoError && ctx, "makes a context");
+            CGLSetCurrentContext(ctx);
+            MGLget(NULL, MGL_SWAP_UNDEFINED, &undefined);
+            CGLDescribePixelFormat(pix, 0, kCGLPFABackingStore, &described);
+            snprintf(what, sizeof what, "%s MGL_SWAP_UNDEFINED, a format %s kCGLPFABackingStore %s, and says so",
+                     env ? "with" : "without", asks ? "asking for" : "without",
+                     env && !asks ? "leaves BACK undefined after a swap" : "keeps BACK across a swap");
+            check(undefined == (GLuint)(env && !asks) && described == !(env && !asks), what);
+            CGLSetCurrentContext(NULL);
+            CGLDestroyContext(ctx);
+            CGLDestroyPixelFormat(pix);
+        }
+    }
+
+    if (saved)
+        setenv("MGL_SWAP_UNDEFINED", saved, 1);
+    else
+        unsetenv("MGL_SWAP_UNDEFINED");
+    free(saved);
+}
+
 // CGLFlushDrawable into CGLSetOffScreen memory copies the frame the swap
 // shows, whatever read and pack state the application has, and leaves that
 // state as it was, with no GL error
@@ -290,6 +349,7 @@ int main(void)
 {
     cgl();
     singleBuffered();
+    backingStore();
     offscreen();
     agl();
     printf("%s\n", fails ? "FAILED" : "passed");

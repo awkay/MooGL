@@ -21,6 +21,7 @@ The form that worked: goal and why; what depends on what; the files it touches (
 | `s8-cpu-writers-bypassing-the-write-guard.md` | CPU writers into buffer storage (queries into buffers, `glGetTexImage` into pack buffers, `glReadPixels`, uniform writes, unsynchronized maps) that bypassed the write guard |
 | `s9-copy-buffer-sub-data-on-the-gpu.md` | `glCopyBufferSubData` recorded as a GPU blit in command order instead of waiting for the GPU |
 | `b9-front-and-back-draws.md` | Draws under `GL_FRONT_AND_BACK` / `GL_LEFT` write both window buffers (GL 4.6 §17.4.1) |
+| `w1-window-buffers.md` | What the window costs the GPU each frame: the back buffer after a swap (`MGL_SWAP_UNDEFINED`, invalidation and whole-window blits skip the copy of the frame shown), layer opacity, and why the present copy stays |
 
 ## What later changes superseded
 

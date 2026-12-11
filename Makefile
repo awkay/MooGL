@@ -517,7 +517,7 @@ gears: $(gears_compat_exe) $(gears_gl46_exe)
 window_libs := -L$(build_dir) -lmoogl -Wl,-rpath,$(CURDIR)/$(build_dir)
 
 $(build_dir)/test_window: tests/window/test_window.c $(mgl_lib) $(build_dir)/libglfw.dylib
-	$(CC) -o $@ $< $(es_flags) -Iinclude -I$(glfw_dir)/include -L$(build_dir) -lglfw $(window_libs)
+	$(CC) -o $@ $< $(es_flags) -Iinclude -I$(glfw_dir)/include -L$(build_dir) -lglfw -lobjc $(window_libs)
 
 $(build_dir)/triangle: examples/triangle/main.c $(mgl_lib) $(build_dir)/libglfw.dylib
 	$(CC) -o $@ $< -Iinclude -I$(glfw_dir)/include -L$(build_dir) -lglfw $(window_libs)

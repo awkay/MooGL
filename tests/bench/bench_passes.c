@@ -1028,3 +1028,243 @@ UP_SCENARIO(upscale_fill_s050, up_fill_050, "the same at MGL_RENDER_SCALE=0.5 (o
 UP_SCENARIO(upscale_present_s100, up_present_100, "2560x1600 window, a clear and a swap, frames back to back: the plain present (only with --filter)")
 UP_SCENARIO(upscale_present_s050, up_present_050, "the same at MGL_RENDER_SCALE=0.5: MetalFX's scaler (only with --filter)")
 UP_SCENARIO(upscale_present_lin050, up_present_lin050, "the same at 0.5 with MGL_RENDER_SCALE_FILTER=linear (only with --filter)")
+
+/* =====================================================================
+ * swap_full_redraw: a 2560x1600 window (headless; its buffers turn at a swap
+ * as a window's do) redrawn whole every frame, as the game draws its
+ * window: a full-screen unblended quad sampling a 2048x2048 texture, then
+ * 190 blended quads, then a swap; SFR_SWAPS of those per timed frame, so the
+ * frame keeps the GPU busy for several milliseconds (a shorter one times
+ * unsteadily: the GPU's clock does not settle). Nothing clears the window,
+ * so after each swap the back buffer owes the frame shown
+ * (MGL_STAT_BACK_BUFFER_RESTORES, SFR_SWAPS per frame).
+ *   swap_full_redraw            as an application that says nothing
+ *   swap_full_redraw_undefined  MGL_SWAP_UNDEFINED on: no copy, no load
+ *   swap_full_redraw_clear      the frame starts with a glClear of the whole
+ *                               window: the bound (no copy, a clear load)
+ *   swap_full_redraw_invalidate the frame starts with glInvalidateFramebuffer
+ *                               of the window's COLOR (GL 4.6 17.4.4)
+ *   swap_full_redraw_blit       the texture reaches the window by a
+ *                               glBlitFramebuffer over all of it instead of a
+ *                               quad (GL 4.6 18.3.1: every pixel is written)
+ * ===================================================================== */
+
+#define SFR_W 2560
+#define SFR_H 1600
+#define SFR_TEX 2048
+#define SFR_BLOCK 64
+#define SFR_QUADS 190
+#define SFR_SWAPS 32
+
+enum { SFR_PLAIN, SFR_UNDEFINED, SFR_CLEAR, SFR_INVALIDATE, SFR_BLIT };
+
+static const int SFR_MODES[5] = { SFR_PLAIN, SFR_UNDEFINED, SFR_CLEAR, SFR_INVALIDATE, SFR_BLIT };
+
+typedef struct {
+    int mode;
+    BenchGrid full, g;
+    GLuint prog, scene, white, read;
+} SwapFullRedraw;
+
+static void sfr_texel(int tx, int ty, unsigned char out[4])
+{
+    int bx = tx / SFR_BLOCK, by = ty / SFR_BLOCK;
+
+    out[0] = (unsigned char)(bx * 8);
+    out[1] = (unsigned char)(by * 8);
+    out[2] = (unsigned char)(((bx ^ by) & 1) ? 200 : 40);
+    out[3] = 255;
+}
+
+static void *sfr_setup(const void *param)
+{
+    SwapFullRedraw *s = calloc(1, sizeof *s);
+    static const unsigned char w[4] = { 255, 255, 255, 255 };
+    unsigned char *pix = malloc((size_t)SFR_TEX * SFR_TEX * 4);
+
+    s->mode = *(const int *)param;
+    if (!bench_grid(&s->full, 1, 1, 3, 0)) goto fail;
+    if (!bench_grid(&s->g, GRID_COLS, GRID_ROWS, 91, 1)) goto fail;
+    if (!(s->prog = bench_program(BENCH_VS, BENCH_FS_TEX_COL, "tex_col"))) goto fail;
+    s->white = bench_solid_texture(16, w);
+
+    for (int y = 0; y < SFR_TEX; y++)
+        for (int x = 0; x < SFR_TEX; x++)
+            sfr_texel(x, y, pix + ((size_t)y * SFR_TEX + x) * 4);
+    glGenTextures(1, &s->scene);
+    glBindTexture(GL_TEXTURE_2D, s->scene);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, SFR_TEX, SFR_TEX, 0, GL_RGBA, GL_UNSIGNED_BYTE, pix);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    free(pix);
+    pix = NULL;
+
+    // the one tile, which is inset, made to cover the window, and drawn white
+    // so it shows the texture as it is
+    for (int i = 0; i < 4; i++)
+    {
+        s->full.verts[i].x = s->full.verts[i].u * 2.0f - 1.0f;
+        s->full.verts[i].y = s->full.verts[i].v * 2.0f - 1.0f;
+        memset(s->full.verts[i].c, 255, 4);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, s->full.vbo);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, 4 * sizeof *s->full.verts, s->full.verts);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    if (s->mode == SFR_UNDEFINED)
+        MGLset(NULL, MGL_SWAP_UNDEFINED, 1);
+
+    // the texture as a framebuffer to blit from
+    if (s->mode == SFR_BLIT)
+    {
+        glGenFramebuffers(1, &s->read);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, s->read);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->scene, 0);
+        if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        {
+            bench_fail("swap_full_redraw: the texture is not a complete framebuffer");
+            free(s);
+            return NULL;
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, SFR_W, SFR_H);
+    glUseProgram(s->prog);
+    glUniform1i(glGetUniformLocation(s->prog, "t0"), 0);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    return s;
+
+fail:
+    free(pix);
+    free(s);
+    return NULL;
+}
+
+static void sfr_frame(void *st, int frame)
+{
+    SwapFullRedraw *s = st;
+
+    (void)frame;
+    for (int k = 0; k < SFR_SWAPS; k++)
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (s->mode == SFR_CLEAR)
+        {
+            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+        if (s->mode == SFR_INVALIDATE)
+        {
+            static const GLenum colour = GL_COLOR;
+
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &colour);
+        }
+
+        glUseProgram(s->prog);
+        glDisable(GL_BLEND);
+        if (s->mode == SFR_BLIT)
+        {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, s->read);
+            glBlitFramebuffer(0, 0, SFR_TEX, SFR_TEX, 0, 0, SFR_W, SFR_H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        }
+        else
+        {
+            glBindVertexArray(s->full.vao);
+            bench_bind_tex(0, s->scene, 0);
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(0));
+        }
+
+        glEnable(GL_BLEND);
+        glBindVertexArray(s->g.vao);
+        bench_bind_tex(0, s->white, 0);
+        glDrawElements(GL_TRIANGLES, 6 * SFR_QUADS, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(0));
+        glDisable(GL_BLEND);
+
+        MGLswapBuffers(NULL);
+    }
+}
+
+static int sfr_check(int x, int y, const unsigned char e[4], const char *what, char *msg, size_t n)
+{
+    unsigned char got[4];
+
+    glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    if (!bench_near(got, e, 2))
+    {
+        snprintf(msg, n, "%s at (%d,%d) of the frame shown is %d,%d,%d,%d, expected %d,%d,%d,%d",
+                 what, x, y, got[0], got[1], got[2], got[3], e[0], e[1], e[2], e[3]);
+        return 0;
+    }
+    return 1;
+}
+
+// the frame last shown, read from GL_FRONT
+static int sfr_verify(void *st, char *msg, size_t n)
+{
+    SwapFullRedraw *s = st;
+    unsigned char tex[4], e[4];
+    int ok = 1, x, y;
+
+    glFinish();
+    glReadBuffer(GL_FRONT);
+
+    // a blended quad over the texture
+    bench_tile_centre(&s->g, SFR_QUADS - 1, SFR_W, SFR_H, &x, &y);
+    sfr_texel((int)((x + 0.5) * SFR_TEX / SFR_W), (int)((y + 0.5) * SFR_TEX / SFR_H), tex);
+    for (int i = 0; i < 3; i++)
+        e[i] = (unsigned char)((s->g.rgba[SFR_QUADS - 1][i] * 64 + tex[i] * 191 + 127) / 255);
+    e[3] = (unsigned char)((64 * 64 + 255 * 191 + 127) / 255);
+    ok = sfr_check(x, y, e, "a blended quad", msg, n);
+
+    // the texture where no quad is, up to the window's corner
+    bench_tile_centre(&s->g, s->g.tiles - 1, SFR_W, SFR_H, &x, &y);
+    sfr_texel((int)((x + 0.5) * SFR_TEX / SFR_W), (int)((y + 0.5) * SFR_TEX / SFR_H), tex);
+    ok = ok && sfr_check(x, y, tex, "the full-screen texture", msg, n);
+    sfr_texel((int)((SFR_W - 0.5) * SFR_TEX / SFR_W), (int)((SFR_H - 0.5) * SFR_TEX / SFR_H), tex);
+    ok = ok && sfr_check(SFR_W - 1, SFR_H - 1, tex, "the window's top right corner", msg, n);
+
+    glReadBuffer(GL_BACK);
+    return ok;
+}
+
+static void sfr_teardown(void *st)
+{
+    SwapFullRedraw *s = st;
+
+    bench_grid_free(&s->full);
+    bench_grid_free(&s->g);
+    free(s);
+}
+
+const BenchScenario bench_swap_full_redraw = {
+    "swap_full_redraw",
+    "2560x1600 window redrawn whole (full-screen textured quad, 190 blended quads), then a swap; no clear",
+    sfr_setup, sfr_frame, sfr_verify, sfr_teardown, &SFR_MODES[SFR_PLAIN], NULL, SFR_W, SFR_H
+};
+
+const BenchScenario bench_swap_full_redraw_undefined = {
+    "swap_full_redraw_undefined",
+    "swap_full_redraw with MGL_SWAP_UNDEFINED: the back buffer is not kept across the swap",
+    sfr_setup, sfr_frame, sfr_verify, sfr_teardown, &SFR_MODES[SFR_UNDEFINED], NULL, SFR_W, SFR_H
+};
+
+const BenchScenario bench_swap_full_redraw_invalidate = {
+    "swap_full_redraw_invalidate",
+    "swap_full_redraw starting each frame with glInvalidateFramebuffer of the window's colour",
+    sfr_setup, sfr_frame, sfr_verify, sfr_teardown, &SFR_MODES[SFR_INVALIDATE], NULL, SFR_W, SFR_H
+};
+
+const BenchScenario bench_swap_full_redraw_blit = {
+    "swap_full_redraw_blit",
+    "swap_full_redraw with the texture blitted over the whole window instead of drawn",
+    sfr_setup, sfr_frame, sfr_verify, sfr_teardown, &SFR_MODES[SFR_BLIT], NULL, SFR_W, SFR_H
+};
+
+const BenchScenario bench_swap_full_redraw_clear = {
+    "swap_full_redraw_clear",
+    "swap_full_redraw starting each frame with a glClear of the window (the bound: no copy, a clear load)",
+    sfr_setup, sfr_frame, sfr_verify, sfr_teardown, &SFR_MODES[SFR_CLEAR], NULL, SFR_W, SFR_H
+};

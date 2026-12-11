@@ -127,6 +127,73 @@ GPU_TEST(conditional_render, a_failed_query_throws_draws_and_clears_away)
     mgl_target_destroy(&t);
 }
 
+// GL 4.6 2.4 counts BlitFramebuffer, Clear, ClearBuffer* and DispatchCompute*
+// as rendering commands, all of which 10.9 discards when the query failed.
+// The blit is the check that fails without its fix; the glClearBuffer* ones
+// are guards (they were already discarded).
+GPU_TEST(conditional_render, a_failed_query_throws_blits_and_buffer_clears_away)
+{
+    char err[1024] = { 0 };
+    MGLTestTarget t, src;
+    GLuint prog, vao, vbo, q[2];
+    unsigned char rgba[4];
+    static const GLfloat red[4] = { 1, 0, 0, 1 };
+
+    prog = mgl_build_program(VS, GREEN, err, sizeof err);
+    CHECK_MSG(prog != 0, "link: %s", err);
+    if (!prog) return;
+
+    mgl_target_create(&src, 4, 4, GL_RGBA8, 0);
+    mgl_target_bind(&src);
+    glClearColor(1, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    mgl_target_create(&t, 4, 4, GL_RGBA8, 0);
+    mgl_target_bind(&t);
+    glViewport(0, 0, 4, 4);
+    vao = mgl_fullscreen_quad(&vbo);
+    make_queries(prog, vao, q);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // nothing passed: a blit of yellow and a glClearBufferfv to red are dropped
+    glBeginConditionalRender(q[1], GL_QUERY_WAIT);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src.fbo);
+    glBlitFramebuffer(0, 0, 4, 4, 0, 0, 4, 4, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, t.fbo);
+    glEndConditionalRender();
+    pixel(&t, rgba);
+    CHECK_MSG(rgba[0] == 0 && rgba[1] == 0 && rgba[2] == 255,
+              "a blit under a failed query ran: got %d,%d,%d", rgba[0], rgba[1], rgba[2]);
+
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBeginConditionalRender(q[1], GL_QUERY_WAIT);
+    glClearBufferfv(GL_COLOR, 0, red);
+    glEndConditionalRender();
+    pixel(&t, rgba);
+    CHECK_MSG(rgba[0] == 0 && rgba[1] == 0 && rgba[2] == 255,
+              "glClearBufferfv under a failed query ran: got %d,%d,%d", rgba[0], rgba[1], rgba[2]);
+
+    // samples passed: the blit happens
+    glBeginConditionalRender(q[0], GL_QUERY_WAIT);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src.fbo);
+    glBlitFramebuffer(0, 0, 4, 4, 0, 0, 4, 4, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, t.fbo);
+    glEndConditionalRender();
+    pixel(&t, rgba);
+    CHECK_MSG(rgba[0] == 255 && rgba[1] == 255 && rgba[2] == 0,
+              "a blit under a passed query did not run: got %d,%d,%d", rgba[0], rgba[1], rgba[2]);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteQueries(2, q);
+    glDeleteBuffers(1, &vbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+    mgl_target_destroy(&src);
+}
+
 GPU_TEST(conditional_render, a_failed_query_throws_dispatches_away)
 {
     static const GLuint groups[3] = { 3, 1, 1 };

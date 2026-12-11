@@ -1792,6 +1792,11 @@ void mglBlitFramebuffer(GLMContext ctx, GLint srcX0, GLint srcY0, GLint srcX1, G
         ERROR_CHECK_RETURN(abs(srcX1 - srcX0) == abs(dstX1 - dstX0) && abs(srcY1 - srcY0) == abs(dstY1 - dstY0),
                            GL_INVALID_OPERATION);
 
+    // a rendering command (GL 4.6 2.4), so conditional rendering discards it
+    // (10.9); the errors above are still raised
+    if (mglConditionalRenderSkips(ctx))
+        return;
+
     MGL_INFO("MGL: glBlitFramebuffer src(%d,%d)-(%d,%d) dst(%d,%d)-(%d,%d) mask=0x%x\n",
             srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask);
     ctx->mtl_funcs.mtlBlitFramebuffer(ctx, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
@@ -2031,8 +2036,22 @@ static void invalidateAttachments(GLMContext ctx, Framebuffer *fbo, GLsizei n, c
 {
     GLuint mask = 0;
 
-    if (fbo == NULL || ctx->mtl_funcs.mtlInvalidateAttachments == NULL)
+    if (ctx->mtl_funcs.mtlInvalidateAttachments == NULL)
         return;
+
+    // the window: COLOR is BACK_LEFT when it is double-buffered (GL 4.6
+    // 17.4.4); only its back buffer, colour bit 0, is dropped: FRONT is the
+    // frame shown
+    if (fbo == NULL)
+    {
+        for (GLsizei i = 0; i < n && !ctx->present_on_flush; i++)
+            if (attachments[i] == GL_COLOR || attachments[i] == GL_BACK_LEFT)
+                mask |= 1u;
+
+        if (mask)
+            ctx->mtl_funcs.mtlInvalidateAttachments(ctx, NULL, mask);
+        return;
+    }
 
     for (GLsizei i = 0; i < n; i++)
     {

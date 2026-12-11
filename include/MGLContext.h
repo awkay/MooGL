@@ -60,7 +60,12 @@ enum {
     // test-only switches, for MGLset
     MGL_TEST_POISON_TEX_PARAMS,     // nonzero: the texture parameters a stage is sent are followed by 0xFF bytes
     MGL_TEST_SHOWN_TEXTURE,         // a GL texture name, or 0: each frame the window shows is also drawn into it, as into the drawable
-    MGL_TEST_UPSCALER_FAILS         // 1: MGL_RENDER_SCALE finds MetalFX missing; 2: making its scaler fails; 0: neither
+    MGL_TEST_UPSCALER_FAILS,        // 1: MGL_RENDER_SCALE finds MetalFX missing; 2: making its scaler fails; 0: neither
+
+    // context options, for MGLset and MGLget. Public: each has a fixed value
+    // that is never renumbered, so counters and test switches added above
+    // cannot move them; give a new option the next value explicitly
+    MGL_SWAP_UNDEFINED = 0x10000    // nonzero: the back buffer is undefined after a swap (initially the MGL_SWAP_UNDEFINED environment variable)
 };
 
 #ifdef __cplusplus

@@ -184,6 +184,21 @@ GLMContext createGLMContext(GLenum format, GLenum type,
     return createGLMContextShared(format, type, depth_format, depth_type, stencil_format, stencil_type, NULL);
 }
 
+// MGL_SWAP_UNDEFINED in the environment: set, not empty and not "0"
+bool mglSwapUndefinedFromEnvironment(void)
+{
+    const char *undef = getenv("MGL_SWAP_UNDEFINED");
+
+    return undef && *undef && strcmp(undef, "0") != 0;
+}
+
+// what MGLset(ctx, MGL_SWAP_UNDEFINED, on) does, for callers without the enum
+void mglSetSwapUndefined(GLMContext ctx, bool on)
+{
+    if (ctx)
+        ctx->swap_undefined = on;
+}
+
 GLMContext createGLMContextShared(GLenum format, GLenum type,
                                   GLenum depth_format, GLenum depth_type,
                                   GLenum stencil_format, GLenum stencil_type,
@@ -239,6 +254,12 @@ GLMContext createGLMContextProfile(GLenum format, GLenum type,
     // MGL did before there was a way to ask
     ctx->swap_interval = 1;
     ctx->max_shader_compiler_threads = -1;
+
+    // an application that redraws the whole window every frame can say it
+    // needs nothing kept in the back buffer across a swap
+    {
+        ctx->swap_undefined = mglSwapUndefinedFromEnvironment();
+    }
 
     ctx->pixel_format.format = format;
     ctx->pixel_format.type = type;
@@ -541,6 +562,7 @@ void MGLset(GLMContext ctx, GLenum param, GLuint value)
         case MGL_TEST_POISON_TEX_PARAMS: ctx->test_poison_tex_params = value != 0; break;
         case MGL_TEST_SHOWN_TEXTURE: ctx->test_shown_texture = value; break;
         case MGL_TEST_UPSCALER_FAILS: ctx->test_upscaler_fails = value; break;
+        case MGL_SWAP_UNDEFINED: ctx->swap_undefined = value != 0; break;
     }
 }
 
@@ -658,6 +680,7 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
         case MGL_STENCIL_TYPE: *data = ctx->stencil_format.type; break;
         case MGL_CONTEXT_FLAGS: *data = ctx->context_flags; break;
         case MGL_SWAP_INTERVAL: *data = ctx->swap_interval; break;
+        case MGL_SWAP_UNDEFINED: *data = ctx->swap_undefined; break;
         case MGL_STAT_PIPELINES_BUILT: *data = ctx->stats.pipelines_built; break;
         case MGL_STAT_PIPELINE_LOOKUPS: *data = ctx->stats.pipeline_lookups; break;
         case MGL_STAT_GPU_WAITS: *data = ctx->stats.gpu_waits; break;
@@ -754,6 +777,13 @@ void MGLsetSwapInterval(GLMContext ctx, int interval)
     ctx->swap_interval = interval;
     if (ctx->mtl_funcs.mtlSetSwapInterval)
         ctx->mtl_funcs.mtlSetSwapInterval(ctx, interval);
+}
+
+// CGL's surface opacity: false makes the window's layer non-opaque
+void mglSetSurfaceOpaque(GLMContext ctx, bool opaque)
+{
+    if (ctx && ctx->mtl_funcs.mtlSetSurfaceOpaque)
+        ctx->mtl_funcs.mtlSetSurfaceOpaque(ctx, opaque);
 }
 
 // Single-buffered: called as the context is made, so its window has no back

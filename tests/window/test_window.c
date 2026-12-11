@@ -22,6 +22,10 @@
 #include <GL/glcorearb.h>
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
+#define GLFW_EXPOSE_NATIVE_COCOA
+#include <GLFW/glfw3native.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 
 #include "MGLContext.h"
 
@@ -161,6 +165,52 @@ static GLuint presented(void)
     return n;
 }
 
+// Whether the layer MooGL shows a window's frames with is opaque
+static int layerOpaque(GLFWwindow *win)
+{
+    id view = glfwGetCocoaView(win);
+    id layer = view ? ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("layer")) : NULL;
+
+    if (layer == NULL)
+        return -1;
+    return ((signed char (*)(id, SEL))objc_msgSend)(layer, sel_registerName("isOpaque")) ? 1 : 0;
+}
+
+// A GL window is opaque unless the application asked for a transparent
+// framebuffer: alpha in it does not let the desktop through, and in full
+// screen the layer can go to the display directly, not through the compositor
+static void layerOpacity(void)
+{
+    glfwDefaultWindowHints();
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    GLFWwindow *plain = glfwCreateWindow(64, 64, "opaque", NULL, NULL);
+    glfwWindowHint(GLFW_TRANSPARENT_FRAMEBUFFER, GLFW_TRUE);
+    GLFWwindow *clear = glfwCreateWindow(64, 64, "transparent", NULL, NULL);
+
+    check(plain && clear, "a window and a transparent-framebuffer window");
+    if (plain)
+        check(layerOpaque(plain) == 1, "a window's layer is opaque");
+    if (clear)
+        check(layerOpaque(clear) == 0 && glfwGetWindowAttrib(clear, GLFW_TRANSPARENT_FRAMEBUFFER),
+              "a GLFW_TRANSPARENT_FRAMEBUFFER window's layer is not opaque");
+    if (plain)
+        glfwDestroyWindow(plain);
+    if (clear)
+        glfwDestroyWindow(clear);
+    glfwDefaultWindowHints();
+}
+
+// MGL keeps the back buffer across a swap unless MGL_SWAP_UNDEFINED is set
+// (run with it in the environment, the checks that rely on what BACK held
+// before a swap check only what GL promises)
+static int backKept(void)
+{
+    GLuint undefined = 0;
+
+    MGLget(NULL, MGL_SWAP_UNDEFINED, &undefined);
+    return !undefined;
+}
+
 // Frames the way a double-buffered game draws them: no glDrawBuffer, so into
 // the back buffer, then a swap. GL_FRONT is the frame last shown at any time,
 // also while the next one is being drawn. GL leaves the back buffer undefined
@@ -203,6 +253,7 @@ static void backBufferFrames(void)
     for (int interval = 1; interval >= 0; interval--)
     {
         unsigned char got[4], undrawn[4], fl[4], fr[4], shownL[4], shownR[4];
+        int kept = backKept();
 
         glfwSwapInterval(interval);
         glfwGetFramebufferSize(win, &w, &h);
@@ -236,7 +287,7 @@ static void backBufferFrames(void)
             pixel(other, h / 2, undrawn);
             frontPixel(w / 4, h / 2, fl);
             frontPixel(3 * w / 4, h / 2, fr);
-            if (!same(got, c) || !same(undrawn, i ? kept : (half ? shownL : shownR)) ||
+            if (!same(got, c) || (backKept() && !same(undrawn, i ? kept : (half ? shownL : shownR))) ||
                 !same(fl, shownL) || !same(fr, shownR))
             {
                 printf("  interval %d frame %d: back %u,%u,%u and %u,%u,%u, front %u,%u,%u and %u,%u,%u\n",
@@ -249,16 +300,18 @@ static void backBufferFrames(void)
 
             frontPixel(w / 4, h / 2, shownL);
             frontPixel(3 * w / 4, h / 2, shownR);
-            if (!same(half ? shownR : shownL, c) || !same(half ? shownL : shownR, undrawn))
+            if (!same(half ? shownR : shownL, c) || (backKept() && !same(half ? shownL : shownR, undrawn)))
             {
                 printf("  interval %d frame %d: shown %u,%u,%u and %u,%u,%u\n", interval, i,
                        shownL[0], shownL[1], shownL[2], shownR[0], shownR[1], shownR[2]);
                 ok = 0;
             }
         }
-        check(ok && presented() - before == (GLuint)frames && restores() - copies == (GLuint)frames,
-              interval ? "with vsync on, half a frame drawn keeps the other half, and GL_FRONT is the frame shown"
-                       : "with vsync off, half a frame drawn keeps the other half, and GL_FRONT is the frame shown");
+        check(ok && presented() - before == (GLuint)frames && restores() - copies == (kept ? (GLuint)frames : 0),
+              !kept ? (interval ? "with vsync on and MGL_SWAP_UNDEFINED, half a frame drawn is shown, with no copy"
+                                : "with vsync off and MGL_SWAP_UNDEFINED, half a frame drawn is shown, with no copy")
+              : interval ? "with vsync on, half a frame drawn keeps the other half, and GL_FRONT is the frame shown"
+                         : "with vsync off, half a frame drawn keeps the other half, and GL_FRONT is the frame shown");
 
         // frames that start with a clear of the whole window cost no copy
         before = presented();
@@ -304,7 +357,7 @@ static void backBufferFrames(void)
             glfwSwapBuffers(win);
             frontPixel(w / 4, h / 2, fl);
             frontPixel(3 * w / 4, h / 2, fr);
-            check(ok && same(got, c) && same(undrawn, shownL) && same(fl, c) && same(fr, shownL) &&
+            check(ok && same(got, c) && same(fl, c) && (!kept || (same(undrawn, shownL) && same(fr, shownL))) &&
                   glGetError() == GL_NO_ERROR,
                   interval ? "with vsync on, a swap with no draws shows the frame again and keeps GL_FRONT"
                            : "with vsync off, a swap with no draws shows the frame again and keeps GL_FRONT");
@@ -1477,8 +1530,9 @@ int main(void)
         glDeleteFramebuffers(1, &fbo);
         glDeleteTextures(1, &tex);
 
-        check(green(f[0]) && red(f[1]) && green(k[0]) && red(k[1]) &&
-              green(bl[0]) && red(bl[1]) && green(cp[0]) && red(cp[1]) && glGetError() == GL_NO_ERROR,
+        // with MGL_SWAP_UNDEFINED, BACK (and a blit out of it) is undefined after the swap
+        check(green(f[0]) && red(f[1]) && (!backKept() || (green(k[0]) && red(k[1]) && green(bl[0]) && red(bl[1]))) &&
+              green(cp[0]) && red(cp[1]) && glGetError() == GL_NO_ERROR,
               interval ? "after a vsync swap, GL_FRONT, GL_BACK, a blit and a copy from the window read the frame"
                        : "after a vsync-off swap, GL_FRONT, GL_BACK, a blit and a copy from the window read the frame");
     }
@@ -1487,6 +1541,7 @@ int main(void)
     check(glGetError() == GL_NO_ERROR, "no GL errors");
 
     backBufferFrames();
+    layerOpacity();
     glfwMakeContextCurrent(window);
 
     // a window made to share sees the first one's program, not its vertex array
