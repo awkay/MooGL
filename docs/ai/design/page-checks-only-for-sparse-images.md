@@ -319,8 +319,10 @@ which every tree shares through one checkout, and are left until that work is sc
   with no buffer attached. GL says loads through it read zero and stores do nothing (GL 4.6
   8.26). The fork makes page checks for no buffer image (its page-check and texture-parameter
   code skip `DimBuffer`), so the unit gets a stand-in texture buffer that takes the stores. Each
-  bind pass gets a zeroed stand-in no recorded work uses (`imageBufferStandIn:`: a context's own,
-  reused once the command buffer it was bound in is done and zeroed again, or a new one), so no
+  bind pass gets a zeroed stand-in no recorded work uses (`imageBufferStandIn:`: the oldest of up to
+  16 a context keeps per kind, reused once the command buffer it was bound in is done and zeroed
+  again, or a new one, which past 16 goes with its command buffer; a bind costs the same however
+  much is in flight), so no
   other bind pass, program or context sees the stores. Within one bind pass loads through the unit
   read back what was stored through it: one dispatch (each dispatch binds anew, so every dispatch
   starts at zero), or the draws of one render pass between two texture binds (a program, texture

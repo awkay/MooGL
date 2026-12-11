@@ -68,6 +68,7 @@ enum {
     MGL_STAT_ATOMIC_ORDERINGS,      // orderings inserted after image atomics (an event wait, or a GPU wait where there is no event)
     MGL_STAT_FN_VARIANT_COMPILES,   // stage functions compiled again with a macro set (functionFor:macros:), failures included
     MGL_STAT_FN_VARIANTS_LIVE,      // of those, the ones alive now, in every context of the process (not a running count)
+    MGL_STAT_IMAGE_BUFFER_STAND_INS, // stand-ins for empty imageBuffer units this context keeps for reuse (not a running count)
 
     // test-only switches, for MGLset. A fixed base, so that a counter added
     // above does not move them: a test or tool built against an older header

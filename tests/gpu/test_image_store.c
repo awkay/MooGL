@@ -26,6 +26,7 @@
 
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 
 typedef struct { GLint v[4]; } ivec4_t;
 
@@ -1430,6 +1431,60 @@ GPU_TEST(image_store, an_empty_image_buffer_unit_does_not_load_another_programs_
     glDeleteTextures(1, &tex);
     glDeleteProgram(pw);
     glDeleteProgram(pr);
+}
+
+// The stand-ins above are kept in the order they were bound and reused from
+// the oldest, and a context keeps at most 16 of a kind; past that a binding's
+// stand-in goes with its command buffer. Every bind used to look through all
+// of them, and inside one command buffer, where none is free, each made
+// another that was kept: 20,000 dispatches cost 214 us each and kept 20,000.
+// 2,000 dispatches to an empty unit in one command buffer keep at most 16,
+// and once they are done the next ones reuse those and make none.
+GPU_TEST(image_store, dispatches_to_an_empty_image_buffer_unit_keep_a_bounded_number_of_stand_ins)
+{
+    static const char *cs =
+        "#version 450\nlayout(local_size_x = 1) in;\n"
+        "layout(binding = 2, r32ui) uniform uimageBuffer empty;\n"
+        "layout(std430, binding = 0) buffer O { uint mx; };\n"
+        "void main() { uint v = imageLoad(empty, 0).x; imageStore(empty, 0, uvec4(v + 1u)); atomicMax(mx, v); }\n";
+    char log[2048] = "";
+    GLuint p = mgl_build_compute_program(cs, log, sizeof log), buf;
+    GLuint zero = 0, seen = 1, before = 0, kept = 0, again = 0;
+
+    CHECK_MSG(p != 0, "did not build: %s", log);
+    if (!p)
+        return;
+
+    glGenBuffers(1, &buf);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof zero, &zero, GL_DYNAMIC_DRAW);
+    glBindImageTexture(2, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+    glUseProgram(p);
+    // other tests' stand-ins, of this kind or another, stay with the context
+    MGLget(NULL, MGL_STAT_IMAGE_BUFFER_STAND_INS, &before);
+
+    for (int i = 0; i < 2000; i++)
+        glDispatchCompute(1, 1, 1);
+    MGLget(NULL, MGL_STAT_IMAGE_BUFFER_STAND_INS, &kept);
+    glFinish();
+
+    for (int i = 0; i < 16; i++)
+        glDispatchCompute(1, 1, 1);
+    MGLget(NULL, MGL_STAT_IMAGE_BUFFER_STAND_INS, &again);
+
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof seen, &seen);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    CHECK_MSG(kept - before <= 16, "2,000 dispatches in one command buffer keep %u more stand-ins - want at most 16",
+              kept - before);
+    CHECK_MSG(again == kept, "16 more after they were done keep %u stand-ins - want the same %u", again, kept);
+    // each dispatch binds its unit anew, so each starts at zero
+    CHECK_MSG(seen == 0, "a dispatch loaded %u through its empty unit - want zero", seen);
+
+    glUseProgram(0);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(p);
 }
 
 // imageSize from a helper function, on one layer of a multisampled array and

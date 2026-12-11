@@ -219,6 +219,7 @@ static const struct { GLenum id; const char *name; } kStats[] = {
     { MGL_STAT_ATOMIC_ORDERINGS, "atomic_orderings" },
     { MGL_STAT_FN_VARIANT_COMPILES, "fn_variant_compiles" },
     { MGL_STAT_FN_VARIANTS_LIVE, "fn_variants_live" },
+    { MGL_STAT_IMAGE_BUFFER_STAND_INS, "image_buffer_stand_ins" },
     { MGL_STAT_GPU_UNION_NS, "gpu_union_ns" },
 };
 

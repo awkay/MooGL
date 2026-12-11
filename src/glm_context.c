@@ -773,6 +773,7 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
         case MGL_STAT_ATOMIC_ORDERINGS: *data = ctx->stats.atomic_orderings; break;
         case MGL_STAT_FN_VARIANT_COMPILES: *data = ctx->stats.fn_variant_compiles; break;
         case MGL_STAT_FN_VARIANTS_LIVE: *data = __atomic_load_n(&mgl_fn_variants_live, __ATOMIC_RELAXED); break;
+        case MGL_STAT_IMAGE_BUFFER_STAND_INS: *data = ctx->stats.image_buffer_stand_ins; break;
 
         default:
             // MGLget is an MGL entry point, not GL, so there is no error to set

@@ -518,6 +518,10 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
 - (void) sendTexParams: (const void *) p length: (NSUInteger) n stage: (int) s __attribute__((objc_direct));
 @end
 
+// How many of a kind a context keeps for reuse; past that a binding gets one
+// of its own that its command buffer alone keeps (imageBufferStandIn:)
+#define MGL_IMAGE_BUFFER_STAND_INS_KEPT 16
+
 // One stand-in for an empty imageBuffer unit (imageBufferStandIn:): in use
 // until the command buffer it was last bound in has completed (or is gone)
 @interface MGLImageBufferStandIn : NSObject
@@ -889,8 +893,9 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     id<MTLSamplerState>        _linearBlitSampler;
     // stand-in textures by type, data kind and sampled/image
     id<MTLTexture>             _dummyTextures[8][4][2];
-    // imageBuffer stand-ins by kind (float, int, unsigned), reused once the
-    // command buffer that bound each is done (imageBufferStandIn:)
+    // imageBuffer stand-ins by kind (float, int, unsigned), oldest binding
+    // first, reused once the command buffer that bound each is done
+    // (imageBufferStandIn:)
     NSMutableArray<MGLImageBufferStandIn *> *_imageBufferStandIns[3];
 
     // the shader blit, for copies Metal's own cannot make
@@ -11077,11 +11082,17 @@ static int blitIntegerKind(MTLPixelFormat f)
 // the stand-in takes their stores, and the shared one below would hand them
 // to every other program's empty unit (GL 4.6 §8.26: loads read zero). So
 // each binding gets a zeroed one that no work still recorded or running
-// uses: one of this context's, of the kind, whose command buffer has
-// completed, zeroed again on the CPU (shared storage, 64 bytes), or a new one.
-// It is in use until the command buffer it is bound in completes (its status,
-// read here: no handler, so a glFinish frees it at once). Only for
-// an app that left the unit empty, never on an ordinary program's draws.
+// uses. A context keeps up to MGL_IMAGE_BUFFER_STAND_INS_KEPT of a kind in
+// the order they were bound; one is in use until the command buffer it was
+// bound in completes (its status, read here: no handler, so a glFinish frees
+// it at once). A queue completes its buffers in order, so if the oldest is
+// in use the rest are too, and only the oldest is looked at: a free one is
+// zeroed again on the CPU (shared storage, 64 bytes) and moves to the back.
+// Otherwise a new one, kept if there is room; if not, the command buffer it
+// is bound in keeps it (Metal retains what is bound) and it goes with that
+// buffer. So a binding costs the same however much is in flight, and nothing
+// in flight is reused or waited for. Only for an app that left the unit
+// empty, never on an ordinary program's draws.
 // Stores through the unit are seen by its loads until it is bound again (a
 // known limit; see the design note).
 - (id<MTLTexture>) imageBufferStandIn: (GLenum) gl_type
@@ -11096,21 +11107,15 @@ static int blitIntegerKind(MTLPixelFormat f)
     if (_imageBufferStandIns[kind] == nil)
         _imageBufferStandIns[kind] = [NSMutableArray array];
 
-    MGLImageBufferStandIn *use = nil;
+    NSMutableArray<MGLImageBufferStandIn *> *kept = _imageBufferStandIns[kind];
+    MGLImageBufferStandIn *use = kept.firstObject;
+    id<MTLCommandBuffer> last = use ? use->cb : nil;
 
-    for (MGLImageBufferStandIn *e in _imageBufferStandIns[kind])
+    if (use && (last == nil || last.status >= MTLCommandBufferStatusCompleted))
     {
-        id<MTLCommandBuffer> last = e->cb;
-
-        if (last == nil || last.status >= MTLCommandBufferStatusCompleted)
-        {
-            use = e;
-            break;
-        }
-    }
-
-    if (use)
+        [kept removeObjectAtIndex: 0];
         memset(use->tex.buffer.contents, 0, use->tex.buffer.length);
+    }
     else
     {
         id<MTLBuffer> store = [_device newBufferWithLength: like.buffer.length options: MTLResourceStorageModeShared];
@@ -11124,12 +11129,17 @@ static int blitIntegerKind(MTLPixelFormat f)
         if (tex == nil)
             return like;
         memset(store.contents, 0, store.length);
+
+        if (kept.count >= MGL_IMAGE_BUFFER_STAND_INS_KEPT)
+            return tex;
+
         use = [MGLImageBufferStandIn new];
         use->tex = tex;
-        [_imageBufferStandIns[kind] addObject: use];
+        ctx->stats.image_buffer_stand_ins++;
     }
 
     use->cb = cb;
+    [kept addObject: use];
 
     return use->tex;
 }
