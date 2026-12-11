@@ -410,6 +410,7 @@ void mglFreeShader(GLMContext ctx, Shader *ptr)
 
     free((void *)ptr->mtl_shader_type_name);
     free((void *)ptr->src);
+    free(ptr->app_src);
     free(ptr->pp_src);
     free(ptr->compiled_src);
     free((void *)ptr->entry_point);
@@ -453,7 +454,7 @@ GLboolean mglIsShader(GLMContext ctx, GLuint shader)
 void mglShaderSource(GLMContext ctx, GLuint shader, GLsizei count, const GLchar *const*string, const GLint *length)
 {
     size_t len = 0, at = 0;
-    GLchar *src;
+    GLchar *src, *given;
     Shader *ptr;
 
     ptr = findShader(ctx, shader);
@@ -485,6 +486,21 @@ void mglShaderSource(GLMContext ctx, GLuint shader, GLsizei count, const GLchar 
 
     src[len] = 0;
 
+    // GL 4.6 7.14: the source queries give back the strings as given, not the
+    // text the compatibility rewrite below makes of them
+    given = (GLchar *)malloc(len + 1);
+
+    if (given == NULL)
+    {
+        free(src);
+        ERROR_RETURN(GL_OUT_OF_MEMORY);
+    }
+
+    memcpy(given, src, len + 1);
+    free(ptr->app_src);
+    ptr->app_src = given;
+    ptr->app_src_len = len;
+
 #ifdef MGL_COMPAT_CONTEXTS
     // the old built-ins only mean something in a compatibility context; the
     // linker reads layouts from the source, so the source is what changes
@@ -500,13 +516,11 @@ void mglShaderSource(GLMContext ctx, GLuint shader, GLsizei count, const GLchar 
         {
             free(src);
             src = modern;
-            len = strlen(src);
         }
     }
 #endif
 
     free((void *)ptr->src);
-    ptr->src_len = len;
     ptr->src = src;
     ptr->dirty_bits |= DIRTY_SHADER;
 
@@ -3186,7 +3200,7 @@ void mglGetShaderiv(GLMContext ctx, GLuint shader, GLenum pname, GLint *params)
 
         // the null at the end counts
         case GL_SHADER_SOURCE_LENGTH:
-            *params = ptr->src ? (GLint)ptr->src_len + 1 : 0;
+            *params = ptr->app_src ? (GLint)ptr->app_src_len + 1 : 0;
             break;
 
         // ARB_gl_spirv / GL 4.6: TRUE while the shader is associated with a
@@ -3248,9 +3262,9 @@ void mglGetShaderSource(GLMContext ctx, GLuint shader, GLsizei bufSize, GLsizei 
     // log at all is the common case.
     GLsizei n = 0;
 
-    if (ptr->src && bufSize > 0)
+    if (ptr->app_src && bufSize > 0)
     {
-        n = (GLsizei)ptr->src_len;
+        n = (GLsizei)ptr->app_src_len;
 
         if (n > bufSize - 1)
             n = bufSize - 1;
@@ -3259,7 +3273,7 @@ void mglGetShaderSource(GLMContext ctx, GLuint shader, GLsizei bufSize, GLsizei 
     if (source && bufSize > 0)
     {
         if (n)
-            memcpy(source, ptr->src, (size_t)n);
+            memcpy(source, ptr->app_src, (size_t)n);
 
         source[n] = '\0';
     }
@@ -3306,6 +3320,12 @@ void mglShaderBinary(GLMContext ctx, GLsizei count, const GLuint *shaders, GLenu
         ptr->spirv_binary = copy;
         ptr->spirv_binary_length = length;
         ptr->specialized = GL_FALSE;
+
+        // GL 4.6 7.2: any existing source string is removed, so the source
+        // queries give 0 and an empty string from here on
+        free(ptr->app_src);
+        ptr->app_src = NULL;
+        ptr->app_src_len = 0;
     }
 }
 
@@ -3461,9 +3481,9 @@ void mglSpecializeShader(GLMContext ctx, GLuint shader, const GLchar *pEntryPoin
         return;
     }
 
+    // compiled only: the queries keep saying no source is defined (GL 4.6 7.14)
     free((void *)ptr->src);
     ptr->src = glsl;
-    ptr->src_len = strlen(glsl);
 
     compileShaderObject(ctx, ptr);
 }

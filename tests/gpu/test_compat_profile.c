@@ -1546,6 +1546,123 @@ GPU_TEST(compat_profile, glsl_330_without_old_names_is_left_alone)
     closeCompat(c, &t);
 }
 
+/*
+ * GL 4.6 7.14: SHADER_SOURCE_LENGTH is the length of the concatenation of the
+ * strings given to glShaderSource, null included, and glGetShaderSource gives
+ * back that concatenation. The compatibility rewrite of old built-ins
+ * (gl_Vertex here) used to replace the stored text, so both queries answered
+ * with the rewritten shader, and glmark2, which checks the length, rejected
+ * every shader. The shader still compiles from the rewritten text.
+ */
+GPU_TEST(compat_profile, the_source_queries_give_back_the_strings_as_given)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    static const char *vs =
+        "#version 120\n"
+        "attribute vec3 position;\n"
+        "void main() {\n"
+        "    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex + vec4(position, 0.0);\n"
+        "}\n";
+    const GLint len = (GLint)strlen(vs);
+    char back[1024], log[1024] = "";
+    GLint v = -1;
+    GLsizei got = -1;
+    GLuint sh;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    sh = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(sh, 1, &vs, NULL);
+    glGetShaderiv(sh, GL_SHADER_SOURCE_LENGTH, &v);
+    CHECK_EQ_INT(v, len + 1);
+
+    memset(back, 'x', sizeof back);
+    glGetShaderSource(sh, sizeof back, &got, back);
+    CHECK_EQ_INT(got, len);
+    CHECK_STR_EQ(back, vs);
+
+    // exactly the reported length fits it all; one less drops the last character
+    memset(back, 'x', sizeof back);
+    glGetShaderSource(sh, len + 1, &got, back);
+    CHECK_EQ_INT(got, len);
+    CHECK(memcmp(back, vs, (size_t)len) == 0 && back[len] == 0);
+    memset(back, 'x', sizeof back);
+    glGetShaderSource(sh, len, &got, back);
+    CHECK_EQ_INT(got, len - 1);
+    CHECK(memcmp(back, vs, (size_t)len - 1) == 0 && back[len - 1] == 0);
+
+    // compiling is untouched: it still takes the rewritten text
+    glCompileShader(sh);
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &v);
+    glGetShaderInfoLog(sh, sizeof log, NULL, log);
+    CHECK_MSG(v == GL_TRUE, "compile: %s", log);
+    glGetShaderiv(sh, GL_SHADER_SOURCE_LENGTH, &v);
+    CHECK_EQ_INT(v, len + 1);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glDeleteShader(sh);
+    closeCompat(c, &t);
+}
+
+/*
+ * GL 4.6 7.1 and 7.14: the strings are concatenated as given, a part with a
+ * length taking exactly that many bytes (embedded nulls too) and a part with
+ * a negative length ending at its null; a second glShaderSource replaces the
+ * text the queries give, whatever was compiled before it. Before the fix the
+ * rewrite stopped at the embedded null and the queries gave its output.
+ */
+GPU_TEST(compat_profile, the_source_queries_give_back_several_strings_as_given)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    static const char part0[] = "#version 120\nvoid main() { gl_Position = gl_Vertex; }\n";
+    static const char part1[] = "// a\0b comment";
+    static const char part2[] = "\n";
+    const GLchar *parts[3] = { part0, part1, part2 };
+    const GLint lens[3] = { -1, (GLint)sizeof part1 - 1, 1 };
+    const size_t n0 = strlen(part0), n1 = sizeof part1 - 1;
+    const char *second = "#version 120\nvoid main() { gl_Position = ftransform(); }\n";
+    char want[256], back[256];
+    GLint v = -1;
+    GLsizei got = -1;
+    GLuint sh;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    memcpy(want, part0, n0);
+    memcpy(want + n0, part1, n1);
+    want[n0 + n1] = '\n';
+
+    sh = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(sh, 3, parts, lens);
+    glGetShaderiv(sh, GL_SHADER_SOURCE_LENGTH, &v);
+    CHECK_EQ_INT(v, (GLint)(n0 + n1 + 1) + 1);
+    memset(back, 'x', sizeof back);
+    glGetShaderSource(sh, sizeof back, &got, back);
+    CHECK_EQ_INT(got, (GLint)(n0 + n1 + 1));
+    CHECK(memcmp(back, want, n0 + n1 + 1) == 0 && back[n0 + n1 + 1] == 0);
+
+    // replaced after a compile: the queries give the new text
+    glShaderSource(sh, 1, &second, NULL);
+    glCompileShader(sh);
+    glShaderSource(sh, 1, &parts[0], NULL);
+    glGetShaderiv(sh, GL_SHADER_SOURCE_LENGTH, &v);
+    CHECK_EQ_INT(v, (GLint)n0 + 1);
+    glGetShaderSource(sh, sizeof back, NULL, back);
+    CHECK_STR_EQ(back, part0);
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &v);
+    CHECK_EQ_INT(v, GL_TRUE);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glDeleteShader(sh);
+    closeCompat(c, &t);
+}
+
 static void twoQuads(void)
 {
     // green on the left, the same value given for every vertex

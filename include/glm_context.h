@@ -1092,7 +1092,13 @@ typedef struct Shader_t {
     GLuint type;
     GLuint glm_type;
     const char *mtl_shader_type_name;
-    size_t src_len;
+    // GL 4.6 7.14: the concatenation of the strings glShaderSource was given,
+    // byte for byte, for SHADER_SOURCE_LENGTH and glGetShaderSource only. NULL
+    // when no source is defined (never given, or removed by glShaderBinary).
+    char *app_src;
+    size_t app_src_len;
+    // the text that is compiled: app_src after the compatibility rewrite, or
+    // the GLSL a specialized SPIR-V module became
     const char *src;
     // what the source looks like once the preprocessor has had it; the cull
     // distance rewrite needs to see through the application's own macros

@@ -981,6 +981,42 @@ GPU_TEST(spirv, shader_binary_accepts_a_module)
     glDeleteShader(s);
 }
 
+// GL 4.6 7.2: glShaderBinary removes any source string, and 7.14 then has
+// SHADER_SOURCE_LENGTH 0 and glGetShaderSource an empty string. Specializing
+// turns the module into GLSL for the compiler; that text is not source the
+// application gave and was returned by both queries before the fix, as was the
+// source given before the binary.
+GPU_TEST(spirv, a_module_leaves_the_shader_with_no_source)
+{
+    static const char *glsl = "#version 460\nvoid main() {}\n";
+    GLuint s = glCreateShader(GL_VERTEX_SHADER);
+    char back[256];
+    GLint v = -1;
+    GLsizei got = -1;
+
+    glShaderSource(s, 1, &glsl, NULL);
+    glShaderBinary(1, &s, GL_SHADER_BINARY_FORMAT_SPIR_V, SPIRV_STUB, sizeof SPIRV_STUB);
+    glGetShaderiv(s, GL_SHADER_SOURCE_LENGTH, &v);
+    CHECK_EQ_INT(v, 0);
+    memset(back, 'x', sizeof back);
+    glGetShaderSource(s, sizeof back, &got, back);
+    CHECK_EQ_INT(got, 0);
+    CHECK_STR_EQ(back, "");
+
+    glSpecializeShader(s, "main", 0, NULL, NULL);
+    glGetShaderiv(s, GL_COMPILE_STATUS, &v);
+    CHECK_EQ_INT(v, GL_TRUE);
+    glGetShaderiv(s, GL_SHADER_SOURCE_LENGTH, &v);
+    CHECK_EQ_INT(v, 0);
+    memset(back, 'x', sizeof back);
+    glGetShaderSource(s, sizeof back, &got, back);
+    CHECK_EQ_INT(got, 0);
+    CHECK_STR_EQ(back, "");
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteShader(s);
+}
+
 GPU_TEST(spirv, shader_binary_rejects_bad_input)
 {
     GLuint s = glCreateShader(GL_VERTEX_SHADER);
