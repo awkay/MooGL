@@ -844,5 +844,5 @@ static void sr_teardown(void *st)
 const BenchScenario bench_sprite_batch_ring = {
     "sprite_batch_ring",
     "360 x (next of 128 VBO/IBO pairs: glBufferData(NULL) + map unsynchronized + fill + unmap each, glDrawRangeElements)",
-    sr_setup, sr_frame, sr_verify, sr_teardown, NULL
+    sr_setup, sr_frame, sr_verify, sr_teardown, NULL, .needs_compat = 1
 };

@@ -692,11 +692,11 @@ const BenchScenario bench_game_frame = {
     "game_frame",
     "composite: 42 passes/36 FBOs, 40 programs, 1500 draws x 4 textures + uniforms, stream writes, "
     "75 client-array draws, MDI of 300, 4 readbacks, uploads, copies, 1 compute",
-    game_setup, game_frame, game_verify, game_teardown, NULL
+    game_setup, game_frame, game_verify, game_teardown, NULL, .needs_compat = 1
 };
 
 const BenchScenario bench_game_frame_ranged = {
     "game_frame_ranged",
     "game_frame with the stream read through glTexBufferRange at each write, as the mod does",
-    game_setup, game_frame, game_verify, game_teardown, &kRecipeRanged
+    game_setup, game_frame, game_verify, game_teardown, &kRecipeRanged, .needs_compat = 1
 };

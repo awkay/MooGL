@@ -339,6 +339,7 @@ typedef struct {
     const BenchScenario *sc;
     int ran;
     int ok;
+    int skipped;                            // ok, but not run: why is in problem
     char problem[1024];
     int nframes;
     double cpu[3], thr[3], frame[3];        // p10, median, p90
@@ -624,11 +625,24 @@ static void run_one(const BenchScenario *sc, Result *r)
     r->ran = 1;
     r->first = g_started++ == 0;
 
+#ifdef MGL_NO_COMPAT_PROFILE
+    // a core-only library makes no compatibility contexts
+    if (sc->needs_compat)
+    {
+        r->ok = r->skipped = 1;
+        append_problem(r, "skipped: needs a compatibility context");
+        fprintf(stdout, "%s: %s\n", sc->name, r->problem);
+        return;
+    }
+    ctx = createGLMContextProfile(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT, GL_FLOAT,
+                                  GL_STENCIL_INDEX8, GL_UNSIGNED_BYTE, NULL, GL_CONTEXT_CORE_PROFILE_BIT);
+#else
     ctx = createGLMContextProfile(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT, GL_FLOAT,
                                   GL_STENCIL_INDEX8, GL_UNSIGNED_BYTE, NULL, GL_CONTEXT_COMPATIBILITY_PROFILE_BIT);
+#endif
     if (!ctx)
     {
-        append_problem(r, "could not create a compatibility-profile context");
+        append_problem(r, "could not create a context");
         loud(sc->name, r->problem);
         return;
     }
@@ -821,7 +835,7 @@ static void collect(const Result *res, int nres, MetricList *l)
         const Result *r = &res[i];
         const char *nm = r->sc->name;
 
-        if (!r->ran)
+        if (!r->ran || r->skipped)
             continue;
 
         metric_add(l, nm, "ok", r->ok ? 1 : 0);
@@ -886,6 +900,12 @@ static void print_table(const Result *res, int nres)
 
         if (!r->ran)
             continue;
+
+        if (r->skipped)
+        {
+            printf("%-34s %s\n", r->sc->name, r->problem);
+            continue;
+        }
 
         if (r->nframes == 0)
         {

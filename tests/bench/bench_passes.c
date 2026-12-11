@@ -329,13 +329,13 @@ static const int RANGE = 1;
 const BenchScenario bench_client_arrays_alpha_test = {
     "client_arrays_alpha_test",
     "100 VAO-0 glDrawElements of 8 quads, client pointers / VBO alternately, fixed-function texture + alpha test",
-    ca_setup, ca_frame, ca_verify, ca_teardown, NULL
+    ca_setup, ca_frame, ca_verify, ca_teardown, NULL, .needs_compat = 1
 };
 
 const BenchScenario bench_client_arrays_range_elements = {
     "client_arrays_range_elements",
     "client_arrays_alpha_test drawn with glDrawRangeElements",
-    ca_setup, ca_frame, ca_verify, ca_teardown, &RANGE
+    ca_setup, ca_frame, ca_verify, ca_teardown, &RANGE, .needs_compat = 1
 };
 
 /* =====================================================================

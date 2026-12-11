@@ -39,6 +39,10 @@ typedef struct BenchScenario {
     void (*present)(void *st);
     // The headless window's size in pixels; 0 for the default 1024x768.
     int width, height;
+    // 1 when the frame uses compatibility-profile features (client arrays,
+    // VAO 0, fixed function): a core-only library (make MGL_NO_COMPAT=1)
+    // skips it
+    int needs_compat;
 } BenchScenario;
 
 // Records why setup failed; mgl_bench prints it.

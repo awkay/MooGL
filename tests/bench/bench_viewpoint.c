@@ -988,4 +988,6 @@ const BenchScenario bench_viewpoint_like_2560 = {
     "bloom, 190 UI draws, swap",
     vp_setup, vp_frame, vp_verify, vp_teardown, NULL, NULL,
     VW, VH,
+    // the game's alpha test (glAlphaFunc)
+    .needs_compat = 1,
 };
