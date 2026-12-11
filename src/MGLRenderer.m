@@ -16432,13 +16432,14 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
 //   tessellation draw's render pipeline is keyed by its functions);
 // - whoever keys on fn_macros serves every value of the macro itself (the
 //   pipeline memo holds both pipelines in one entry and flips between them
-//   with no lookup);
-// - a draw left out because its kind-3 variant failed re-raises the dirty bit
-//   that brings the macro's condition back, since nothing in the selections
-//   will, or the next draw in a row would run the plain form. Failure is
-//   otherwise this helper's: remembered, retried or reported as below.
+//   with no lookup.
 // Mesh, task and the geometry pass-through are vertex-side and never take a
 // fragment-only kind-3 macro.
+//
+// Failure is this helper's, for every kind: remembered, retried or reported
+// as below, and any run left out for a failed variant re-raises what makes
+// the next run look again (stateFailedIn:line:, the one place), or the next
+// draw in a row would run the plain form.
 //
 // Which kind a new macro is: if one value of it for all stages follows GL
 // state the pipeline key already holds or should hold, kind 1. If it depends
@@ -17187,12 +17188,18 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
 // A draw or dispatch whose state processing failed: the generic failure line,
 // unless it was left out for a variant that could not be made, which is told
 // once where it failed (functionFor:macros:); then only at the debug level.
-// Only on the failure path. True when the line was printed.
+// A run left out re-raises DIRTY_STATE, so the next one goes back through the
+// selections and the pipeline lookup and is left out too: by the time a
+// variant fails, processGLState has cleared the bits that brought it there,
+// and a next draw that raises none (no GL call between, or only the viewport)
+// ran with the plain pipeline still bound. Only on the failure path. True
+// when the line was printed.
 - (bool) stateFailedIn: (const char *) func line: (int) line
 {
     if (_leftOut)
     {
         _leftOut = false;
+        ctx->state.dirty_bits |= DIRTY_STATE;
         MGL_NSINFO(@"MGL: %s left out: a shader variant it needs could not be compiled", func);
         return false;
     }

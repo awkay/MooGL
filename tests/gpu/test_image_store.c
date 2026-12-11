@@ -2264,3 +2264,165 @@ GPU_TEST(image_store, later_stages_follow_their_unit_from_bound_to_unbound_and_b
     unitSwitchInStage("evaluation stage under a geometry stage", vs_plain, NULL, tes_ops, gs_plain);
     unitSwitchInStage("control stage", vs_plain, tcs_ops, tes_plain, NULL);
 }
+
+// ---- runs left out because their page-checked form cannot be compiled ----
+
+// An empty unit takes the page checks (GL 4.6 core 8.26: loads read zero,
+// stores do nothing); with that form failing, a run is left out rather than
+// run plain. The run after a left-out one, with nothing changed between them
+// (or only the viewport), ran with the plain pipeline bound before: nothing
+// brought it back to the selection and the failed lookup. A draw that ran
+// shows in its column of the target (each draw has one), a dispatch in a
+// count; the draws' fragment stage writes no buffer, which would raise state
+// of its own on every draw and hide the hole. A dispatch asks for its
+// function on every run, so the dispatch cases are a guard. Each case has a
+// source of its own (a program built from the same source shares the
+// variants made before).
+enum { LO_DRAWS, LO_VIEWPORT, LO_MULTI, LO_DISPATCHES };
+
+static void leftOutRuns(int fail, int shape, bool warm)
+{
+    static const char *names[] = { "draws in a row", "a draw, the viewport, a draw", "a multi-draw and a draw",
+                                   "dispatches in a row" };
+    static const GLint first[2] = { 0, 0 };
+    static const GLsizei count[2] = { 6, 6 };
+    static const unsigned char g[4] = { 0, 255, 0, 255 };
+    char src[1024], log[2048];
+    GLuint prog, buf = 0, green, vao = 0, vbo = 0, n0 = 0, n1 = 0;
+    MGLTestTarget t;
+    bool compute = shape == LO_DISPATCHES;
+    // a source of its own for each case
+    int tag = fail * 100 + shape * 10 + warm;
+
+    if (compute)
+        snprintf(src, sizeof src,
+                 "#version 450 core\n"
+                 "layout(local_size_x = 1) in;\n"
+                 "layout(rgba8, binding = 0) readonly uniform image2D img;\n"
+                 "layout(std430, binding = 1) buffer N { uint n; };\n"
+                 "void main() { if (imageLoad(img, ivec2(0)).a < %d.0) atomicAdd(n, 1u); }\n",
+                 tag + 2);
+    else
+        snprintf(src, sizeof src,
+                 "#version 450 core\n"
+                 "layout(rgba8, binding = 0) readonly uniform image2D img;\n"
+                 "out vec4 o;\n"
+                 "void main() { o = vec4(1.0, imageLoad(img, ivec2(0)).g, %d.0 / 1024.0, 1.0); }\n",
+                 tag);
+    prog = compute ? mgl_build_compute_program(src, log, sizeof log) : mgl_build_program(QUAD_VS, src, log, sizeof log);
+    CHECK_MSG(prog != 0, "%s: program did not build: %s", names[shape], log);
+    if (!prog || !mgl_target_create(&t, 12, 4, GL_RGBA8, 0))
+        return;
+
+    glGenTextures(1, &green);
+    glBindTexture(GL_TEXTURE_2D, green);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, g);
+    if (compute)
+    {
+        glGenBuffers(1, &buf);
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(GLuint), (GLuint[]){ 0 }, GL_DYNAMIC_COPY);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, buf);
+    }
+    mgl_target_bind(&t);
+    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    if (!compute)
+        vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+
+    // warm: a run in the plain form first, the unit bound, so its pipeline
+    // is the one bound when the failing state comes
+    if (warm)
+    {
+        glBindImageTexture(0, green, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+        glViewport(0, 0, 4, 4);
+        if (compute)
+            glDispatchCompute(1, 1, 1);
+        else
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    if (compute)
+    {
+        glFinish();
+        glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof n0, &n0);
+    }
+
+    MGLset(NULL, MGL_TEST_FAIL_FN_VARIANTS, fail);
+    glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+    glViewport(4, 0, 4, 4);
+    switch (shape)
+    {
+        case LO_DRAWS:
+            for (int i = 0; i < 4; i++)
+                glDrawArrays(GL_TRIANGLES, 0, 6);
+            break;
+        case LO_VIEWPORT:
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glViewport(8, 0, 4, 4);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            break;
+        case LO_MULTI:
+            glMultiDrawArrays(GL_TRIANGLES, first, count, 2);
+            glViewport(8, 0, 4, 4);
+            glMultiDrawArrays(GL_TRIANGLES, first, count, 2);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            break;
+        case LO_DISPATCHES:
+            for (int i = 0; i < 4; i++)
+                glDispatchCompute(1, 1, 1);
+            break;
+    }
+    glFinish();
+    MGLset(NULL, MGL_TEST_FAIL_FN_VARIANTS, 0);
+
+    if (compute)
+    {
+        glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof n1, &n1);
+        CHECK_MSG(!warm || n0 == 1, "%s: the plain dispatch before ran %u times", names[shape], n0);
+        CHECK_MSG(n1 == n0, "failure mode %d, %s%s: %u ran, want every one left out", fail, names[shape],
+                  warm ? " after a plain one" : "", n1 - n0);
+    }
+    else
+    {
+        unsigned char *px = mgl_read_rgba8(&t), c[4];
+
+        for (int col = 0; col < 3 && px; col++)
+        {
+            bool drawn;
+
+            mgl_pixel_at(px, &t, col * 4 + 2, 2, c);
+            drawn = c[0] > 128;
+            if (col == 0)
+                CHECK_MSG(drawn == warm, "%s: column 0 %d,%d,%d", names[shape], c[0], c[1], c[2]);
+            else
+                CHECK_MSG(!drawn, "failure mode %d, %s%s: column %d drawn (%d,%d,%d), want it left out", fail,
+                          names[shape], warm ? " after a plain draw" : "", col, c[0], c[1], c[2]);
+        }
+        free(px);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    if (!compute)
+    {
+        glDeleteVertexArrays(1, &vao);
+        glDeleteBuffers(1, &vbo);
+    }
+    glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+    glDeleteBuffers(1, &buf);
+    glDeleteTextures(1, &green);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+GPU_TEST(image_store, runs_after_one_left_out_for_a_failed_variant_are_left_out_too)
+{
+    // 1: a compiler error, remembered; 2: an internal one, tried again
+    for (int fail = 1; fail <= 2; fail++)
+        for (int shape = LO_DRAWS; shape <= LO_DISPATCHES; shape++)
+            for (int warm = 0; warm < 2; warm++)
+                leftOutRuns(fail, shape, warm);
+}

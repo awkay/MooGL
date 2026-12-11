@@ -2654,3 +2654,102 @@ GPU_TEST(tex_sampler_params, the_wrapper_follows_the_state_in_a_dispatch)
         glDeleteProgram(prog);
     }
 }
+
+// A draw whose stage needs the texture-parameter wrapper (a LOD bias) and
+// whose wrapped form cannot be compiled is left out; the draws after it with
+// no state change between them, or only the viewport, or a flush, ran the
+// plain form still bound: the bias ignored, a wrong picture. Every one is
+// left out, and the plain form draws again once the bias is gone. Both
+// failure modes (1: a compiler error, remembered; 2: an internal one, tried
+// again). A source of its own for each mode: a program built from the same
+// source shares the variants (and failures) made before.
+GPU_TEST(tex_sampler_params, draws_after_one_left_out_for_a_failed_wrapper_are_left_out_too)
+{
+    static const unsigned char grey[4] = { 100, 100, 100, 255 };
+    MGLTestTarget t;
+    GLuint tex, vao, vbo;
+    char fs[512], log[2048];
+
+    if (!mgl_target_create(&t, 16, 4, GL_RGBA8, 0)) { CHECK(0); return; }
+    mgl_target_bind(&t);
+    vao = mgl_fullscreen_quad(&vbo);
+    glGenTextures(1, &tex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 3, GL_RGBA8, 4, 4);
+    for (int l = 0; l < 3; l++)
+    {
+        unsigned char px[16 * 4];
+
+        for (int i = 0; i < 16; i++)
+            memcpy(px + i * 4, grey, 4);
+        glTexSubImage2D(GL_TEXTURE_2D, l, 0, 0, 4 >> l, 4 >> l, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+
+    for (int fail = 1; fail <= 2; fail++)
+    {
+        GLuint prog;
+        unsigned char *all, c[4];
+
+        snprintf(fs, sizeof fs,
+                 "#version 450 core\n"
+                 "uniform sampler2D s;\n"
+                 "out vec4 o;\n"
+                 "void main() { o = vec4(texture(s, vec2(0.5)).rgb, %d.0 / 255.0); }\n", 250 + fail);
+        prog = mgl_build_program(SH_VS, fs, log, sizeof log);
+        CHECK_MSG(prog != 0, "program did not build: %s", log);
+        if (!prog)
+            continue;
+        glUseProgram(prog);
+        glUniform1i(glGetUniformLocation(prog, "s"), 0);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        // plain, so its pipeline is bound when the failing state comes
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, 0.0f);
+        glViewport(0, 0, 4, 4);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+
+        MGLset(NULL, MGL_TEST_FAIL_FN_VARIANTS, fail);
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, 1.0f);
+        glViewport(4, 0, 4, 4);
+        for (int i = 0; i < 3; i++)
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        glViewport(8, 0, 4, 4);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glFlush();
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        MGLset(NULL, MGL_TEST_FAIL_FN_VARIANTS, 0);
+
+        // the bias gone, the plain form draws
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, 0.0f);
+        glViewport(12, 0, 4, 4);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+
+        all = mgl_read_rgba8(&t);
+        for (int col = 0; col < 4 && all; col++)
+        {
+            bool drawn;
+
+            mgl_pixel_at(all, &t, col * 4 + 2, 2, c);
+            drawn = c[3] != 0;
+            if (col == 0 || col == 3)
+                CHECK_MSG(drawn && abs(c[0] - 100) <= 2, "failure mode %d, column %d: %d,%d,%d,%d, want the plain draw",
+                          fail, col, c[0], c[1], c[2], c[3]);
+            else
+                CHECK_MSG(!drawn, "failure mode %d, column %d drawn (%d,%d,%d,%d), want it left out", fail, col,
+                          c[0], c[1], c[2], c[3]);
+        }
+        free(all);
+        glUseProgram(0);
+        glDeleteProgram(prog);
+    }
+
+    glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, 0.0f);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteTextures(1, &tex);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}

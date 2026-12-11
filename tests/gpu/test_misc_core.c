@@ -2392,3 +2392,72 @@ GPU_TEST(misc_core, variables_named_like_cpp_keywords)
     glDeleteProgram(prog);
     mgl_target_destroy(&t);
 }
+
+// The same for a macro GL state turns on outright (clip depth): after a draw
+// left out because the zero-to-one form failed, the next draw with nothing
+// changed between them, or only the viewport, ran with the minus-one-to-one
+// pipeline bound before. Every one is left out. Sources of their own.
+GPU_TEST(misc_core, draws_after_one_left_out_for_a_failed_clip_depth_variant_are_left_out_too)
+{
+    MGLTestTarget t;
+    GLuint vbo, vao;
+    char vs[512], log[1024];
+
+    if (!mgl_target_create(&t, 12, 4, GL_RGBA8, 1)) { CHECK(0); return; }
+    vao = mgl_fullscreen_quad(&vbo);
+
+    for (int fail = 1; fail <= 2; fail++)
+        for (int viewport = 0; viewport < 2; viewport++)
+        {
+            GLuint prog;
+            unsigned char *px, c[4];
+
+            snprintf(vs, sizeof vs,
+                     "#version 450 core\n"
+                     "layout(location = 0) in vec2 pos;\n"
+                     "void main() { gl_Position = vec4(pos, 0.%d1, 1.0); }\n", fail * 10 + viewport);
+            prog = mgl_build_program(vs, CLIP_FS, log, sizeof log);
+            CHECK_MSG(prog != 0, "program did not build: %s", log);
+            if (!prog)
+                continue;
+            glUseProgram(prog);
+            glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+
+            // drawn in the plain form first: its pipeline is bound when the failing state comes
+            glViewport(0, 0, 4, 4);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+
+            MGLset(NULL, MGL_TEST_FAIL_FN_VARIANTS, fail);
+            glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+            glViewport(4, 0, 4, 4);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            if (viewport)
+                glViewport(8, 0, 4, 4);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glFinish();
+            MGLset(NULL, MGL_TEST_FAIL_FN_VARIANTS, 0);
+            glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+
+            px = mgl_read_rgba8(&t);
+            for (int col = 0; col < 3 && px; col++)
+            {
+                mgl_pixel_at(px, &t, col * 4 + 2, 2, c);
+                if (col == 0)
+                    CHECK_MSG(c[1] == 255, "failure mode %d: the plain draw: %d,%d,%d", fail, c[0], c[1], c[2]);
+                else
+                    CHECK_MSG(c[1] == 0, "failure mode %d%s: column %d drawn (%d,%d,%d), want it left out", fail,
+                              viewport ? ", the viewport between" : "", col, c[0], c[1], c[2]);
+            }
+            free(px);
+            glUseProgram(0);
+            glDeleteProgram(prog);
+        }
+
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
