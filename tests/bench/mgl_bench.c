@@ -88,6 +88,7 @@ extern const BenchScenario bench_alpha_toggle_40_programs;
 extern const BenchScenario bench_alpha_toggle_8_states;
 extern const BenchScenario bench_layouts_cycling_6;
 extern const BenchScenario bench_layouts_cycling_6_alpha;
+extern const BenchScenario bench_program_relink_every_frame;
 extern const BenchScenario bench_pass_switch;
 extern const BenchScenario bench_pass_restart_flush;
 extern const BenchScenario bench_client_arrays_alpha_test;
@@ -182,6 +183,7 @@ static const BenchScenario *const kScenarios[] = {
     &bench_alpha_toggle_8_states,
     &bench_layouts_cycling_6,
     &bench_layouts_cycling_6_alpha,
+    &bench_program_relink_every_frame,
     &bench_pass_switch,
     &bench_pass_restart_flush,
     &bench_client_arrays_alpha_test,

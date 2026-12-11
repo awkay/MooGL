@@ -810,6 +810,9 @@ void MGLswapBuffers(GLMContext ctx)
         return;
 
     ctx->mtl_funcs.mtlSwapBuffers(ctx);
+
+    // the frame boundary: a program another context relinked takes over here
+    mglFollowRelinks(ctx);
 }
 
 // Zero means present as fast as the GPU draws; anything else paces the
@@ -969,6 +972,11 @@ void destroyGLMContext(GLMContext ctx)
             mglDropPipelineProgram(ctx, pp);
     }
 
+    // and its pipelines let go of their programs, while the group's tables
+    // still hold them: a deleted one, or one a relink replaced, that only
+    // these held goes now
+    mglReleasePipelineStages(ctx);
+
     bool last = leaveShareGroup(ctx);
     MGLShareGroup *group = ctx->state.share;
 
@@ -1025,8 +1033,6 @@ own_objects:
     freeTable(ctx, &ctx->state.vao_table, freePlainObj);
     freeTable(ctx, &ctx->state.query_table, freePlainObj);
     freeTable(ctx, &ctx->state.transform_feedback_table, freePlainObj);
-    if (!last)
-        mglReleasePipelineStages(ctx);
     freeTable(ctx, &ctx->state.program_pipeline_table, freePlainObj);
 
     if (ctx->state.client_indices)

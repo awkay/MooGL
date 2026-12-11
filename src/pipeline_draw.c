@@ -34,7 +34,7 @@
 
 GLuint mglCreateProgram(GLMContext ctx);
 void mglDeleteProgram(GLMContext ctx, GLuint program);
-void mglLinkProgram(GLMContext ctx, GLuint program);
+void mglLinkOwnProgram(GLMContext ctx, GLuint program);
 void mglAttachShader(GLMContext ctx, GLuint program, GLuint shader);
 GLuint mglCreateShader(GLMContext ctx, GLenum type);
 void mglDeleteShader(GLMContext ctx, GLuint shader);
@@ -374,7 +374,7 @@ static Program *linkMergedLocked(GLMContext ctx, ProgramPipeline *pp)
         mglBindFragDataLocationIndexed(ctx, name, fs->frag_binds[i].location, fs->frag_binds[i].index,
                                        fs->frag_binds[i].name);
 
-    mglLinkProgram(ctx, name);
+    mglLinkOwnProgram(ctx, name);
 
     for (int s = 0; s < _MAX_SHADER_TYPES; s++)
         if (shaders[s])

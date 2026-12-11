@@ -310,6 +310,7 @@ void mglFinish(GLMContext ctx)
     if (ctx->present_on_flush)
         MGLswapBuffers(ctx);
     ctx->mtl_funcs.mtlFlush(ctx, true);
+    mglFollowRelinks(ctx);
 }
 
 void mglFlush(GLMContext ctx)
@@ -318,6 +319,7 @@ void mglFlush(GLMContext ctx)
         MGLswapBuffers(ctx);
     else
         ctx->mtl_funcs.mtlFlush(ctx, false);
+    mglFollowRelinks(ctx);
 }
 
 // A name GL knows as a draw buffer at all. Anything else is GL_INVALID_ENUM.

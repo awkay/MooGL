@@ -34,7 +34,7 @@
 
 GLuint mglCreateProgram(GLMContext ctx);
 void mglDeleteProgram(GLMContext ctx, GLuint program);
-void mglLinkProgram(GLMContext ctx, GLuint program);
+void mglLinkOwnProgram(GLMContext ctx, GLuint program);
 void mglTransformFeedbackVaryings(GLMContext ctx, GLuint program, GLsizei count, const GLchar *const*varyings,
                                   GLenum bufferMode);
 void mglAttachShader(GLMContext ctx, GLuint program, GLuint shader);
@@ -183,7 +183,7 @@ static Program *makeTwin(GLMContext ctx, Program *p, char *gs)
         mglTransformFeedbackVaryings(ctx, name, p->linked_xfb_count,
                                      (const GLchar *const *)p->linked_xfb_varyings, p->linked_xfb_mode);
 
-    mglLinkProgram(ctx, name);
+    mglLinkOwnProgram(ctx, name);
 
     for (int i = 0; i < 2; i++)
         for (int k = 0; k < 1 + MGL_STAGE_EXTRA_UNITS; k++)

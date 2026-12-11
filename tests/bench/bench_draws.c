@@ -1663,3 +1663,122 @@ const BenchScenario bench_alpha_toggle_8_states = {
     "1500 draws with one program in 8 pipeline states: blending, the stencil test and the alpha test each on or off",
     draws_setup, frame_alpha, draws_verify, draws_teardown, &P_A8S, .needs_compat = 1
 };
+
+/* ---------- a current program linked again every frame (shader hot reload) ---------- */
+
+static const char *RELINK_VS =
+    "#version 460 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+// the two sources a reload alternates between; each is linked from the
+// shader cache after its first time, as an unchanged reload would be
+static const char *RELINK_FS[2] = {
+    "#version 460 core\n"
+    "uniform vec4 tint = vec4(1, 0, 0, 1);\n"
+    "layout(location = 0) out vec4 frag;\n"
+    "void main() { frag = tint; }\n",
+    "#version 460 core\n"
+    "uniform vec4 tint = vec4(0, 1, 0, 1);\n"
+    "layout(location = 0) out vec4 frag;\n"
+    "void main() { frag = tint; }\n",
+};
+
+enum { RELINK_DRAWS = 200 };
+
+typedef struct {
+    BenchTarget t;
+    GLuint vao, vbo, vs, fs, prog;
+    int last;
+} Relink;
+
+static void *relink_setup(const void *param)
+{
+    static const float quad[12] = { -1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1 };
+    Relink *s = calloc(1, sizeof *s);
+    GLint ok = 0;
+
+    (void)param;
+    if (!s || !bench_target(&s->t, 64, 64, 0))
+    {
+        free(s);
+        return NULL;
+    }
+
+    s->vs = glCreateShader(GL_VERTEX_SHADER);
+    glShaderSource(s->vs, 1, &RELINK_VS, NULL);
+    glCompileShader(s->vs);
+    s->fs = glCreateShader(GL_FRAGMENT_SHADER);
+    glShaderSource(s->fs, 1, &RELINK_FS[0], NULL);
+    glCompileShader(s->fs);
+    s->prog = glCreateProgram();
+    glAttachShader(s->prog, s->vs);
+    glAttachShader(s->prog, s->fs);
+    glLinkProgram(s->prog);
+    glGetProgramiv(s->prog, GL_LINK_STATUS, &ok);
+    if (!ok)
+    {
+        bench_fail("program_relink_every_frame: the first link failed");
+        free(s);
+        return NULL;
+    }
+
+    glGenVertexArrays(1, &s->vao);
+    glBindVertexArray(s->vao);
+    glGenBuffers(1, &s->vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+    glEnableVertexAttribArray(0);
+    glUseProgram(s->prog);
+    return s;
+}
+
+// the program stays current: the reload links it in use, then the frame draws
+static void relink_frame(void *st, int frame)
+{
+    Relink *s = st;
+
+    s->last = frame & 1;
+    glShaderSource(s->fs, 1, &RELINK_FS[s->last], NULL);
+    glCompileShader(s->fs);
+    glLinkProgram(s->prog);
+
+    bench_bind_target(&s->t);
+    glViewport(0, 0, s->t.w, s->t.h);
+    for (int i = 0; i < RELINK_DRAWS; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+static int relink_verify(void *st, char *msg, size_t n)
+{
+    Relink *s = st;
+    unsigned char px[4], want[4] = { s->last ? 0 : 255, s->last ? 255 : 0, 0, 255 };
+
+    bench_read(&s->t, 32, 32, px);
+    if (!bench_near(px, want, 2))
+    {
+        snprintf(msg, n, "centre %d,%d,%d,%d, want %d,%d,%d,%d", px[0], px[1], px[2], px[3],
+                 want[0], want[1], want[2], want[3]);
+        return 0;
+    }
+    return 1;
+}
+
+static void relink_teardown(void *st)
+{
+    Relink *s = st;
+
+    glUseProgram(0);
+    glDeleteProgram(s->prog);
+    glDeleteShader(s->vs);
+    glDeleteShader(s->fs);
+    glDeleteVertexArrays(1, &s->vao);
+    glDeleteBuffers(1, &s->vbo);
+    free(s);
+}
+
+const BenchScenario bench_program_relink_every_frame = {
+    "program_relink_every_frame",
+    "one context: the current program's fragment shader recompiled and the program relinked each frame (two sources in turn, from the shader cache), then 200 draws",
+    relink_setup, relink_frame, relink_verify, relink_teardown, NULL
+};

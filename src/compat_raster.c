@@ -38,7 +38,7 @@ extern Program *findProgram(GLMContext ctx, GLuint program);
 void mglSyncTextureBindings(GLMContext ctx);
 GLuint mglCreateProgram(GLMContext ctx);
 void mglDeleteProgram(GLMContext ctx, GLuint program);
-void mglLinkProgram(GLMContext ctx, GLuint program);
+void mglLinkOwnProgram(GLMContext ctx, GLuint program);
 void mglAttachShader(GLMContext ctx, GLuint program, GLuint shader);
 GLuint mglCreateShader(GLMContext ctx, GLenum type);
 void mglDeleteShader(GLMContext ctx, GLuint shader);
@@ -197,7 +197,7 @@ static GLuint buildProgram(GLMContext ctx, const char *fs)
     p = mglCreateProgram(ctx);
     mglAttachShader(ctx, p, v);
     mglAttachShader(ctx, p, f);
-    mglLinkProgram(ctx, p);
+    mglLinkOwnProgram(ctx, p);
     mglDeleteShader(ctx, v);
     mglDeleteShader(ctx, f);
     ctx->error_suppress--;

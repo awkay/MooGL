@@ -26,6 +26,7 @@ The form that worked: goal and why; what depends on what; the files it touches (
 | `g3-keep-the-gbuffer-pass-open.md` | Killed, not built: keeping a G-buffer pass open across small unrelated passes (a second command buffer committed ahead). The game's frame, the `gbuffer_reentry*` measurements, why commits cost no GPU time, and the hazards that made it unsafe |
 | `g4-image-atomics-ordering.md` | Written after the code: Metal misses image atomics in work only its hazard tracking orders (blits, and shader reads after fragment atomics); an event orders it. The stamp, the readers and copies that order, `glMemoryBarrier`, and lost signals through the renderer's promise list |
 | `texture-wrapper-only-where-needed.md` | SPIRV-Cross's texture-parameter wrapper compiled only into stages whose sampled slots need it (a LOD bias, a border colour Metal cannot hold, a non-seamless cube map), as a selected macro of the function-variant table: the fence, the selection and its dirty bits, the tests, and the measured trade on tiny draws (`tools/perf/tiny-draw-probe/`) |
+| `p1-relink-across-contexts.md` | A program relinked in one context while another draws with it: the twin becomes the program and the old struct lives until the contexts drawing with it bind again, flush or swap; every `Program` field marked @program, @link or @struct; locked reference counts; attach, detach and block bindings no longer rebuild Metal functions; what the variant lanes must do |
 
 ## What later changes superseded
 

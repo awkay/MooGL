@@ -203,6 +203,33 @@ Program *newProgram(GLMContext ctx, GLuint program)
     return ptr;
 }
 
+// The program table's lock, which a share group has from its second context
+// on. A program may be current, or a pipeline stage, in contexts on several
+// threads, and one replaced by a relink in use (publishRelink) is freed by
+// whichever of them lets go last: every change to a program's refcount or
+// pipeline_refs, and the free when the last reference goes, is made under it.
+// A context on its own has no lock to take.
+static void programsLock(GLMContext ctx)
+{
+    pthread_mutex_t *lock = ctx->state.share ? SHARED(program_table).lock : NULL;
+
+    if (lock)
+        pthread_mutex_lock(lock);
+}
+
+static void programsUnlock(GLMContext ctx)
+{
+    pthread_mutex_t *lock = ctx->state.share ? SHARED(program_table).lock : NULL;
+
+    if (lock)
+        pthread_mutex_unlock(lock);
+}
+
+static void setPipelineStage(GLMContext ctx, ProgramPipeline *pp, int stage, Program *p);
+static void setPipelineActive(GLMContext ctx, ProgramPipeline *pp, Program *p);
+static bool pipelineSuperseded(const ProgramPipeline *pp);
+static void followPipelineRelinks(GLMContext ctx, ProgramPipeline *pp);
+
 Program *findProgram(GLMContext ctx, GLuint program);
 
 // both find the programs MGL keeps out of the tables while it is writing them
@@ -326,8 +353,18 @@ static void freeStageLink(Program *ptr, int i)
     freeResourceList(&ptr->block_uniforms[i]);
 }
 
+static void freeDeletedProgram(GLMContext ctx, Program *ptr);
+
 void mglFreeProgram(GLMContext ctx, Program *ptr)
 {
+    // a struct a relink replaced lets go of the one that replaced it, which
+    // goes too, with its name, if the program was deleted meanwhile
+    Program *successor = ptr->successor;
+
+    ptr->successor = NULL;
+    if (successor && --successor->refcount == 0 && successor->delete_status)
+        freeDeletedProgram(ctx, successor);
+
     freeResourceList(&ptr->atomic_uniforms);
 
 #ifdef MGL_COMPAT_CONTEXTS
@@ -507,7 +544,16 @@ static void freeDeletedProgram(GLMContext ctx, Program *ptr)
     mglFreeProgram(ctx, ptr);
 }
 
+static void deleteProgramLocked(GLMContext ctx, GLuint program);
+
 void mglDeleteProgram(GLMContext ctx, GLuint program)
+{
+    programsLock(ctx);
+    deleteProgramLocked(ctx, program);
+    programsUnlock(ctx);
+}
+
+static void deleteProgramLocked(GLMContext ctx, GLuint program)
 {
     Program *ptr;
 
@@ -615,7 +661,11 @@ void mglAttachShader(GLMContext ctx, GLuint program, GLuint shader)
     }
 
     sptr->refcount++;
-    pptr->dirty_bits |= DIRTY_PROGRAM;
+
+    // nothing more: attaching changes neither the link status nor the
+    // executable (GL 4.6 7.3), and marking the program would have the next
+    // context to draw with it rebuild the Metal functions other contexts of
+    // the share group may be drawing with
 }
 
 void mglDetachShader(GLMContext ctx, GLuint program, GLuint shader)
@@ -689,8 +739,8 @@ void mglDetachShader(GLMContext ctx, GLuint program, GLuint shader)
         mglForgetObjectLabel(ctx, GL_SHADER, sptr->name, NULL);
         mglFreeShader(ctx, sptr);
     }
-    
-    pptr->dirty_bits |= DIRTY_PROGRAM;
+
+    // nor detaching (GL 4.6 7.3); see mglAttachShader
 }
 
 void error_callback(void *userdata, const char *error)
@@ -7259,7 +7309,42 @@ static void linkProgram(GLMContext ctx, GLuint program);
 static bool programInUse(GLMContext ctx, Program *p);
 static void relinkInUse(GLMContext ctx, Program *p);
 
+void mglLinkOwnProgram(GLMContext ctx, GLuint program);
+
+// glLinkProgram. In a share group of two or more contexts every link of an
+// application's program is made on a twin (relinkInUse): another context may
+// be drawing with the program, or bind it while this links, and a program
+// reachable by name is never rebuilt in place under it. A context on its own
+// links in place, as before.
 void mglLinkProgram(GLMContext ctx, GLuint program)
+{
+    Program *pptr = findProgram(ctx, program);
+    bool company = false;
+
+    if (pptr && ctx->state.share)
+    {
+        programsLock(ctx);
+        company = ctx->state.share->context_count >= 2;
+        programsUnlock(ctx);
+    }
+
+    if (!company)
+    {
+        mglLinkOwnProgram(ctx, program);
+        return;
+    }
+
+    // the program feedback is recording with cannot be relinked under it
+    ERROR_CHECK_RETURN(!(pptr == ctx->state.program && ctx->state.transform_feedback &&
+                         ctx->state.transform_feedback->active), GL_INVALID_OPERATION);
+
+    relinkInUse(ctx, pptr);
+}
+
+// The link itself, in place: a context on its own, and the programs MGL makes
+// for itself (twins, pipeline programs, fixed-function programs), which no
+// other context can find.
+void mglLinkOwnProgram(GLMContext ctx, GLuint program)
 {
     Program *pptr = findProgram(ctx, program);
     glslang_program_t *old_glsl;
@@ -7365,10 +7450,12 @@ static bool programInUse(GLMContext ctx, Program *p)
 
 // GL 4.6 section 7.3: a program in use that fails to relink keeps drawing with
 // the executable it had, and its uniform values. The link rebuilds a program
-// in place, so for a program in use it is done on a twin with the same
-// shaders and link-time settings. A twin that fails leaves the program as it
-// was but for its status and log; one that links gives the program its link,
-// so the work is done once.
+// in place, so for a program in use, and for every application program once
+// the share group has a second context (mglLinkProgram), it is done on a twin
+// with the same shaders and link-time settings. A twin that fails leaves the
+// program as it was but for its status and log. One that links gives a lone
+// context's program its link (adoptLink), so the work is done once; in a
+// share group the twin becomes the program instead (publishRelink).
 void mglLinkProgram(GLMContext ctx, GLuint program);
 
 // What is the program's own rather than its link's: its name and lifetime,
@@ -7412,9 +7499,93 @@ static void adoptLink(Program *p, Program *twin)
 
 static void relinkInUseLocked(GLMContext ctx, Program *p);
 
+// A program in use in a share group of two or more contexts, linked again:
+// the twin that linked becomes the program, and p, which the other contexts
+// may be drawing with on other threads, is never written. GL 4.6 5.3.3 rule 1
+// gives this context the new executable at once, and rule 3 lets the others
+// draw with the old one until they bind the program again (rule 4), flush or
+// swap (mglFollowRelinks), which then frees p if nothing else holds it.
+//
+// What moves and what stays is marked field by field in the Program struct
+// (@program, @link, @struct). The twin was made with every @program field
+// (relinkInUseLocked: the shaders with references of their own, the feedback
+// varyings, the attribute and fragment-data bindings, separable, the binary
+// hint and the wide-line stage), and its link set link_status,
+// validate_status and log; here it takes the name, so the object label too,
+// and the deletion flag. p keeps everything of its link, its
+// per-context twins (made from that link) and its own shader references,
+// which its lazily made variants still read (spirvToMetal). It holds a
+// reference on the twin (successor) until it goes.
+//
+// Under the share group's lock, which relinkInUse holds.
+static void publishRelink(GLMContext ctx, Program *p, Program *twin)
+{
+    GLuint name = p->name;
+    bool changed;
+
+    // p stays whole until this is done, whatever lets go of it on the way
+    p->refcount++;
+
+    // the twin's borrowed name goes back, and it takes the program's
+    mglHideProgram(ctx, twin);
+    removeHashElement(&SHARED(program_table), name);
+    twin->name = name;
+    twin->delete_status = p->delete_status;
+    insertHashElement(&SHARED(program_table), name, twin);
+
+    // the program object stays in use while p is (GL 4.6 5.1.3)
+    p->successor = twin;
+    twin->refcount++;
+
+    // this context's own references move to the new executable (rule 1)
+    if (ctx->state.program == p)
+    {
+        twin->refcount++;
+        p->refcount--;
+        ctx->state.program = twin;
+        ctx->state.dirty_bits |= DIRTY_PROGRAM;
+    }
+
+    for (size_t k = 0; k < STATE(program_pipeline_table).size; k++)
+    {
+        ProgramPipeline *pp = (ProgramPipeline *)STATE(program_pipeline_table).keys[k].data;
+
+        if (pp == NULL)
+            continue;
+
+        changed = false;
+        for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+            if (pp->stage_programs[s] == p)
+            {
+                setPipelineStage(ctx, pp, s, twin->stage_src[s] ? twin : NULL);
+                changed = true;
+            }
+
+        if (pp->active == p)
+            setPipelineActive(ctx, pp, twin);
+
+        if (changed)
+        {
+            mglDropPipelineProgram(ctx, pp);
+            pp->validated = GL_FALSE;
+            STATE(dirty_bits) |= DIRTY_PROGRAM;
+        }
+    }
+
+    // p is no GL object's any more: it goes when the last context drawing
+    // with it lets go (freeDeletedProgram leaves the name, now the twin's)
+    p->delete_status = GL_TRUE;
+    __atomic_store_n(&p->superseded, true, __ATOMIC_RELAXED);
+
+    if (--p->refcount == 0)
+        mglFreeProgram(ctx, p);
+
+}
+
 // The copy is MGL's own: the share group's lock is held from its name's first
 // use to its last, so no other context sees the name, and once linked it
-// leaves the tables (mglHideProgram) and is freed directly.
+// leaves the tables (mglHideProgram) and is freed directly, or takes the
+// program's name (publishRelink).
 static void relinkInUse(GLMContext ctx, Program *p)
 {
     MGLShareGroup *g = ctx->state.share;
@@ -7472,8 +7643,20 @@ static void relinkInUseLocked(GLMContext ctx, Program *p)
             mglBindFragDataLocationIndexed(ctx, name, p->frag_binds[i].location, p->frag_binds[i].index,
                                            p->frag_binds[i].name);
 
-    mglLinkProgram(ctx, name);
+    mglLinkOwnProgram(ctx, name);
     ctx->error_suppress--;
+
+    // In a share group the twin takes the program's place, and the struct
+    // other contexts may draw with is left as it is. A failed link too, when
+    // nothing uses the program: "If LinkProgram failed, any information about
+    // a previous link of that program object is lost" (GL 4.6 7.3), while a
+    // program in use keeps its executable (below).
+    if (ctx->state.share && ctx->state.share->context_count >= 2 &&
+        (twin->link_status == GL_TRUE || !programInUse(ctx, p)))
+    {
+        publishRelink(ctx, p, twin);
+        return;
+    }
 
     if (twin->link_status == GL_TRUE)
         adoptLink(p, twin);
@@ -8168,7 +8351,20 @@ static void linkProgram(GLMContext ctx, GLuint program)
     //ERROR_CHECK_RETURN(pptr->mtl_data, GL_INVALID_OPERATION);
 }
 
+static void useProgramLocked(GLMContext ctx, GLuint program);
+
 void mglUseProgram(GLMContext ctx, GLuint program)
+{
+    programsLock(ctx);
+    useProgramLocked(ctx, program);
+    programsUnlock(ctx);
+}
+
+// The struct behind the name may not be the one current here, though the
+// name is the same: another context's relink in use put a new one in its
+// place (publishRelink), which binding the name again takes (GL 4.6 5.3.3
+// rule 4). So this compares structs, never names.
+static void useProgramLocked(GLMContext ctx, GLuint program)
 {
     Program *pptr;
 
@@ -8752,6 +8948,7 @@ void mglDeleteProgramPipelines(GLMContext ctx, GLsizei n, const GLuint *pipeline
 
         for (int s = 0; s < _MAX_SHADER_TYPES; s++)
             setPipelineStage(ctx, ptr, s, NULL);
+        setPipelineActive(ctx, ptr, NULL);
 
         // Remove from hash table and free
         deleteHashElement(&STATE(program_pipeline_table), pipelines[i]);
@@ -8780,6 +8977,11 @@ void mglBindProgramPipeline(GLMContext ctx, GLuint pipeline)
     STATE(var.program_pipeline_binding) = pipeline;
     STATE(dirty_bits) |= DIRTY_PROGRAM;
 
+    // binding it again re-attaches its stages: one another context relinked
+    // takes the new executable (GL 4.6 5.3.2, 5.3.3 rule 4)
+    if (pipelineSuperseded(ptr))
+        followPipelineRelinks(ctx, ptr);
+
     // binding a pipeline resets its stages' subroutine choices, as
     // glUseProgram does for a program
     for (int s = 0; s < _MAX_SHADER_TYPES; s++)
@@ -8795,9 +8997,14 @@ void mglReleasePipelineStages(GLMContext ctx)
     {
         ProgramPipeline *pp = (ProgramPipeline *)STATE(program_pipeline_table).keys[k].data;
 
-        for (int s = 0; pp && s < _MAX_SHADER_TYPES; s++)
-            if (pp->stage_programs[s])
-                pp->stage_programs[s]->pipeline_refs--;
+        if (pp == NULL)
+            continue;
+
+        // as deleting the pipeline would: a deleted program, or one a relink
+        // replaced, that only these held goes now
+        for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+            setPipelineStage(ctx, pp, s, NULL);
+        setPipelineActive(ctx, pp, NULL);
     }
 }
 
@@ -8809,6 +9016,8 @@ static void setPipelineStage(GLMContext ctx, ProgramPipeline *pp, int stage, Pro
 
     if (old == p)
         return;
+
+    programsLock(ctx);
 
     if (p)
     {
@@ -8822,6 +9031,144 @@ static void setPipelineStage(GLMContext ctx, ProgramPipeline *pp, int stage, Pro
         old->pipeline_refs--;
     if (old && --old->refcount == 0 && old->delete_status)
         freeDeletedProgram(ctx, old);
+
+    programsUnlock(ctx);
+}
+
+// glActiveShaderProgram's program is held the same way, so neither a deletion
+// nor a relink in another context (publishRelink) frees it under the pipeline
+static void setPipelineActive(GLMContext ctx, ProgramPipeline *pp, Program *p)
+{
+    Program *old = pp->active;
+
+    if (old == p)
+        return;
+
+    programsLock(ctx);
+
+    if (p)
+        p->refcount++;
+
+    pp->active = p;
+
+    if (old && --old->refcount == 0 && old->delete_status)
+        freeDeletedProgram(ctx, old);
+
+    programsUnlock(ctx);
+}
+
+// The struct that now carries the GL program object a replaced struct was:
+// the last of its successors, which each held the next. Under the program
+// table's lock.
+static Program *liveProgramFor(GLMContext ctx, Program *old)
+{
+    Program *now = old->successor;
+
+    while (now && now->superseded)
+        now = now->successor;
+
+    return now;
+}
+
+static bool programSuperseded(const Program *p)
+{
+    return p && __atomic_load_n(&p->superseded, __ATOMIC_RELAXED);
+}
+
+static bool pipelineSuperseded(const ProgramPipeline *pp)
+{
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+        if (programSuperseded(pp->stage_programs[s]))
+            return true;
+
+    return programSuperseded(pp->active);
+}
+
+// Moves a pipeline's stages, and its active program, off structs a relink in
+// another context replaced and onto the program now under the same name, as
+// glUseProgramStages with that program would (GL 4.6 5.3.2: binding a
+// container again re-attaches what it holds).
+static void followPipelineRelinks(GLMContext ctx, ProgramPipeline *pp)
+{
+    bool moved = false;
+
+    programsLock(ctx);
+
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+    {
+        Program *old = pp->stage_programs[s], *now;
+
+        if (!programSuperseded(old) || (now = liveProgramFor(ctx, old)) == NULL)
+            continue;
+
+        setPipelineStage(ctx, pp, s, now->stage_src[s] ? now : NULL);
+        moved = true;
+    }
+
+    if (programSuperseded(pp->active))
+    {
+        Program *now = liveProgramFor(ctx, pp->active);
+
+        if (now)
+            setPipelineActive(ctx, pp, now);
+    }
+
+    programsUnlock(ctx);
+
+    if (moved)
+    {
+        mglDropPipelineProgram(ctx, pp);
+        pp->validated = GL_FALSE;
+        STATE(dirty_bits) |= DIRTY_PROGRAM;
+
+        for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+            if (pp->stage_programs[s] && pp->stage_programs[s]->executable)
+                mglResetSubroutines(ctx, pp->stage_programs[s]);
+    }
+}
+
+// A context still drawing with a struct a relink in another context replaced
+// moves to the new one at its own frame boundary and at glFlush and glFinish,
+// as binding it again would. GL 4.6 5.3.3 rule 3 lets it draw with either
+// executable until it binds again; this bounds how long it keeps the old one
+// for an application that sets its program once and never binds it again
+// while a loader context relinks it. One test per call when nothing was
+// relinked; feedback that is recording keeps its program, as glUseProgram
+// would refuse to change it.
+void mglFollowRelinks(GLMContext ctx)
+{
+    Program *p = ctx->state.program;
+    ProgramPipeline *pp = STATE(program_pipeline);
+    TransformFeedback *tf = ctx->state.transform_feedback;
+
+    if (!programSuperseded(p) && !(pp && pipelineSuperseded(pp)))
+        return;
+
+    if (tf && tf->active && !tf->paused)
+        return;
+
+    if (programSuperseded(p))
+    {
+        programsLock(ctx);
+
+        Program *now = liveProgramFor(ctx, p);
+
+        if (now)
+        {
+            now->refcount++;
+            ctx->state.program = now;
+            ctx->state.dirty_bits |= DIRTY_PROGRAM;
+            mglResetSubroutines(ctx, now);
+
+            if (--p->refcount == 0 && p->delete_status)
+                freeDeletedProgram(ctx, p);
+        }
+
+        programsUnlock(ctx);
+    }
+
+    if (pp && pipelineSuperseded(pp))
+        followPipelineRelinks(ctx, pp);
 }
 
 // A program for a pipeline stage: zero, or a linked separable program. Raises
@@ -10631,7 +10978,7 @@ void mglActiveShaderProgram(GLMContext ctx, GLuint pipeline, GLuint program)
         return;
 
     pp->created = GL_TRUE;
-    pp->active = pptr;
+    setPipelineActive(ctx, pp, pptr);
 }
 
 void mglShaderStorageBlockBinding(GLMContext ctx, GLuint program, GLuint storageBlockIndex, GLuint storageBlockBinding)
@@ -10679,9 +11026,9 @@ void mglShaderStorageBlockBinding(GLMContext ctx, GLuint program, GLuint storage
         }
     }
 
-    pptr->dirty_bits |= DIRTY_PROGRAM;
-
-    // bindings are read at draw time, as for glUniformBlockBinding
+    // bindings are read at draw time, as for glUniformBlockBinding: the
+    // Metal functions stay as they are, which other contexts may be drawing
+    // with
     pptr->maps_serial = mglNextMapsSerial();
     ctx->state.dirty_bits |= DIRTY_BUFFER_BASE_STATE;
 }
