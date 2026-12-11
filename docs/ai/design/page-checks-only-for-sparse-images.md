@@ -175,10 +175,13 @@ one test.
   in the per-context map.
 - **The geometry-shader emulation and the tessellation kernels** (`buildGeometryPipelines:`,
   `buildTessComputePipelines:`, which run the vertex, control and geometry stages as compute): each
-  works out `pageCheckStages:` itself and adds the bits to its string pipeline key, so a change of
-  unit rebuilds them. They run on every draw of such a program, so this costs one scan of the
-  storage-image resources per draw there; programs without storage images skip the scan on a flag.
-  A first version always took the checked function here. That left
+  takes the draw selection (`selectForDraw:`, worked out again only on the selector's dirty bits)
+  and adds the selected macros to its string pipeline key, so a change of unit rebuilds them. They
+  run on every draw of such a program, but scan nothing per draw. Measured (`draws_geometry`,
+  `draws_geometry_images`: 300 draws a frame through the emulation, five interleaved rounds against
+  the integration tip before the join): CPU +0.2% without and -0.1% with a storage image in the
+  geometry stage, ranges overlapping. The storage image itself costs about 2.3% (1.3 us an
+  emulated draw) on both builds. A first version always took the checked function here. That left
   `KHR-GL46.texture_cube_map_array.image_op_tessellation_evaluation_sh`, an evaluation stage under
   the tessellator with no storage image ever sparse, at the slow, hang-prone cost.
 - **Mesh and task stages** always take the checked function. Their pipelines are keyed by function,
@@ -194,7 +197,7 @@ one test.
 | A unit rebound from a sparse texture to a plain one and back, same program | The page-check bits change, so the pipeline is rebuilt with the other function each time. |
 | A unit left unbound, or bound to an incomplete level, then bound | Stand-in, so checked; then unchecked once valid. |
 | A view of a sparse texture | Checked, with the root's page map from the view's level and layer. |
-| The same program in two contexts | Each context keeps its own checked function and pipelines; the program's unchecked function and compute pipeline are shared, as today (rule 9). |
+| The same program in two contexts | Each context keeps its own selection, checked function and pipelines; the program's unchecked function and compute pipeline are shared, as today (rule 9). Test `shared_contexts.one_program_takes_page_checks_in_one_context_and_not_in_another`. |
 | A separable program pipeline | Goes through the merged program and the same draw path. |
 | Reads of uncommitted pages | Zero through the page map with the checked function: allowed by ARB_sparse_texture (undefined) and required by ARB_sparse_texture2 (zero). Nothing faults: a sparse texture is never written by a shader directly (shadow copy), and Metal reads of unmapped sparse pages do not fault. |
 

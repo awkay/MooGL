@@ -1766,6 +1766,88 @@ GPU_TEST(shared_contexts, a_per_sample_build_in_one_context_leaves_the_program_a
     MGLsetCurrentContext(a);
 }
 
+// Which stages of a program take their page-checked function is each
+// context's own: it follows that context's image units, and the program
+// is shared. One program, drawn in turn by two contexts of a share group:
+// in B a texture is bound (the plain function: the load reads the store
+// back, yellow), in A its image unit is empty (the checked one: the store is
+// dropped and the load reads zero, green). Each draw must take its own
+// context's choice, round after round. B draws first, so a choice kept with
+// the program (shared, like the per-link fenced mask) instead of with the
+// context would hand A the plain function: the empty unit's stand-in then
+// takes the store and A reads it back, yellow.
+GPU_TEST(shared_contexts, one_program_takes_page_checks_in_one_context_and_not_in_another)
+{
+    static const char *fs =
+        "#version 460 core\n"
+        "layout(rgba8, binding = 1) uniform image2D a;\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() {\n"
+        "    imageStore(a, ivec2(0), vec4(1.0, 0.0, 0.0, 1.0));\n"
+        "    vec4 l = imageLoad(a, ivec2(0));\n"
+        "    frag = vec4(l.r == 0.0 ? 0.0 : 1.0, 1.0, 0.0, 1.0);\n"
+        "}\n";
+    GLMContext ctx[2];
+    MGLTestTarget t[2];
+    GLuint vao[2], vbo[2], tex = 0, prog;
+    char log[2048] = "";
+
+    ctx[0] = MGLgetCurrentContext();
+    ctx[1] = newContext(ctx[0]);
+    CHECK(ctx[1] != NULL);
+    if (!ctx[1]) return;
+
+    prog = mgl_build_program(VS, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    if (!prog) { destroyGLMContext(ctx[1]); MGLsetCurrentContext(ctx[0]); return; }
+
+    for (int c = 0; c < 2; c++)
+    {
+        MGLsetCurrentContext(ctx[c]);
+        mgl_target_create(&t[c], W, H, GL_RGBA8, 0);
+        vao[c] = mgl_fullscreen_quad(&vbo[c]);
+        if (c == 1)
+        {
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 4, 4);
+            glBindImageTexture(1, tex, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+        }
+    }
+
+    for (int round = 0; round < 3; round++)
+        for (int c = 1; c >= 0; c--)
+        {
+            unsigned char px[4];
+
+            MGLsetCurrentContext(ctx[c]);
+            mgl_target_bind(&t[c]);
+            glBindVertexArray(vao[c]);
+            glUseProgram(prog);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glFinish();
+            centre(&t[c], px);
+            // A (empty unit): green; B (texture bound): yellow
+            CHECK_MSG(px[1] > 200 && (c ? px[0] > 200 : px[0] < 50),
+                      "round %d, context %c: %d,%d,%d - want %s", round, c ? 'B' : 'A',
+                      px[0], px[1], px[2], c ? "yellow" : "green");
+        }
+
+    for (int c = 1; c >= 0; c--)
+    {
+        MGLsetCurrentContext(ctx[c]);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        glUseProgram(0);
+        glDeleteVertexArrays(1, &vao[c]);
+        glDeleteBuffers(1, &vbo[c]);
+        mgl_target_destroy(&t[c]);
+    }
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(prog);
+    destroyGLMContext(ctx[1]);
+    MGLsetCurrentContext(ctx[0]);
+}
+
 typedef struct {
     GLMContext ctx;
     GLuint buf;
