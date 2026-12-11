@@ -17,7 +17,8 @@
 #     DYLD_LIBRARY_PATH is set on the mgl_bench command line here, never inherited from the caller.
 #   - Each library is checked to be the one dyld actually loads, and the two must differ.
 #   - It refuses to start while glcts, mgl_tests, mgl_bench, make or clang is running (they share the
-#     CPU or GPU), unless --force is given.
+#     CPU or GPU), unless --force is given. A process that is stopped (frozen by the machine lock's
+#     pausable mode) does not count.
 # It does not lower its own priority; do not run it under taskpolicy -b, which confines work to the
 # efficiency cores. Keep the machine otherwise idle while it runs.
 
@@ -85,10 +86,14 @@ fi
 # Anything else using the CPU or GPU makes the timings meaningless.
 busy=""
 for name in glcts mgl_tests mgl_bench make clang; do
-    pids=$(pgrep -x "$name")
-    if [ -n "$pids" ]; then
-        busy="$busy $pids"
-    fi
+    for pid in $(pgrep -x "$name"); do
+        # a stopped process (state T) uses nothing: tools/perf/machine-lock.py freezes its
+        # pausable jobs, a conformance run for one, while a measurement holds the machine
+        case "$(ps -o state= -p "$pid" 2>/dev/null)" in
+            T*|"") ;;
+            *) busy="$busy $pid" ;;
+        esac
+    done
 done
 # another run of this script ("/bin/bash .../bench-ab.sh ..."); not this one, nor the
 # subshells it forks, which share its command line
