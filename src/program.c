@@ -764,10 +764,14 @@ bool addShadersToProgram(GLMContext ctx, Program *pptr, glslang_program_t *glsl_
 
         ptr = pptr->shader_slots[i];
 
-        // its last compile failed, so what it compiled to before does not count
-        if (ptr && ptr->log)
+        // GL 4.6 7.3: every attached shader has to be compiled successfully.
+        // A failed compile does not count what it compiled to before, and a
+        // shader never compiled must not link the tree an earlier link of
+        // this program kept for its stage (stageGlsl falls back to it).
+        if (ptr && !mglShaderCompiled(ptr))
         {
-            MGL_ERR("MGL Error: shader %d attached to program %d did not compile\n", ptr->name, pptr->name);
+            MGL_ERR("MGL Error: shader %d attached to program %d %s\n", ptr->name, pptr->name,
+                    ptr->log ? "did not compile" : "was never compiled");
 
             return false;
         }
@@ -780,7 +784,7 @@ bool addShadersToProgram(GLMContext ctx, Program *pptr, glslang_program_t *glsl_
             {
                 Shader *unit = pptr->also_attached[i][k];
 
-                if (unit->log || stageGlsl(pptr, i, k + 1) == NULL)
+                if (!mglShaderCompiled(unit) || stageGlsl(pptr, i, k + 1) == NULL)
                     return false;
 
                 glslang_program_add_shader(glsl_program, stageGlsl(pptr, i, k + 1));

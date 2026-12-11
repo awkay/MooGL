@@ -2622,6 +2622,51 @@ GPU_TEST(program_uniform, a_failed_link_finds_no_subroutine_and_raises_no_error)
     glDeleteShader(c);
 }
 
+// GL 4.6 7.3: a link fails when an attached shader object is not compiled
+// successfully. A program linked once kept its stages' trees, and a shader
+// put in a stage's place with source but no compile linked the old stage
+// instead: the program was in use or not, the shader replaced the stage's
+// first one or was a second of the same stage.
+GPU_TEST(program_uniform, a_relink_with_a_shader_never_compiled_fails)
+{
+    static const char *vs =
+        "#version 430 core\nlayout(location = 0) in vec2 pos;\nvoid main() { gl_Position = vec4(pos, 0, 1); }\n";
+    static const char *fs = "#version 430 core\nout vec4 o;\nvoid main() { o = vec4(0, 1, 0, 1); }\n";
+    static const char *fs2 = "#version 430 core\nout vec4 o;\nvoid main() { o = vec4(1, 0, 0, 1); }\n";
+    static const char *helper = "#version 430 core\nvec4 colour() { return vec4(0, 0, 1, 1); }\n";
+
+    for (int how = 0; how < 3; how++)
+    {
+        GLuint p = glCreateProgram(), v = shaderOf(GL_VERTEX_SHADER, vs), f = shaderOf(GL_FRAGMENT_SHADER, fs);
+        GLuint raw = glCreateShader(GL_FRAGMENT_SHADER);
+        GLint st = GL_FALSE;
+
+        glShaderSource(raw, 1, how == 2 ? &helper : &fs2, NULL);
+        glAttachShader(p, v);
+        glAttachShader(p, f);
+        glLinkProgram(p);
+        glGetProgramiv(p, GL_LINK_STATUS, &st);
+        CHECK_EQ_INT(st, GL_TRUE);
+
+        if (how == 1)
+            glUseProgram(p);
+        if (how < 2)
+            glDetachShader(p, f);
+        glAttachShader(p, raw);
+        glLinkProgram(p);
+        glGetProgramiv(p, GL_LINK_STATUS, &st);
+        CHECK_MSG(st == GL_FALSE, "%s: linked a shader never compiled",
+                  how == 0 ? "replaced" : how == 1 ? "replaced in use" : "a second unit");
+        mgl_drain_errors();
+
+        glUseProgram(0);
+        glDeleteProgram(p);
+        glDeleteShader(v);
+        glDeleteShader(f);
+        glDeleteShader(raw);
+    }
+}
+
 // A failed relink of a program that is a stage of a pipeline leaves the
 // pipeline its executable "and associated state" (GL 4.6 7.3): a pipeline
 // first drawn after it, which MGL draws with one program merged from the
