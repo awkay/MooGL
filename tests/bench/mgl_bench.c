@@ -51,6 +51,8 @@ extern const BenchScenario bench_draws_same_state;
 extern const BenchScenario bench_draws_uniforms;
 extern const BenchScenario bench_draws_uniform_table;
 extern const BenchScenario bench_draws_image_units;
+extern const BenchScenario bench_draws_geometry;
+extern const BenchScenario bench_draws_geometry_images;
 extern const BenchScenario bench_vao_switch_same_program;
 extern const BenchScenario bench_program_switch_30;
 extern const BenchScenario bench_program_switch_every;
@@ -116,6 +118,8 @@ static const BenchScenario *const kScenarios[] = {
     &bench_draws_uniforms,
     &bench_draws_uniform_table,
     &bench_draws_image_units,
+    &bench_draws_geometry,
+    &bench_draws_geometry_images,
     &bench_vao_switch_same_program,
     &bench_program_switch_30,
     &bench_program_switch_every,

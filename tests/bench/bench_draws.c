@@ -886,3 +886,199 @@ const BenchScenario bench_draws_image_units = {
     "1500 draws, fragment shader reading a bound (plain) storage image, one uniform changed per draw, a sampled texture rebound every 10th",
     image_units_setup, image_units_frame, image_units_verify, image_units_teardown, NULL
 };
+
+/* ---------- draws_geometry, draws_geometry_images ---------- */
+
+// The per-draw CPU cost of the geometry-shader emulation, with and without a
+// storage image in the geometry stage: the emulation picks its stages'
+// functions (page checks or not) from the selection cached on the dirty
+// bits, never by scanning the image units per draw. The same frame as
+// draws_image_units, with fewer draws: a uniform changed per draw and a
+// sampled texture rebound every 10th.
+#define GS_DRAWS 300
+
+typedef struct {
+    BenchTarget t;
+    BenchGrid g;
+    GLuint prog, img, tex[2];
+    GLint loc_u;
+    int images;
+} GeometryDraws;
+
+static const char *GS_PLAIN =
+    "#version 460 core\n"
+    "layout(triangles) in;\n"
+    "layout(triangle_strip, max_vertices = 3) out;\n"
+    "in vec2 v_uv[];\n"
+    "out vec2 g_uv;\n"
+    "out vec4 g_col;\n"
+    "void main() {\n"
+    "    for (int i = 0; i < 3; i++) { g_uv = v_uv[i]; g_col = vec4(1.0); gl_Position = gl_in[i].gl_Position; EmitVertex(); }\n"
+    "    EndPrimitive();\n"
+    "}\n";
+
+static const char *GS_IMAGE =
+    "#version 460 core\n"
+    "layout(triangles) in;\n"
+    "layout(triangle_strip, max_vertices = 3) out;\n"
+    "layout(rgba8, binding = 0) readonly uniform image2D img;\n"
+    "in vec2 v_uv[];\n"
+    "out vec2 g_uv;\n"
+    "out vec4 g_col;\n"
+    "void main() {\n"
+    "    vec4 c = imageLoad(img, ivec2(0));\n"
+    "    for (int i = 0; i < 3; i++) { g_uv = v_uv[i]; g_col = c; gl_Position = gl_in[i].gl_Position; EmitVertex(); }\n"
+    "    EndPrimitive();\n"
+    "}\n";
+
+static const char *FS_GEOMETRY =
+    "#version 460 core\n"
+    "uniform sampler2D t0;\n"
+    "uniform float u;\n"
+    "in vec2 g_uv;\n"
+    "in vec4 g_col;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "void main() { o = vec4(g_col.rgb * texture(t0, g_uv).rgb * u, 1.0); }\n";
+
+static GLuint geometry_program(const char *gs_src)
+{
+    const char *src[3] = { BENCH_VS, gs_src, FS_GEOMETRY };
+    const GLenum type[3] = { GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER };
+    GLuint p = glCreateProgram();
+    GLint ok = 0;
+    char log[4096];
+
+    for (int i = 0; i < 3; i++)
+    {
+        GLuint sh = glCreateShader(type[i]);
+
+        glShaderSource(sh, 1, &src[i], NULL);
+        glCompileShader(sh);
+        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        if (!ok)
+        {
+            glGetShaderInfoLog(sh, sizeof log, NULL, log);
+            bench_fail("geometry shader %d failed to compile: %s", i, log);
+            glDeleteShader(sh);
+            glDeleteProgram(p);
+            return 0;
+        }
+        glAttachShader(p, sh);
+        glDeleteShader(sh);
+    }
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok)
+    {
+        glGetProgramInfoLog(p, sizeof log, NULL, log);
+        bench_fail("geometry program failed to link: %s", log);
+        glDeleteProgram(p);
+        return 0;
+    }
+    return p;
+}
+
+static void *geometry_setup(const void *param)
+{
+    static const unsigned char white[4] = { 255, 255, 255, 255 };
+    GeometryDraws *s = calloc(1, sizeof *s);
+
+    s->images = param != NULL;
+    if (!bench_target(&s->t, TW, TH, 0) || !bench_grid(&s->g, GRID_COLS, GRID_ROWS, 42, 0))
+        goto fail;
+    if (!(s->prog = geometry_program(s->images ? GS_IMAGE : GS_PLAIN)))
+        goto fail;
+    s->loc_u = glGetUniformLocation(s->prog, "u");
+    glUseProgram(s->prog);
+    glUniform1i(glGetUniformLocation(s->prog, "t0"), 0);
+
+    if (s->images)
+    {
+        glGenTextures(1, &s->img);
+        glBindTexture(GL_TEXTURE_2D, s->img);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, IMG_RGBA);
+        glBindImageTexture(0, s->img, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+    }
+    s->tex[0] = bench_solid_texture(16, white);
+    s->tex[1] = bench_solid_texture(16, white);
+
+    glDisable(GL_DEPTH_TEST);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    return s;
+
+fail:
+    bench_grid_free(&s->g);
+    free(s);
+    return NULL;
+}
+
+static void geometry_frame(void *st, int frame)
+{
+    GeometryDraws *s = st;
+
+    (void)frame;
+    bench_bind_target(&s->t);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindVertexArray(s->g.vao);
+    glUseProgram(s->prog);
+
+    for (int d = 0; d < GS_DRAWS; d++)
+    {
+        if (d % 10 == 0)
+        {
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, s->tex[(d / 10) & 1]);
+        }
+        glUniform1f(s->loc_u, image_unit_value(d));
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(d));
+    }
+}
+
+static int geometry_verify(void *st, char *msg, size_t n)
+{
+    GeometryDraws *s = st;
+    static const int tiles[] = { 0, 177, GS_DRAWS - 1 };
+
+    glFinish();
+    for (int i = 0; i < 3; i++)
+    {
+        int d = tiles[i], x, y;
+        float u = image_unit_value(d);
+        unsigned char got[4], e[4] = { 0, 0, 0, 255 };
+
+        for (int c = 0; c < 3; c++)
+            e[c] = (unsigned char)((s->images ? IMG_RGBA[c] : 255) * u + 0.5f);
+        bench_tile_centre(&s->g, d, TW, TH, &x, &y);
+        bench_read(&s->t, x, y, got);
+        if (!bench_near(got, e, 2))
+        {
+            snprintf(msg, n, "tile %d: %d,%d,%d,%d, want %d,%d,%d,%d", d,
+                     got[0], got[1], got[2], got[3], e[0], e[1], e[2], e[3]);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void geometry_teardown(void *st)
+{
+    GeometryDraws *s = st;
+
+    bench_grid_free(&s->g);
+    free(s);
+}
+
+static const int GEOMETRY_WITH_IMAGES = 1;
+
+const BenchScenario bench_draws_geometry = {
+    "draws_geometry",
+    "300 draws through the geometry-shader emulation, no storage image, one uniform changed per draw, a sampled texture rebound every 10th",
+    geometry_setup, geometry_frame, geometry_verify, geometry_teardown, NULL
+};
+
+const BenchScenario bench_draws_geometry_images = {
+    "draws_geometry_images",
+    "draws_geometry with the geometry stage reading a bound (plain) storage image",
+    geometry_setup, geometry_frame, geometry_verify, geometry_teardown, &GEOMETRY_WITH_IMAGES
+};
