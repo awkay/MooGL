@@ -585,6 +585,7 @@ void MGLset(GLMContext ctx, GLenum param, GLuint value)
         case MGL_TEST_FAIL_COMPLETION_CODE: ctx->test_fail_code = value; break;
         case MGL_TEST_FAIL_FN_VARIANTS: ctx->test_fail_fn_variants = value; break;
         case MGL_TEST_TEX_WRAP_OFF: ctx->test_tex_wrap_off = value != 0; ctx->state.dirty_bits |= DIRTY_TEX; break;
+        case MGL_TEST_HOLD_FRAMES: __atomic_store_n(&ctx->test_hold_frames, value != 0, __ATOMIC_RELEASE); break;
         case MGL_SWAP_UNDEFINED: ctx->swap_undefined = value != 0; break;
     }
 }
@@ -783,6 +784,8 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
         case MGL_STAT_FN_VARIANTS_LIVE: *data = __atomic_load_n(&mgl_fn_variants_live, __ATOMIC_RELAXED); break;
         case MGL_STAT_IMAGE_BUFFER_STAND_INS: *data = ctx->stats.image_buffer_stand_ins; break;
         case MGL_STAT_COVERAGE_SWAPS: *data = ctx->stats.coverage_swaps; break;
+        case MGL_STAT_FRAMES_IN_FLIGHT_MAX: *data = ctx->stats.frames_in_flight_max; break;
+        case MGL_STAT_FRAME_LATENCY_WAITS: *data = ctx->stats.frame_latency_waits; break;
 
         default:
             // MGLget is an MGL entry point, not GL, so there is no error to set

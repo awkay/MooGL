@@ -70,6 +70,8 @@ enum {
     MGL_STAT_FN_VARIANTS_LIVE,      // of those, the ones alive now, in every context of the process (not a running count)
     MGL_STAT_IMAGE_BUFFER_STAND_INS, // stand-ins for empty imageBuffer units this context keeps for reuse (not a running count)
     MGL_STAT_COVERAGE_SWAPS,        // draws that took the other of their memo entry's two pipelines (plain, coverage variant)
+    MGL_STAT_FRAMES_IN_FLIGHT_MAX,  // the most frames sent by swaps that were on the GPU at once, the one just sent included (MGL_FRAME_LATENCY; not a running count)
+    MGL_STAT_FRAME_LATENCY_WAITS,   // swaps that waited for an earlier frame to complete before sending theirs (MGL_FRAME_LATENCY)
 
     // test-only switches, for MGLset. A fixed base, so that a counter added
     // above does not move them: a test or tool built against an older header
@@ -83,6 +85,7 @@ enum {
     MGL_TEST_PAGE_CHECKS_OFF,       // 1: every stage takes its function without the sparse-page checks, even where an image unit needs them
     MGL_TEST_FAIL_FN_VARIANTS,      // 1: every function variant compile fails with a compiler error; 2: with an internal error (retried)
     MGL_TEST_TEX_WRAP_OFF,          // 1: every stage takes its function without the texture-parameter wrapper, even where a texture needs it
+    MGL_TEST_HOLD_FRAMES,           // 1: each frame a swap commits completes only once this is set back to 0 (at most 5 s later), as if the GPU had not finished it
 
     // context options, for MGLset and MGLget. Public: each has a fixed value
     // that is never renumbered, so counters and test switches added above

@@ -1473,6 +1473,49 @@ int main(void)
         glfwSwapInterval(1);
     }
 
+    // but they are paced to the GPU: with frames the GPU takes longer over
+    // than the CPU, a swap waits once two are queued (MGL_FRAME_LATENCY), as a
+    // driver's does. Without it a program streaming through unsynchronized
+    // buffer maps overwrote vertices of frames not drawn yet.
+    {
+        static const char *slow_fs =
+            "#version 330 core\n"
+            "out vec4 c;\n"
+            "uniform int n;\n"
+            "void main() {\n"
+            "    float a = gl_FragCoord.x * 0.001;\n"
+            "    for (int i = 0; i < n; i++) a = fract(sin(a * 12.9898 + float(i)) * 43758.5453);\n"
+            "    c = vec4(a, 0.0, 0.0, 1.0);\n"
+            "}\n";
+        GLuint slow = programOf(vs, slow_fs), most = 0, waits = 0, waited = 0, vao;
+        GLint prevVao = 0, prevProg = 0;
+
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+        glGetIntegerv(GL_CURRENT_PROGRAM, &prevProg);
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        glUseProgram(slow);
+        glUniform1i(glGetUniformLocation(slow, "n"), 4000);
+        MGLget(NULL, MGL_STAT_FRAME_LATENCY_WAITS, &waited);
+        glfwSwapInterval(0);
+        for (int i = 0; i < 8; i++)
+        {
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glfwSwapBuffers(window);
+        }
+        MGLget(NULL, MGL_STAT_FRAMES_IN_FLIGHT_MAX, &most);
+        MGLget(NULL, MGL_STAT_FRAME_LATENCY_WAITS, &waits);
+        glFinish();
+        check(most >= 1 && most <= 2 && waits > waited, "with vsync off, swaps keep at most two frames on the GPU");
+        if (most > 2 || waits == waited)
+            printf("  %u frames on the GPU at once, %u swaps waited\n", most, waits - waited);
+        glfwSwapInterval(1);
+        glUseProgram(prevProg);
+        glBindVertexArray(prevVao);
+        glDeleteProgram(slow);
+        glDeleteVertexArrays(1, &vao);
+    }
+
     // after a swap, with vsync on and off, every way of reading the default
     // framebuffer still returns the frame drawn: the window's drawable is only
     // ever drawn into, so none of these may read it

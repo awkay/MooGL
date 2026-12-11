@@ -623,6 +623,15 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     // command buffer completion handlers that may still touch ctx
     int _handlersInFlight;
 
+    // MGL_FRAME_LATENCY (takeFrameSlot): one slot per frame the GPU may hold,
+    // nil when unlimited; the frames committed by swaps and not yet completed;
+    // set by mtlSwapBuffers for the commit that sends its frame
+    dispatch_semaphore_t _frameSlots;
+    bool _frameLatencyRead;
+    bool _frameSlotTimeoutTold;
+    int _framesInFlight;
+    bool _frameCommit;
+
     // GPU time of the command buffers this renderer committed
     // (MGL_STAT_GPU_UNION_NS): written by completed handlers on Metal's
     // thread under _gpuTimeLock; see addGPUTimeOf: and gpuTime
@@ -20413,7 +20422,20 @@ static const char *presentMSL =
 }
 
 #pragma mark C interface to mtlSwapBuffers
+// The commit that sends the frame takes a frame slot (takeFrameSlot). The
+// flag is cleared however the swap ends: left set by an exception (the C
+// wrapper catches it), the next glFlush or fence commit would take a slot
 -(void) mtlSwapBuffers:(GLMContext) glm_ctx
+{
+    _frameCommit = true;
+    @try {
+        [self swapBuffersSendingFrame: glm_ctx];
+    } @finally {
+        _frameCommit = false;
+    }
+}
+
+-(void) swapBuffersSendingFrame:(GLMContext) glm_ctx
 {
     [self applyPendingClears];
 
@@ -25338,6 +25360,24 @@ static void mglCaptureAtExit(void)
     if (fail)
         ctx->test_fail_completions--;
 
+    // a swap's frame waits here for a slot while MGL_FRAME_LATENCY frames are
+    // still on the GPU, and gives it back when it completes (or fails to go)
+    bool frame = _frameCommit;
+    bool slot = false;
+    dispatch_semaphore_t slots = nil;
+
+    if (frame)
+    {
+        _frameCommit = false;
+        slot = [self takeFrameSlot];
+        slots = _frameSlots;
+
+        GLuint queued = (GLuint)__atomic_add_fetch(&_framesInFlight, 1, __ATOMIC_RELAXED);
+
+        if (queued > ctx->stats.frames_in_flight_max)
+            ctx->stats.frames_in_flight_max = queued;
+    }
+
     // contextGone waits for the count to reach zero before freeing the
     // context, and forgets it (ctx = NULL) once that wait is over or given up
     __atomic_add_fetch(&_handlersInFlight, 1, __ATOMIC_RELAXED);
@@ -25345,6 +25385,11 @@ static void mglCaptureAtExit(void)
     mglGPUReportOwe(1);
     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
         GLMContext doneCtx = __atomic_load_n(&blockSelf->ctx, __ATOMIC_ACQUIRE);
+        // MGL_TEST_HOLD_FRAMES: a swap's frame completes once the test lets it
+        if (frame && doneCtx)
+            for (int i = 0; i < 5000 && __atomic_load_n(&doneCtx->test_hold_frames, __ATOMIC_ACQUIRE); i++)
+                usleep(1000);
+
         bool first = __atomic_exchange_n(&released, 1, __ATOMIC_ACQ_REL) == 0;
         NSError *error = buffer.error;
 
@@ -25372,6 +25417,12 @@ static void mglCaptureAtExit(void)
             mglNoteIdleEpoch(doneCtx, doneEpoch);
         // its GPU time is added before the counts let go of it
         [blockSelf addGPUTimeOf: buffer owed: first];
+        if (first && frame)
+        {
+            __atomic_sub_fetch(&blockSelf->_framesInFlight, 1, __ATOMIC_RELAXED);
+            if (slot)
+                dispatch_semaphore_signal(slots);
+        }
         if (first)
             __atomic_sub_fetch(&blockSelf->_handlersInFlight, 1, __ATOMIC_RELEASE);
 
@@ -25393,6 +25444,12 @@ static void mglCaptureAtExit(void)
         // the handler of a buffer that was never committed will not run
         if (__atomic_exchange_n(&released, 1, __ATOMIC_ACQ_REL) == 0)
         {
+            if (frame)
+            {
+                __atomic_sub_fetch(&_framesInFlight, 1, __ATOMIC_RELAXED);
+                if (slot)
+                    dispatch_semaphore_signal(slots);
+            }
             __atomic_sub_fetch(&_handlersInFlight, 1, __ATOMIC_RELEASE);
             __atomic_sub_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELEASE);
             mglGPUReportOwe(-1);
@@ -25400,6 +25457,49 @@ static void mglCaptureAtExit(void)
         for (NSArray *p in promises)
             raiseLostSignal(p[0], [p[1] unsignedLongLongValue]);
     }
+}
+
+// MGL_FRAME_LATENCY: how many frames a swap lets the GPU hold before the next
+// swap waits for the oldest to complete; 2 unless set, 0 for no limit. With
+// vsync off nothing else holds the CPU back (queueFrame never waits for a
+// drawable), so it ran any number of frames ahead. Drivers keep it to a few
+// at the swap, and applications size what they stream into buffers mapped
+// with GL_MAP_UNSYNCHRONIZED_BIT on that: Project Zomboid's vertex ring was
+// overwritten under a frame the GPU had not drawn yet, a sprite lit wrongly
+// for one frame. The slots are this renderer's, so per context, as a driver
+// keeps them per drawable; a frame's completion gives its slot back, so a
+// context going with frames queued leaves nothing held (contextGone waits for
+// the handlers). A frame the GPU has not finished in two seconds (a fault)
+// stops being waited for, and goes without a slot.
+- (bool) takeFrameSlot
+{
+    if (!_frameLatencyRead)
+    {
+        const char *e = getenv("MGL_FRAME_LATENCY");
+        char *end = NULL;
+        long n = e && *e ? strtol(e, &end, 10) : 2;
+
+        if (e && *e && (end == e || n < 0))
+            n = 2;
+        _frameLatencyRead = true;
+        if (n > 0)
+            _frameSlots = dispatch_semaphore_create(n > 16 ? 16 : n);
+    }
+
+    if (_frameSlots == nil)
+        return false;
+
+    if (dispatch_semaphore_wait(_frameSlots, DISPATCH_TIME_NOW) == 0)
+        return true;
+
+    ctx->stats.frame_latency_waits++;
+    if (dispatch_semaphore_wait(_frameSlots, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0)
+        return true;
+
+    if (!_frameSlotTimeoutTold)
+        MGL_NSERR(@"MGL WARNING: a swap waited two seconds for an earlier frame to complete; it goes on without waiting");
+    _frameSlotTimeoutTold = true;
+    return false;
 }
 
 // The count only feeds the log (MGL_LOG_LEVEL=2): a failed command buffer is

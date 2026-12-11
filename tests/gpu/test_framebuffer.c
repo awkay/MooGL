@@ -14,10 +14,12 @@
 #include <dlfcn.h>
 #include <locale.h>
 #include <mach-o/dyld.h>
+#include <pthread.h>
 #include <spawn.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define FW 64
@@ -4327,6 +4329,340 @@ GPU_TEST(framebuffer, a_swap_makes_backs_frame_the_front_buffer)
     glReadBuffer(GL_BACK);
     glDrawBuffer(GL_BACK);
     glClearColor(0, 0, 0, 0);
+}
+
+/* ---------- frame latency (MGL_FRAME_LATENCY) ---------- */
+
+extern void *CppCreateMGLRendererHeadless(void *glm_ctx);
+
+// A context of its own (its stats start at zero), made current
+static GLMContext latencyContext(void)
+{
+    GLMContext c = createGLMContext(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV,
+                                    GL_DEPTH_COMPONENT, GL_FLOAT, GL_STENCIL_INDEX8, GL_UNSIGNED_BYTE);
+
+    if (c)
+    {
+        MGLsetCurrentContext(c);
+        CppCreateMGLRendererHeadless(c);
+    }
+    return c;
+}
+
+typedef struct {
+    GLuint prog, vao, vbo;
+    MGLTestTarget target;
+} SlowFrame;
+
+// A frame the GPU takes milliseconds over: a long loop in every fragment of a
+// 1024x1024 target
+static int slowFrameMake(SlowFrame *f)
+{
+    static const char *vs = "#version 330 core\nlayout(location = 0) in vec2 p;\n"
+                            "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs = "#version 330 core\nout vec4 c;\nuniform int n;\n"
+                            "void main() {\n"
+                            "    float a = gl_FragCoord.x * 0.001;\n"
+                            "    for (int i = 0; i < n; i++) a = fract(sin(a * 12.9898 + float(i)) * 43758.5453);\n"
+                            "    c = vec4(a, 0.0, 0.0, 1.0);\n"
+                            "}\n";
+    char log[1024];
+
+    memset(f, 0, sizeof *f);
+    f->prog = mgl_build_program(vs, fs, log, sizeof log);
+    if (f->prog == 0 || !mgl_target_create(&f->target, 1024, 1024, GL_RGBA8, 0))
+        return 0;
+    f->vao = mgl_fullscreen_quad(&f->vbo);
+    return 1;
+}
+
+static void slowFrameDraw(SlowFrame *f)
+{
+    mgl_target_bind(&f->target);
+    glViewport(0, 0, 1024, 1024);
+    glUseProgram(f->prog);
+    glUniform1i(glGetUniformLocation(f->prog, "n"), 400);
+    glBindVertexArray(f->vao);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+static void slowFrameFree(SlowFrame *f)
+{
+    glDeleteProgram(f->prog);
+    glDeleteVertexArrays(1, &f->vao);
+    glDeleteBuffers(1, &f->vbo);
+    mgl_target_destroy(&f->target);
+}
+
+static GLuint latencyStat(GLenum which)
+{
+    GLuint v = 0;
+
+    MGLget(NULL, which, &v);
+    return v;
+}
+
+typedef struct {
+    GLMContext c;
+    GLuint waits;
+} FrameRelease;
+
+// Lets the held frames complete once a swap has started waiting for a slot
+// (or after 5 s): so the swap past the cap is seen waiting every time
+static void *releaseFramesWhenASwapWaits(void *p)
+{
+    FrameRelease *r = p;
+
+    for (int i = 0; i < 5000; i++)
+    {
+        MGLget(r->c, MGL_STAT_FRAME_LATENCY_WAITS, &r->waits);
+        if (r->waits > 0)
+            break;
+        usleep(1000);
+    }
+    MGLset(r->c, MGL_TEST_HOLD_FRAMES, 0);
+    return NULL;
+}
+
+// With the frames' completion held (MGL_TEST_HOLD_FRAMES), cap swaps fill
+// the cap without waiting, and the next swap waits until a frame completes;
+// with cap 0 (unlimited) four held swaps are all on the GPU at once. Timing
+// plays no part: the frames cannot complete before the test lets them.
+static void latencyHeld(GLuint cap, const char *what)
+{
+    GLMContext was = MGLgetCurrentContext(), c = latencyContext();
+    GLuint fill = cap ? cap : 4;
+
+    if (c == NULL) { CHECK(0); MGLsetCurrentContext(was); return; }
+    MGLset(c, MGL_TEST_HOLD_FRAMES, 1);
+    for (GLuint i = 0; i < fill; i++)
+    {
+        glClearColor(0, 0, (float)i / 4.0f, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        MGLswapBuffers(NULL);
+    }
+
+    GLuint most = latencyStat(MGL_STAT_FRAMES_IN_FLIGHT_MAX), waits = latencyStat(MGL_STAT_FRAME_LATENCY_WAITS);
+
+    CHECK_MSG(most == fill, "%s: %u held frames were on the GPU at once after %u swaps, want %u", what, most, fill, fill);
+    CHECK_MSG(waits == 0, "%s: %u of the first %u swaps waited", what, waits, fill);
+
+    if (cap)
+    {
+        FrameRelease r = { c, 0 };
+        pthread_t t;
+
+        if (pthread_create(&t, NULL, releaseFramesWhenASwapWaits, &r) != 0)
+        {
+            CHECK(0);
+            MGLset(c, MGL_TEST_HOLD_FRAMES, 0);
+        }
+        else
+        {
+            glClear(GL_COLOR_BUFFER_BIT);
+            MGLswapBuffers(NULL);
+            pthread_join(t, NULL);
+            most = latencyStat(MGL_STAT_FRAMES_IN_FLIGHT_MAX);
+            CHECK_MSG(r.waits == 1, "%s: the swap past %u held frames waited %u times, want once", what, cap, r.waits);
+            CHECK_MSG(most == cap, "%s: %u frames were on the GPU at once, want the cap, %u", what, most, cap);
+        }
+    }
+    MGLset(c, MGL_TEST_HOLD_FRAMES, 0);
+    glFinish();
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    MGLsetCurrentContext(was);
+    destroyGLMContext(c);
+}
+
+// Swaps hold the CPU to two frames ahead of the GPU, as drivers do: with
+// vsync off nothing else did, and an application streaming through buffers
+// mapped GL_MAP_UNSYNCHRONIZED_BIT, its ring sized for the frames a driver
+// queues, overwrote vertices of a frame not yet drawn (Project Zomboid: a
+// door lit wrongly for one frame several times a second). Headless swaps take
+// the same slots as the window's.
+GPU_TEST(framebuffer, swaps_keep_at_most_two_frames_on_the_gpu)
+{
+    latencyHeld(2, "default");
+
+    GLMContext was = MGLgetCurrentContext(), c = latencyContext();
+    SlowFrame f;
+
+    if (c == NULL) { CHECK(0); return; }
+    if (!slowFrameMake(&f)) { CHECK(0); MGLsetCurrentContext(was); destroyGLMContext(c); return; }
+
+    for (int i = 0; i < 8; i++)
+    {
+        slowFrameDraw(&f);
+        MGLswapBuffers(NULL);
+    }
+
+    GLuint most = latencyStat(MGL_STAT_FRAMES_IN_FLIGHT_MAX);
+
+    CHECK_MSG(most >= 1 && most <= 2, "%u frames were on the GPU at once, want at most 2", most);
+    glFinish();
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    slowFrameFree(&f);
+    MGLsetCurrentContext(was);
+    destroyGLMContext(c);
+}
+
+// MGL_FRAME_LATENCY=0 lets the CPU run ahead as before, for a measurement
+// that wants it
+static const char *const kNoLatencyEnv[] = { "MGL_FRAME_LATENCY=0", NULL };
+
+GPU_TEST(framebuffer, frame_latency_zero_lets_frames_queue)
+{
+    if (!mgl_run_in_child("framebuffer.frame_latency_zero_lets_frames_queue", kNoLatencyEnv))
+        return;
+    latencyHeld(0, "MGL_FRAME_LATENCY=0");
+}
+
+// Runs 8 slow swapped frames in a context of its own and reports the most
+// frames on the GPU at once and the swaps that waited. For the tests that
+// run in a child with MGL_FRAME_LATENCY set.
+static int latencyRun(GLuint *most, GLuint *waits, int failCompletions, double *seconds)
+{
+    GLMContext was = MGLgetCurrentContext(), c = latencyContext();
+    SlowFrame f;
+    struct timespec t0, t1;
+
+    if (c == NULL || !slowFrameMake(&f)) { CHECK(0); return 0; }
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (failCompletions)
+        MGLset(NULL, MGL_TEST_FAIL_COMPLETIONS, failCompletions);
+    for (int i = 0; i < 8; i++)
+    {
+        slowFrameDraw(&f);
+        MGLswapBuffers(NULL);
+    }
+    glFinish();
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    MGLset(NULL, MGL_TEST_FAIL_COMPLETIONS, 0);
+    *most = latencyStat(MGL_STAT_FRAMES_IN_FLIGHT_MAX);
+    *waits = latencyStat(MGL_STAT_FRAME_LATENCY_WAITS);
+    *seconds = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+    slowFrameFree(&f);
+    MGLsetCurrentContext(was);
+    destroyGLMContext(c);
+    return 1;
+}
+
+// MGL_FRAME_LATENCY=n sets the cap: held frames reach it and the next swap
+// waits; slow frames left to complete on their own never pass it
+static const char *const kLatencyOneEnv[] = { "MGL_FRAME_LATENCY=1", NULL };
+static const char *const kLatencyThreeEnv[] = { "MGL_FRAME_LATENCY=3", NULL };
+
+GPU_TEST(framebuffer, frame_latency_env_sets_the_cap_to_one)
+{
+    GLuint most, waits;
+    double s;
+
+    if (!mgl_run_in_child("framebuffer.frame_latency_env_sets_the_cap_to_one", kLatencyOneEnv))
+        return;
+    latencyHeld(1, "MGL_FRAME_LATENCY=1");
+    if (!latencyRun(&most, &waits, 0, &s)) return;
+    CHECK_EQ_UINT(most, 1);
+}
+
+GPU_TEST(framebuffer, frame_latency_env_sets_the_cap_to_three)
+{
+    GLuint most, waits;
+    double s;
+
+    if (!mgl_run_in_child("framebuffer.frame_latency_env_sets_the_cap_to_three", kLatencyThreeEnv))
+        return;
+    latencyHeld(3, "MGL_FRAME_LATENCY=3");
+    if (!latencyRun(&most, &waits, 0, &s)) return;
+    CHECK_MSG(most >= 1 && most <= 3, "%u frames at once with a cap of 3", most);
+}
+
+// an unparsable or negative value is the default, 2, not unlimited
+static const char *const kLatencyJunkEnv[] = { "MGL_FRAME_LATENCY=abc", NULL };
+static const char *const kLatencyNegativeEnv[] = { "MGL_FRAME_LATENCY=-3", NULL };
+
+GPU_TEST(framebuffer, frame_latency_junk_value_means_the_default)
+{
+    if (!mgl_run_in_child("framebuffer.frame_latency_junk_value_means_the_default", kLatencyJunkEnv))
+        return;
+    latencyHeld(2, "MGL_FRAME_LATENCY=abc");
+}
+
+GPU_TEST(framebuffer, frame_latency_negative_value_means_the_default)
+{
+    if (!mgl_run_in_child("framebuffer.frame_latency_negative_value_means_the_default", kLatencyNegativeEnv))
+        return;
+    latencyHeld(2, "MGL_FRAME_LATENCY=-3");
+}
+
+// Frames whose command buffers complete with an error give their slot back:
+// with a cap of 1 a leaked slot would make every later swap wait out the
+// two-second timeout.
+GPU_TEST(framebuffer, a_frame_that_fails_gives_its_slot_back)
+{
+    GLuint most, waits;
+    double s;
+
+    if (!mgl_run_in_child("framebuffer.a_frame_that_fails_gives_its_slot_back", kLatencyOneEnv))
+        return;
+    if (!latencyRun(&most, &waits, 4, &s)) return;
+    CHECK_MSG(s < 1.5, "8 swaps with failing frames took %.2f s: a slot was not given back", s);
+    CHECK_EQ_UINT(most, 1);
+}
+
+// The slots are per context: a context with two slow frames queued holds
+// back only its own next swap, not another context's. A context destroyed
+// with frames still queued leaves nothing held: the next context swaps at
+// once, and the slots its frames hold come back as they complete.
+GPU_TEST(framebuffer, frame_slots_are_per_context_and_survive_its_destruction)
+{
+    GLMContext was = MGLgetCurrentContext(), a = latencyContext();
+    SlowFrame f;
+
+    if (a == NULL || !slowFrameMake(&f)) { CHECK(0); MGLsetCurrentContext(was); return; }
+    for (int i = 0; i < 2; i++)
+    {
+        slowFrameDraw(&f);
+        MGLswapBuffers(NULL);
+    }
+
+    GLMContext b = latencyContext();
+
+    if (b == NULL) { CHECK(0); MGLsetCurrentContext(was); destroyGLMContext(a); return; }
+    for (int i = 0; i < 2; i++)
+    {
+        glClearColor(0, 0, 1, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        MGLswapBuffers(NULL);
+    }
+    CHECK_MSG(latencyStat(MGL_STAT_FRAME_LATENCY_WAITS) == 0,
+              "a second context's swaps waited %u times for the first context's frames",
+              latencyStat(MGL_STAT_FRAME_LATENCY_WAITS));
+    MGLsetCurrentContext(was);
+    destroyGLMContext(b);
+
+    // a, with frames queued again, goes before they complete
+    MGLsetCurrentContext(a);
+    for (int i = 0; i < 3; i++)
+    {
+        slowFrameDraw(&f);
+        MGLswapBuffers(NULL);
+    }
+    MGLsetCurrentContext(was);
+    destroyGLMContext(a);
+
+    GLMContext d = latencyContext();
+
+    if (d == NULL) { CHECK(0); MGLsetCurrentContext(was); return; }
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    MGLswapBuffers(NULL);
+    glFinish();
+    CHECK_MSG(latencyStat(MGL_STAT_FRAMES_IN_FLIGHT_MAX) == 1, "a new context had %u frames in flight after one swap",
+              latencyStat(MGL_STAT_FRAMES_IN_FLIGHT_MAX));
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    MGLsetCurrentContext(was);
+    destroyGLMContext(d);
 }
 
 /* ---------- MGL_RENDER_SCALE ---------- */

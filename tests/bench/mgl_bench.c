@@ -297,6 +297,8 @@ static const struct { GLenum id; const char *name; } kStats[] = {
     { MGL_STAT_FN_VARIANTS_LIVE, "fn_variants_live" },
     { MGL_STAT_IMAGE_BUFFER_STAND_INS, "image_buffer_stand_ins" },
     { MGL_STAT_COVERAGE_SWAPS, "coverage_swaps" },
+    { MGL_STAT_FRAMES_IN_FLIGHT_MAX, "frames_in_flight_max" },
+    { MGL_STAT_FRAME_LATENCY_WAITS, "frame_latency_waits" },
     { MGL_STAT_GPU_UNION_NS, "gpu_union_ns" },
 };
 
