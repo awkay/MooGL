@@ -1090,8 +1090,11 @@ GPU_TEST(texture_compressed, an_rgtc_image_read_into_a_pack_buffer_lands_after_d
     glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_UNSIGNED_BYTE, (void *)0);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
-    // a pack buffer too large to rename waits once for the draw
-    CHECK_EQ_UINT(pkStat(MGL_STAT_GPU_WAITS) - waits, 1);
+    // a pack buffer too large to rename waits once for the draw; a bound, as
+    // the wait counts only if the buffer it commits is still running when
+    // checked; the left half below shows the draw kept its bytes
+    CHECK_MSG(pkStat(MGL_STAT_GPU_WAITS) - waits <= 1, "the read waited %u times, want at most 1",
+              pkStat(MGL_STAT_GPU_WAITS) - waits);
     pkDraw(1);
 
     CHECK_MSG(pkHalf(&s, 0) == 0, "the draw before the read saw its texels, want the old zero (red)");

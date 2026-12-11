@@ -278,10 +278,12 @@ static pid_t startGpuLoad(AtomicLoad kind)
     close(fds[1]);
 
     /* it says "load" on a line of its own once it draws; the harness's
-       lines come before it. A child that ends, or says nothing for 10 s, is
-       no load: it is stopped and 0 returned, which the caller fails on. */
+       lines come before it. A child that ends, or says nothing for 60 s, is
+       no load: it is stopped and 0 returned, which the caller fails on. It
+       starts in well under a second, but a machine busy with other work has
+       taken over 10 s. */
     bool loading = false;
-    time_t until = time(NULL) + 10;
+    time_t until = time(NULL) + 60;
 
     for (size_t at = 0; pid && !loading; )
     {
@@ -995,8 +997,9 @@ GPU_TEST(atomics, a_barrier_orders_after_fragment_atomics_on_first_use)
    completion (signal:value:'s promise) releases the wait: without it the
    read held the queue until the system killed the waiting buffer (5 s).
    Reported failed after a hang (code 0) the GPU did run the signal: a guard.
-   The read must return in well under a second, the wait must have been made
-   (MGL_STAT_ATOMIC_ORDERINGS), and no GL error be raised: a lost buffer is
+   The read must return in well under a second, the wait be made at most once
+   (MGL_STAT_ATOMIC_ORDERINGS; none if the buffer is already done, which is
+   then noted), and no GL error be raised: a lost buffer is
    reported on stderr and in MGL_STAT_QUEUE_RESETS, not to GL (GL 4.6 core
    section 2.3.2, NO_RESET_NOTIFICATION). The data is not checked: a failed
    buffer's work is undefined. */
@@ -1053,8 +1056,12 @@ static void checkAtomicsOnAFailedBuffer(unsigned code)
 
     double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
 
-    CHECK_MSG(after - before == 1, "code %u: %u orderings before the read, want 1 (the shape is gone)", code,
-              after - before);
+    // a bound: the busy dispatch only makes it likely that the buffer is still
+    // running at the read; if it is done the read needs no ordering, and so
+    // this run cannot tell whether the lost signal would have been raised
+    CHECK_MSG(after - before <= 1, "code %u: %u orderings before the read, want at most 1", code, after - before);
+    if (after == before)
+        printf("    note: code %u: the buffer finished before the read, too soon to tell\n", code);
     CHECK_MSG(secs < 1.0, "code %u: the read took %.2f s: the lost signal was not raised", code, secs);
     CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
 

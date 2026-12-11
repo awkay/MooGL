@@ -6,7 +6,7 @@
  *
  * Buffer and texture updates between draws: the game's 8 MB stream buffer
  * read through a buffer texture, async PBO readbacks polled with fences,
- * and small glTexSubImage2D uploads.
+ * small glTexSubImage2D uploads, and copies into a buffer a draw still reads.
  */
 
 #include <stdio.h>
@@ -700,6 +700,139 @@ const BenchScenario bench_tex_sub_image = {
     "tex_sub_image",
     "50 x (glTexSubImage2D 64x64 into its own texture + a draw sampling it + a draw with another texture)",
     ts_setup, ts_frame, ts_verify, ts_teardown, NULL
+};
+
+/* =====================================================================
+ * copy_into_busy_uniform: 200 x (16 B written to a persistent client-storage
+ * buffer, glCopyBufferSubData of those 16 B into a 256 KB uniform buffer the
+ * previous draw still reads, a draw reading it). Each copy must give the
+ * uniform buffer fresh storage (a rename), not wait for the draw. This is the
+ * shape perf.copies_into_a_busy_buffer_stay_fast used to time; the test now
+ * counts GPU waits, and this scenario keeps the CPU cost in view.
+ * ===================================================================== */
+
+#define CB_COPIES 200
+#define CB_SIZE (256 * 1024)
+
+typedef struct {
+    BenchTarget t;
+    BenchGrid g;
+    GLuint prog, src, ubo;
+    float *staging;
+    int last_frame;
+} CopyBusy;
+
+static const char *FS_CB =
+    "#version 460 core\n"
+    "layout(std140, binding = 0) uniform C { vec4 colour; };\n"
+    "in vec2 v_uv;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "void main() { o = colour; }\n";
+
+static void cb_colour(int frame, int i, unsigned char out[4])
+{
+    out[0] = (unsigned char)(30 + (i * 37 + frame * 11) % 200);
+    out[1] = (unsigned char)(30 + (i * 91) % 200);
+    out[2] = (unsigned char)(30 + (frame * 53 + i) % 200);
+    out[3] = 255;
+}
+
+static void *cb_setup(const void *param)
+{
+    CopyBusy *s = calloc(1, sizeof *s);
+
+    (void)param;
+    if (!bench_target(&s->t, 1920, 1200, 0)) goto fail;
+    if (!bench_grid(&s->g, GRID_COLS, GRID_ROWS, 7, 0)) goto fail;
+    if (!(s->prog = bench_program(BENCH_VS, FS_CB, "copy_busy"))) goto fail;
+
+    glGenBuffers(1, &s->src);
+    glBindBuffer(GL_COPY_READ_BUFFER, s->src);
+    glBufferStorage(GL_COPY_READ_BUFFER, CB_SIZE, NULL,
+                    GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT | GL_CLIENT_STORAGE_BIT);
+    s->staging = glMapBufferRange(GL_COPY_READ_BUFFER, 0, CB_SIZE,
+                                  GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT);
+    if (!s->staging)
+    {
+        bench_fail("copy_into_busy_uniform: could not map the staging buffer");
+        goto fail;
+    }
+
+    glGenBuffers(1, &s->ubo);
+    glBindBuffer(GL_UNIFORM_BUFFER, s->ubo);
+    glBufferStorage(GL_UNIFORM_BUFFER, CB_SIZE, NULL, GL_DYNAMIC_STORAGE_BIT);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    return s;
+
+fail:
+    free(s);
+    return NULL;
+}
+
+static void cb_frame(void *st, int frame)
+{
+    CopyBusy *s = st;
+    // two banks of slots, so a frame never writes a slot the one before may
+    // still be copying from
+    int bank = (frame & 1) * CB_COPIES;
+
+    s->last_frame = frame;
+    bench_bind_target(&s->t);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUseProgram(s->prog);
+    glBindVertexArray(s->g.vao);
+    glBindBuffer(GL_COPY_READ_BUFFER, s->src);
+    glBindBuffer(GL_UNIFORM_BUFFER, s->ubo);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, s->ubo);
+
+    for (int i = 0; i < CB_COPIES; i++)
+    {
+        unsigned char c[4];
+        float *slot = s->staging + (bank + i) * 4;
+
+        cb_colour(frame, i, c);
+        for (int k = 0; k < 4; k++)
+            slot[k] = c[k] / 255.0f;
+        glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_UNIFORM_BUFFER, (GLintptr)(bank + i) * 16, 0, 16);
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(i));
+    }
+}
+
+static int cb_verify(void *st, char *msg, size_t n)
+{
+    CopyBusy *s = st;
+    static const int tiles[] = { 0, CB_COPIES / 2, CB_COPIES - 1 };
+
+    glFinish();
+    for (int i = 0; i < 3; i++)
+    {
+        unsigned char c[4];
+
+        cb_colour(s->last_frame, tiles[i], c);
+        if (!check_px(&s->t, &s->g, tiles[i], c, 2, "copied colour", msg, n))
+            return 0;
+    }
+    return 1;
+}
+
+static void cb_teardown(void *st)
+{
+    CopyBusy *s = st;
+
+    glBindBuffer(GL_COPY_READ_BUFFER, s->src);
+    glUnmapBuffer(GL_COPY_READ_BUFFER);
+    glDeleteBuffers(1, &s->src);
+    glDeleteBuffers(1, &s->ubo);
+    glDeleteProgram(s->prog);
+    bench_grid_free(&s->g);
+    free(s);
+}
+
+const BenchScenario bench_copy_into_busy_uniform = {
+    "copy_into_busy_uniform",
+    "200 x (16 B glCopyBufferSubData from a persistent client-storage buffer into a 256 KB uniform buffer "
+    "the last draw reads + a draw reading it): each copy renames, none waits",
+    cb_setup, cb_frame, cb_verify, cb_teardown, NULL
 };
 
 /* =====================================================================

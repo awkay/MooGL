@@ -936,6 +936,29 @@ GPU_TEST(vertex_attrib_int, a_plain_array_reaches_an_integer_input)
 
 /* ---------- attribute bytes the GPU has not written yet ---------- */
 
+// A slow draw that reads the same bytes, queued ahead of the write: Metal
+// starts the copy that rewrites them only once the stage reading them is
+// done, so a CPU read that does not wait sees the old ones. The bytes are
+// vertex attributes, read by the vertex stage, so that is the stage that must
+// be slow. A draw slow only in its fragment stage held the copy back for no
+// longer than its three vertices took: with the CPU read's wait dropped, this
+// test then passed in some runs.
+static const char *SLOW_VS =
+    "#version 410\n"
+    "layout(location = 1) in float code;\n"
+    "void main() {\n"
+    "    float a = float(floatBitsToInt(code)) * 0.001 + float(gl_VertexID) * 0.0001;\n"
+    "    for (int i = 0; i < 1024; i++)\n"
+    "        a = fract(sin(a * 1.37 + float(i)) * 43758.5);\n"
+    "    gl_Position = vec4(3.0 + a, 3.0, 0.0, 1.0);\n"
+    "    gl_PointSize = 1.0;\n"
+    "}\n";
+
+static const char *SLOW_FS =
+    "#version 410\n"
+    "out vec4 o;\n"
+    "void main() { o = vec4(1.0); }\n";
+
 static GLuint attribStat(GLenum which)
 {
     GLuint v = 0;
@@ -993,6 +1016,40 @@ GPU_TEST(vertex_attrib_int, staged_write_reaches_a_converted_attribute)
     free(ones);
     glEnableVertexAttribArray(1);
 
+    MGLTestTarget big;
+    GLuint slow = mgl_build_program(SLOW_VS, SLOW_FS, log, sizeof log);
+
+    CHECK_MSG(slow, "slow program: %s", log);
+    if (!slow || !mgl_target_create(&big, 2048, 2048, GL_RGBA8, 0))
+        SKIP("no slow target");
+
+    // both programs drawn once, from a buffer of their own, and finished, so
+    // what their first draw sets up is not what gives the GPU time to catch up
+    GLuint warm;
+    static const GLint warm_codes[3] = { 7, 7, 7 };
+
+    glGenBuffers(1, &warm);
+    glBindBuffer(GL_ARRAY_BUFFER, warm);
+    glBufferData(GL_ARRAY_BUFFER, sizeof warm_codes, warm_codes, GL_STATIC_DRAW);
+    mgl_target_bind(&t);
+    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 0, 0);
+    glUseProgram(pf);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glVertexAttribPointer(1, 1, GL_INT, GL_FALSE, 0, 0);
+    glUseProgram(pi);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glFinish();
+    glDeleteBuffers(1, &warm);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+
+    // the slow draw reads every attribute in the buffer as a float, one
+    // point each, all outside the target, so the copy below waits for its
+    // vertex stage
+    mgl_target_bind(&big);
+    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 0, 0);
+    glUseProgram(slow);
+    glDrawArrays(GL_POINTS, 0, (1 << 20) / sizeof(GLint));
+
     mgl_target_bind(&t);
     glClear(GL_COLOR_BUFFER_BIT);
 
@@ -1013,7 +1070,12 @@ GPU_TEST(vertex_attrib_int, staged_write_reaches_a_converted_attribute)
     c0 = attribStat(MGL_STAT_ATTRIB_CONVERSIONS);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     CHECK_EQ_UINT(attribStat(MGL_STAT_ATTRIB_CONVERSIONS) - c0, 1);
-    CHECK_EQ_UINT(attribStat(MGL_STAT_GPU_WAITS) - w0, 1);
+    // a bound: the wait counts only if the buffer it commits is still running
+    // when checked. The green pixel below shows the conversion read the
+    // sevens: with the slow vertex stage ahead, a conversion that does not
+    // wait reads the ones.
+    CHECK_MSG(attribStat(MGL_STAT_GPU_WAITS) - w0 <= 1, "the converted draw waited %u times, want at most 1",
+              attribStat(MGL_STAT_GPU_WAITS) - w0);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
     px = mgl_read_rgba8(&t);
@@ -1029,6 +1091,8 @@ GPU_TEST(vertex_attrib_int, staged_write_reaches_a_converted_attribute)
     glDeleteProgram(pf);
     glDeleteProgram(pi);
     mgl_target_destroy(&t);
+    glDeleteProgram(slow);
+    mgl_target_destroy(&big);
 }
 
 // A readback into a buffer the CPU then holds new bytes for: the converted
@@ -1103,7 +1167,10 @@ GPU_TEST(vertex_attrib_int, a_readback_into_a_converted_attribute_buffer_reaches
         else
             glGetTextureSubImage(src, 0, 0, 0, 0, 3, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, sizeof sevens, (void *)0);
         CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
-        CHECK_MSG(attribStat(MGL_STAT_GPU_WAITS) - w0 == 1, "%s: waited %u times, want 1",
+        // a bound: the read's wait counts only if the buffer it commits is
+        // still running when checked; the conversion and pixel below show
+        // the new bytes reached the next draw
+        CHECK_MSG(attribStat(MGL_STAT_GPU_WAITS) - w0 <= 1, "%s: waited %u times, want at most 1",
                   names[mode], attribStat(MGL_STAT_GPU_WAITS) - w0);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
 

@@ -374,7 +374,7 @@ The precondition fails if setup is wrong, not if the fix is wrong.
   - even i: `glCopyBufferSubData`; odd i: `glCopyNamedBufferSubData`.
 - Then:
   - `MGL_STAT_GPU_WAITS` delta **0** over the loop (before: 8);
-  - `glGetBufferSubData(dst, 0, 2048)`: each 256 B block holds pattern `i`; `MGL_STAT_GPU_WAITS` **+1 exactly**;
+  - `glGetBufferSubData(dst, 0, 2048)`: each 256 B block holds pattern `i`; `MGL_STAT_GPU_WAITS` **at most +1**. The read sends the copies and waits, but the wait counts only if they are still running when it looks, and a descheduled thread can find them done; the bytes show that it waited;
   - a second `glGetBufferSubData`: +0;
   - `mgl_drain_errors() == GL_NO_ERROR`.
 
@@ -472,7 +472,7 @@ The rest are guards. Say so in the report.
 | Risk | Assessment |
 |---|---|
 | Copy order | GL §2.1 and §6.6: the copy behaves as if executed between the commands around it. The blit is recorded in the same command buffer in call order, and Metal tracks hazards on every buffer involved. Earlier draws read old dst bytes; later ones read the copy. P2 pins it. |
-| CPU visibility of dst | `glGetBufferSubData`, `glMapBufferRange(READ)`, CPU index/attribute/indirect readers: S4/S7 wait on `gpu_written` plus busy write ranges (or untracked + not idle). P1 pins the single wait. |
+| CPU visibility of dst | `glGetBufferSubData`, `glMapBufferRange(READ)`, CPU index/attribute/indirect readers: S4/S7 wait on `gpu_written` plus busy write ranges (or untracked + not idle). P1 bounds it to one wait. |
 | CPU writes into dst after the copy | `prepareCPUWrite` sees the busy write range (or untracked, not idle) and stages, renames or waits after it. A `MAP_UNSYNCHRONIZED` write over the copy's range is the app's race (GL §6.3); S8's edge check covers partial words. |
 | Source written after the copy | `busyUse(src, ..., false)` makes a later `glBufferSubData` over the range stage, rename or wait, so the GPU copy reads the pre-write bytes. |
 | Persistent/client storage | Falls back (§1.2 #5, #7), so mapped-pointer semantics are unchanged. |

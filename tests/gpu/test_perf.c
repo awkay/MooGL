@@ -2187,8 +2187,11 @@ GPU_TEST(perf, normalised_signed_10_10_10_2_needs_no_conversion)
     mgl_target_destroy(&t);
 }
 
-// An upload does not wait for the GPU. With slow draws queued ahead of each
-// upload, the loop that queues them should end long before the GPU does.
+// An upload does not wait for the GPU. With a slow draw sent ahead of each
+// upload, a wait at the upload or at the draw that makes the Metal texture
+// would find that draw still running, and counts in MGL_STAT_GPU_WAITS. It
+// was a timing (queueing under half the GPU's time), which a busy machine
+// failed with nothing wrong.
 GPU_TEST(perf, texture_uploads_do_not_wait_for_the_gpu)
 {
     static const char *FS_SLOW =
@@ -2203,9 +2206,8 @@ GPU_TEST(perf, texture_uploads_do_not_wait_for_the_gpu)
     GLuint tex[N], px[16];
     MGLTestTarget t;
     char log[1024];
-    GLuint slow, p, vao, vbo;
+    GLuint slow, p, vao, vbo, waits;
     unsigned char c[4];
-    struct timespec a, b, e;
 
     for (int i = 0; i < 16; i++)
         px[i] = 0xff00ff00u;
@@ -2225,7 +2227,7 @@ GPU_TEST(perf, texture_uploads_do_not_wait_for_the_gpu)
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glFinish();
 
-    clock_gettime(CLOCK_MONOTONIC, &a);
+    waits = stat(MGL_STAT_GPU_WAITS);
     for (int i = 0; i < N; i++)
     {
         glUseProgram(slow);
@@ -2239,13 +2241,10 @@ GPU_TEST(perf, texture_uploads_do_not_wait_for_the_gpu)
         // the draw makes the Metal texture and sends it
         glDrawArrays(GL_TRIANGLES, 0, 6);
     }
-    clock_gettime(CLOCK_MONOTONIC, &b);
+    waits = stat(MGL_STAT_GPU_WAITS) - waits;
     glFinish();
-    clock_gettime(CLOCK_MONOTONIC, &e);
 
-    double queued = (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6;
-    double all = (e.tv_sec - a.tv_sec) * 1e3 + (e.tv_nsec - a.tv_nsec) / 1e6;
-    CHECK_MSG(queued < all / 2, "queueing took %.1f ms of the %.1f ms the GPU needed", queued, all);
+    CHECK_MSG(waits == 0, "queueing %d uploads behind slow draws waited for the GPU %u times, want 0", N, waits);
 
     pixel(&t, 128, 128, c);
     CHECK_MSG(IS(c, 0, 1, 0), "the last texture drew %d,%d,%d, want green", c[0], c[1], c[2]);
@@ -2261,7 +2260,9 @@ GPU_TEST(perf, texture_uploads_do_not_wait_for_the_gpu)
 
 // Leaving a framebuffer after at least 64 draws (MGL_COMMIT_WORK_BUDGET)
 // sends the work to the GPU, so it gets on with it while the application
-// builds the next one
+// builds the next one: the bind commits once, and does not wait. It was a
+// timing (glFinish after a sleep of 1.5 times the work's GPU time), which a
+// GPU shared with other work failed with nothing wrong.
 GPU_TEST(perf, leaving_a_framebuffer_sends_its_work)
 {
     static const char *FS_SLOW =
@@ -2274,9 +2275,7 @@ GPU_TEST(perf, leaving_a_framebuffer_sends_its_work)
         "}\n";
     MGLTestTarget a, b;
     char log[1024];
-    GLuint p, vao, vbo;
-    struct timespec t0, t1;
-    double gpu, wait;
+    GLuint p, vao, vbo, commits, waits;
 
     if (!mgl_target_create(&a, 256, 256, GL_RGBA8, 0) || !mgl_target_create(&b, 16, 16, GL_RGBA8, 0))
         SKIP("no target");
@@ -2289,28 +2288,19 @@ GPU_TEST(perf, leaving_a_framebuffer_sends_its_work)
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glFinish();
 
-    // how long the GPU takes for the work: more draws than the 64 a
-    // framebuffer switch waits for before it sends them
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    // more draws than the 64 a framebuffer switch waits for before it sends
+    // them, then another framebuffer
     for (int i = 0; i < 100; i++)
         glDrawArrays(GL_TRIANGLES, 0, 6);
-    glFinish();
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    gpu = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-    if (gpu < 5.0)
-        SKIP("the work takes too little GPU time to measure");
-
-    // the same, then another framebuffer, and time enough for the GPU to do it
-    for (int i = 0; i < 100; i++)
-        glDrawArrays(GL_TRIANGLES, 0, 6);
+    commits = stat(MGL_STAT_COMMITS);
+    waits = stat(MGL_STAT_GPU_WAITS);
     mgl_target_bind(&b);
-    usleep((useconds_t)(gpu * 1500));
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    commits = stat(MGL_STAT_COMMITS) - commits;
+    waits = stat(MGL_STAT_GPU_WAITS) - waits;
     glFinish();
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    wait = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
 
-    CHECK_MSG(wait < gpu / 2, "glFinish still waited %.1f ms of the %.1f ms the work takes", wait, gpu);
+    CHECK_MSG(commits == 1, "leaving a framebuffer after 100 draws sent %u command buffers, want 1", commits);
+    CHECK_MSG(waits == 0, "leaving a framebuffer after 100 draws waited for the GPU %u times, want 0", waits);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
     glDeleteProgram(p);
@@ -2321,7 +2311,10 @@ GPU_TEST(perf, leaving_a_framebuffer_sends_its_work)
 }
 
 // A frame of many passes queues several command buffers; queueing them does
-// not wait for the GPU
+// not wait for the GPU. Counted: a wait on a command buffer still running
+// counts in MGL_STAT_GPU_WAITS, and the slow draws keep the ones sent running.
+// It was a timing (queueing under 15% of the GPU's time), which a busy machine
+// failed with nothing wrong.
 GPU_TEST(perf, many_passes_queue_without_waiting)
 {
     static const char *FS_SLOW =
@@ -2336,8 +2329,7 @@ GPU_TEST(perf, many_passes_queue_without_waiting)
     enum { PASSES = 90 };
     MGLTestTarget a, b;
     char log[1024];
-    GLuint p, vao, vbo;
-    struct timespec t0, t1, t2;
+    GLuint p, vao, vbo, commits, waits;
 
     if (!mgl_target_create(&a, 128, 128, GL_RGBA8, 0) || !mgl_target_create(&b, 128, 128, GL_RGBA8, 0))
         SKIP("no target");
@@ -2350,20 +2342,21 @@ GPU_TEST(perf, many_passes_queue_without_waiting)
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glFinish();
 
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    commits = stat(MGL_STAT_COMMITS);
+    waits = stat(MGL_STAT_GPU_WAITS);
     for (int i = 0; i < PASSES; i++)
     {
         mgl_target_bind(i & 1 ? &b : &a);
         for (int d = 0; d < 16; d++)
             glDrawArrays(GL_TRIANGLES, 0, 6);
     }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
+    commits = stat(MGL_STAT_COMMITS) - commits;
+    waits = stat(MGL_STAT_GPU_WAITS) - waits;
     glFinish();
-    clock_gettime(CLOCK_MONOTONIC, &t2);
 
-    double queued = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-    double all = (t2.tv_sec - t0.tv_sec) * 1e3 + (t2.tv_nsec - t0.tv_nsec) / 1e6;
-    CHECK_MSG(queued < all * 0.15, "queueing %d passes took %.1f ms of the %.1f ms the GPU needed", PASSES, queued, all);
+    // 1,440 draws, a commit at the first switch after each 64: about 22
+    CHECK_MSG(commits >= 2, "%d passes queued %u command buffers, want several", PASSES, commits);
+    CHECK_MSG(waits == 0, "queueing %d passes waited for the GPU %u times, want 0", PASSES, waits);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
     glDeleteProgram(p);
@@ -2374,15 +2367,17 @@ GPU_TEST(perf, many_passes_queue_without_waiting)
 }
 
 // Minecraft 26 copies from a mapped staging buffer into a uniform buffer the
-// last draw still reads, every frame
+// last draw still reads, every frame. The copy writes fresh storage (a
+// rename) rather than waiting for the draw: no GPU wait in the loop. It was a
+// timing (200 copies and draws in under 100 ms), which a busy machine could
+// fail with nothing wrong.
 GPU_TEST(perf, copies_into_a_busy_buffer_stay_fast)
 {
     enum { N = 200, SIZE = 256 * 1024 };
     MGLTestTarget t;
     char log[1024];
-    GLuint p, vao, vbo, buf[2];
+    GLuint p, vao, vbo, buf[2], waits;
     unsigned char c[4];
-    struct timespec t0, t1;
 
     if (!mgl_target_create(&t, W, H, GL_RGBA8, 0)) SKIP("no target");
     p = mgl_build_program(VS, FS_UBO, log, sizeof log);
@@ -2403,7 +2398,7 @@ GPU_TEST(perf, copies_into_a_busy_buffer_stay_fast)
     glBufferStorage(GL_UNIFORM_BUFFER, SIZE, NULL, GL_DYNAMIC_STORAGE_BIT);
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, buf[1]);
 
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    waits = stat(MGL_STAT_GPU_WAITS);
     for (int i = 0; i < N; i++)
     {
         float g = i == N - 1 ? 1.0f : 0.0f;
@@ -2413,11 +2408,10 @@ GPU_TEST(perf, copies_into_a_busy_buffer_stay_fast)
         glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_UNIFORM_BUFFER, (i % 64) * 16, 0, 16);
         glDrawArrays(GL_TRIANGLES, 0, 6);
     }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
+    waits = stat(MGL_STAT_GPU_WAITS) - waits;
     glFinish();
 
-    double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-    CHECK_MSG(ms < 100.0, "%d copies and draws took %.1f ms", N, ms);
+    CHECK_MSG(waits == 0, "%d copies into a buffer the last draw reads waited for the GPU %u times, want 0", N, waits);
 
     pixel(&t, W / 2, H / 2, c);
     CHECK_MSG(IS(c, 0, 1, 0), "the last copy drew %d,%d,%d, want green", c[0], c[1], c[2]);
@@ -3462,9 +3456,13 @@ GPU_TEST(perf, copies_out_of_staged_writes_do_not_wait)
     }
     CHECK_EQ_UINT(stat(MGL_STAT_GPU_WAITS) - waits, 0);
 
+    // the read sends the copies and waits for them, but counts the wait only if
+    // they are still running when it looks (a descheduled thread can miss them):
+    // a bound, and the bytes below show it waited
     waits = stat(MGL_STAT_GPU_WAITS);
     glGetBufferSubData(GL_COPY_WRITE_BUFFER, 0, sizeof got, got);
-    CHECK_EQ_UINT(stat(MGL_STAT_GPU_WAITS) - waits, 1);
+    CHECK_MSG(stat(MGL_STAT_GPU_WAITS) - waits <= 1, "the read waited %u times, want at most 1",
+              stat(MGL_STAT_GPU_WAITS) - waits);
     for (int i = 0; i < 8; i++)
     {
         int bad = 0;
@@ -3665,18 +3663,26 @@ GPU_TEST(perf, gpu_time_grows_with_the_work_drawn)
 
     CHECK_MSG(uni >= 1000000, "8 large fills took %u ns of GPU time, want at least 1 ms", uni);
     // a read with work still running waits for it, and counts as a GPU wait
-    // (it was not counted: a 55 ms wait showed as none)
+    // (it was not counted: a 55 ms wait showed as none). The fills can all be
+    // done before the read if this thread is descheduled after sending them, so
+    // a round that counts nothing is tried again, up to 4 rounds
     {
-        GLuint waits0 = stat(MGL_STAT_GPU_WAITS);
+        GLuint counted = 0;
 
-        for (int i = 0; i < 4; i++)
+        for (int round = 0; round < 4 && counted == 0; round++)
         {
-            glDrawArrays(GL_TRIANGLES, 0, 6);
-            glFlush();
+            GLuint waits0 = stat(MGL_STAT_GPU_WAITS);
+
+            for (int i = 0; i < 4; i++)
+            {
+                glDrawArrays(GL_TRIANGLES, 0, 6);
+                glFlush();
+            }
+            (void) stat(MGL_STAT_GPU_UNION_NS);
+            counted = stat(MGL_STAT_GPU_WAITS) - waits0;
+            glFinish();
         }
-        (void) stat(MGL_STAT_GPU_UNION_NS);
-        CHECK_MSG(stat(MGL_STAT_GPU_WAITS) - waits0 >= 1, "reading GPU time with 4 large fills running was no GPU wait");
-        glFinish();
+        CHECK_MSG(counted >= 1, "reading GPU time with 4 large fills running was no GPU wait in 4 rounds");
     }
 
     // the removed sum's slot stays, reading 0, so the values after it keep

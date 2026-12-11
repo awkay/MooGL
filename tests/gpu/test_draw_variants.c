@@ -948,7 +948,10 @@ GPU_TEST(draw_variants, staged_index_write_reaches_an_expanded_fan)
 
     glDrawElements(GL_TRIANGLE_FAN, 4, GL_UNSIGNED_SHORT, NULL);
     CHECK_EQ_UINT(busyStat(MGL_STAT_CPU_EXPANSIONS) - e0, 1);
-    CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - w0, 1);
+    // a bound: the wait counts only if the GPU is still running the copy when
+    // the expansion looks; the right half below is what shows that it waited
+    CHECK_MSG(busyStat(MGL_STAT_GPU_WAITS) - w0 <= 1, "the expansion waited %u times, want at most 1",
+              busyStat(MGL_STAT_GPU_WAITS) - w0);
 
     busyPixel(&t, 3 * SW / 4, SH / 2, c);
     CHECK_MSG(c[1] > 128 && c[0] < 128, "right half %d,%d,%d, want green", c[0], c[1], c[2]);

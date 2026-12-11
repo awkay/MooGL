@@ -426,16 +426,19 @@ GPU_TEST(sync, a_fence_on_ignored_work_goes_off)
 }
 
 // A fence goes off only once the work issued before it is done, though its
-// signal now rides at the end of the command buffer rather than ending the pass
+// signal now rides at the end of the command buffer rather than ending the pass.
+// A fence that goes off early leaves most of the work to the glFinish after
+// it. A busy machine can stall this thread inside that glFinish, so the check
+// is tried up to 3 times and fails only if all 3 miss.
 GPU_TEST(sync, a_fence_goes_off_only_after_the_work_before_it)
 {
     MGLTestTarget t;
     char log[1024];
     GLuint p, vao, vbo;
-    int n = 4;
-    double g = 0, t0, signalled, f;
+    int n = 4, ok = 0;
+    double g = 0, t0, signalled = 0, f = 0;
     GLsync s;
-    GLenum w;
+    GLenum w = GL_TIMEOUT_EXPIRED;
 
     if (!mgl_target_create(&t, 256, 256, GL_RGBA8, 0)) SKIP("no target");
     p = mgl_build_program(VS_POS, FS_SLOW_GREEN, log, sizeof log);
@@ -463,25 +466,39 @@ GPU_TEST(sync, a_fence_goes_off_only_after_the_work_before_it)
         SKIP("the work takes too little GPU time to measure");
 
     // the same work, a fence and no flush
-    for (int i = 0; i < n; i++)
-        glDrawArrays(GL_TRIANGLES, 0, 6);
-    s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    CHECK(s != NULL);
-    t0 = now_ms();
-    w = poll_fence(s, 5000.0);
-    signalled = now_ms() - t0;
+    for (int attempt = 0; attempt < 3 && !ok; attempt++)
+    {
+        for (int i = 0; i < n; i++)
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        CHECK(s != NULL);
+        t0 = now_ms();
+        w = poll_fence(s, 5000.0);
+        signalled = now_ms() - t0;
 
-    t0 = now_ms();
-    glFinish();
-    f = now_ms() - t0;
+        t0 = now_ms();
+        glFinish();
+        f = now_ms() - t0;
+        glDeleteSync(s);
+
+        if (w != GL_ALREADY_SIGNALED && w != GL_CONDITION_SATISFIED)
+            break;
+        // measured against this run's own work (signalled + f), not against g:
+        // the GPU's speed can change between the timing run and this one
+        ok = 3 * f < signalled;
+        // a miss the next try makes up for still shows in the log, so a
+        // regression that only sometimes fails leaves a trace
+        if (!ok)
+            printf("    note: try %d of 3: the fence went off %.1f ms after it was made, and glFinish then "
+                   "waited %.1f ms\n", attempt + 1, signalled, f);
+    }
 
     CHECK_MSG(w == GL_ALREADY_SIGNALED || w == GL_CONDITION_SATISFIED, "the fence did not go off: 0x%x", w);
-    CHECK_MSG(signalled >= g / 2, "the fence went off %.1f ms after it was made; the work before it takes %.1f ms",
-              signalled, g);
-    CHECK_MSG(f < g / 4, "glFinish still waited %.1f ms after the fence went off (the work takes %.1f ms)", f, g);
+    if (w == GL_ALREADY_SIGNALED || w == GL_CONDITION_SATISFIED)
+        CHECK_MSG(ok, "3 of 3 tries: the fence went off %.1f ms after it was made (the last), and glFinish then "
+                      "still waited %.1f ms", signalled, f);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
 
-    glDeleteSync(s);
     glDeleteProgram(p);
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);

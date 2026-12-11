@@ -96,6 +96,7 @@ extern const BenchScenario bench_stream_submit;
 extern const BenchScenario bench_stream_submit_wrap;
 extern const BenchScenario bench_pbo_readback_fence;
 extern const BenchScenario bench_tex_sub_image;
+extern const BenchScenario bench_copy_into_busy_uniform;
 extern const BenchScenario bench_sprite_batch_ring;
 extern const BenchScenario bench_redundant_state;
 extern const BenchScenario bench_uniform_location_lookup;
@@ -179,6 +180,7 @@ static const BenchScenario *const kScenarios[] = {
     &bench_stream_submit_wrap,
     &bench_pbo_readback_fence,
     &bench_tex_sub_image,
+    &bench_copy_into_busy_uniform,
     &bench_sprite_batch_ring,
     &bench_redundant_state,
     &bench_uniform_location_lookup,

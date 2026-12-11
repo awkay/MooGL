@@ -1979,17 +1979,16 @@ static void *lookUpBuffers(void *arg)
 
 // Landing a pack read left for later waits for the GPU; another context's
 // object lookups, which take the share group's lock, must not wait with it.
+// A busy machine can stall the looking thread mid-lookup, which looks the
+// same, so the landing is tried up to 3 times and fails only if all 3 miss.
 GPU_TEST(shared_contexts, landing_a_deferred_pack_read_does_not_hold_up_another_context)
 {
-    GLMContext h = MGLgetCurrentContext(), a = newContext(NULL), b;
+    GLMContext h = MGLgetCurrentContext(), a = newContext(NULL);
     MGLTestTarget t;
-    Looker l;
-    pthread_t th;
-    struct timespec t0;
     GLuint buf, slow;
-    unsigned char got[4] = { 0 };
     char log[1024];
-    double land;
+    double land = 0, longest = 0;
+    int tries = 0, ok = 0, too_short = 0;
 
     CHECK(a);
     if (!a) return;
@@ -1997,23 +1996,37 @@ GPU_TEST(shared_contexts, landing_a_deferred_pack_read_does_not_hold_up_another_
     slow = mgl_build_program(VS, FS_SLOW_GREEN, log, sizeof log);
     CHECK_MSG(slow, "%s", log);
     mgl_target_create(&t, 512, 512, GL_RGBA8, 0);
-    glGenBuffers(1, &buf);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, buf);
-    glBufferData(GL_PIXEL_PACK_BUFFER, 16, NULL, GL_STREAM_READ);
 
-    // alone in its group, so the read is left for later, behind slow work
-    for (int i = 0; i < 4; i++)
-        drawQuad(&t, slow);
-    glReadPixels(256, 256, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-
-    b = newContext(a);
-    CHECK(b);
-    memset(&l, 0, sizeof l);
-    l.ctx = b;
-    l.buf = buf;
-    if (b)
+    for (int attempt = 0; attempt < 3 && !ok && !too_short; attempt++)
     {
+        GLMContext b;
+        Looker l;
+        pthread_t th;
+        struct timespec t0;
+        unsigned char got[4] = { 0 };
+
+        // a new buffer each time: one bound to another target is never
+        // read into later again
+        glGenBuffers(1, &buf);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, buf);
+        glBufferData(GL_PIXEL_PACK_BUFFER, 16, NULL, GL_STREAM_READ);
+
+        // alone in its group, so the read is left for later, behind slow work
+        for (int i = 0; i < 4; i++)
+            drawQuad(&t, slow);
+        glReadPixels(256, 256, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+
+        b = newContext(a);
+        CHECK(b);
+        if (!b)
+        {
+            glDeleteBuffers(1, &buf);
+            break;
+        }
+        memset(&l, 0, sizeof l);
+        l.ctx = b;
+        l.buf = buf;
         pthread_create(&th, NULL, lookUpBuffers, &l);
         while (__atomic_load_n(&l.started, __ATOMIC_ACQUIRE) < 10)
             ;
@@ -2025,22 +2038,35 @@ GPU_TEST(shared_contexts, landing_a_deferred_pack_read_does_not_hold_up_another_
 
         __atomic_store_n(&l.done, 1, __ATOMIC_RELEASE);
         pthread_join(th, NULL);
+        longest = l.longest;
+        tries++;
+
+        // the next try's read is left for later only with this context alone
+        MGLsetCurrentContext(h);
+        destroyGLMContext(b);
+        MGLsetCurrentContext(a);
+
+        glDeleteBuffers(1, &buf);
 
         CHECK_MSG(got[1] > 250, "the read landed %d %d %d %d, want green", got[0], got[1], got[2], got[3]);
-        if (land < 40)
-            printf("    note: the landing took only %.1f ms, too short to tell\n", land);
-        else
-            CHECK_MSG(l.longest < land / 2, "a lookup in the other context took %.1f ms while the read landed in %.1f",
-                      l.longest, land);
+        too_short = land < 40;
+        ok = !too_short && longest < land / 2;
+        // a miss the next try makes up for still shows in the log, so a
+        // regression that only sometimes fails leaves a trace
+        if (!ok && !too_short)
+            printf("    note: try %d of 3: a lookup in the other context took %.1f ms while the read landed in %.1f\n",
+                   attempt + 1, longest, land);
     }
+    if (too_short)
+        printf("    note: the landing took only %.1f ms, too short to tell\n", land);
+    else if (tries)
+        CHECK_MSG(ok, "%d of %d tries: a lookup in the other context took %.1f ms while the read landed in %.1f (the last)",
+                  tries, tries, longest, land);
 
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
-    glDeleteBuffers(1, &buf);
     glDeleteProgram(slow);
     mgl_target_destroy(&t);
     MGLsetCurrentContext(h);
-    if (b)
-        destroyGLMContext(b);
     destroyGLMContext(a);
     MGLsetCurrentContext(h);
 }

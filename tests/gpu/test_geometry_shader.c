@@ -1759,6 +1759,23 @@ static const char *RED_FS =
     "out vec4 o;\n"
     "void main() { o = vec4(1.0, 0.0, 0.0, 1.0); }\n";
 
+// A slow draw that reads the same indices, queued ahead of the write: Metal
+// starts the copy that rewrites them only once the stage reading them is
+// done, so a CPU read that does not wait sees the old ones. Indices are read
+// by the vertex stage, so that is the stage that must be slow: the same six
+// indices in many instances, each running a long vertex shader, all outside
+// the target. A draw slow only in its fragment stage holds the copy back for
+// no longer than its few vertices take.
+static const char *SLOW_VS =
+    "#version 410\n"
+    "layout(location = 0) in vec2 p;\n"
+    "void main() {\n"
+    "    float a = p.x + float(gl_InstanceID) * 0.0001;\n"
+    "    for (int i = 0; i < 1024; i++)\n"
+    "        a = fract(sin(a * 1.37 + float(i)) * 43758.5);\n"
+    "    gl_Position = vec4(3.0 + a, 3.0, 0.0, 1.0);\n"
+    "}\n";
+
 GPU_TEST(geometry_shader, staged_index_write_reaches_a_geometry_draw)
 {
     static const GLfloat quads[] = {
@@ -1796,6 +1813,28 @@ GPU_TEST(geometry_shader, staged_index_write_reaches_a_geometry_draw)
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, 1 << 20, init, GL_DYNAMIC_DRAW);
     free(init);
 
+    MGLTestTarget big;
+    GLuint slow = mgl_build_program(SLOW_VS, RED_FS, log, sizeof log);
+
+    CHECK_MSG(slow, "slow program: %s", log);
+    if (!slow || !mgl_target_create(&big, 2048, 2048, GL_RGBA8, 0))
+        SKIP("no slow target");
+
+    // both programs drawn once and finished, so what their first draw sets
+    // up is not what gives the GPU time to catch up
+    mgl_target_bind(&t);
+    glUseProgram(plain);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
+    glUseProgram(geo);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
+    glFinish();
+
+    // the slow draw reads [0, 12) too, in every instance, so the copy below
+    // waits for its vertex stage
+    mgl_target_bind(&big);
+    glUseProgram(slow);
+    glDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0, 16384);
+
     mgl_target_bind(&t);
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -1809,7 +1848,12 @@ GPU_TEST(geometry_shader, staged_index_write_reaches_a_geometry_draw)
 
     glUseProgram(geo);
     glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
-    CHECK_EQ_UINT(statValue(MGL_STAT_GPU_WAITS) - w0, 1);
+    // a bound: the wait counts only if the buffer it commits is still running
+    // when checked. The pixels below show the draw read the new indices:
+    // with the slow vertex stage ahead, a read that does not wait sees the
+    // old ones.
+    CHECK_MSG(statValue(MGL_STAT_GPU_WAITS) - w0 <= 1, "the geometry draw waited %u times, want at most 1",
+              statValue(MGL_STAT_GPU_WAITS) - w0);
 
     px = mgl_read_rgba8(&t);
     CHECK(px != NULL);
@@ -1842,6 +1886,8 @@ GPU_TEST(geometry_shader, staged_index_write_reaches_a_geometry_draw)
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
     mgl_target_destroy(&t);
+    glDeleteProgram(slow);
+    mgl_target_destroy(&big);
 }
 
 static GLuint gsStat(GLenum which)

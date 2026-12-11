@@ -446,6 +446,20 @@ static const char *BUSY_FS_R8 =
     "layout(location = 0) out vec4 frag;\n"
     "void main() { frag = vec4(texelFetch(bytes, idx).r, 0.0, 0.0, 1.0); }\n";
 
+// A draw whose fragment stage reads the buffer texture in a long loop:
+// copies that rewrite its bytes wait for that stage.
+static const char *SLOW_FS_R8 =
+    "#version 460 core\n"
+    "uniform samplerBuffer bytes;\n"
+    "uniform int idx;\n"
+    "layout(location = 0) out vec4 frag;\n"
+    "void main() {\n"
+    "    float a = texelFetch(bytes, idx).r + gl_FragCoord.x * 0.001;\n"
+    "    for (int i = 0; i < 64; i++)\n"
+    "        a = fract(sin(a * 1.37 + gl_FragCoord.y * 0.01 + float(i)) * 43758.5);\n"
+    "    frag = vec4(a, 0.0, 0.0, 1.0);\n"
+    "}\n";
+
 #define TBO_IS(c, r, g, b) ((c)[0] / 128 == (r) && (c)[1] / 128 == (g) && (c)[2] / 128 == (b))
 
 typedef struct {
@@ -613,6 +627,21 @@ GPU_TEST(buffer_texture, unaligned_writes_beside_and_into_a_busy_range)
     glUniform1i(glGetUniformLocation(b.prog, "idx"), 5);
     primeTracking(GL_TEXTURE_BUFFER);
 
+    // a slow draw on a large target of its own reads byte 8197 too, so the
+    // copies below wait for its fragment stage
+    MGLTestTarget big;
+    char slog[1024];
+    GLuint sp = mgl_build_program(BUSY_VS, SLOW_FS_R8, slog, sizeof slog);
+
+    CHECK_MSG(sp, "%s", slog);
+    if (!sp || !mgl_target_create(&big, 2048, 2048, GL_RGBA8, 0))
+        SKIP("no slow target");
+    glUseProgram(sp);
+    glUniform1i(glGetUniformLocation(sp, "idx"), 5);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    mgl_target_bind(&b.t);
+    glUseProgram(b.prog);
+
     GLuint waits = busyStat(MGL_STAT_GPU_WAITS);
 
     glClearColor(0, 0, 1, 1);
@@ -640,10 +669,19 @@ GPU_TEST(buffer_texture, unaligned_writes_beside_and_into_a_busy_range)
     glDrawArrays(GL_TRIANGLES, 0, 6);           // reads byte 8197: c4[0]
 
     // bytes 8192, 8193 and 8195 are pending in an older copy, and word 8192
-    // is not an end word of the newest one: today's wait
+    // is not an end word of the newest one: today's wait, which sends the
+    // pending work: one commit, and at most one wait (a bound: none is counted
+    // when the buffer it commits has completed by the time it looks). The
+    // model check below shows that it waited: the slow draw holds the copies
+    // back, so a write that does not wait takes stale edge bytes
+    GLuint commits = busyStat(MGL_STAT_COMMITS);
+
+    waits = busyStat(MGL_STAT_GPU_WAITS);
     glBufferSubData(GL_TEXTURE_BUFFER, 8194, 1, &c5);
     model[2] = c5;
-    CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - waits, 1);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_COMMITS) - commits, 1);
+    CHECK_MSG(busyStat(MGL_STAT_GPU_WAITS) - waits <= 1, "the write waited %u times, want at most 1",
+              busyStat(MGL_STAT_GPU_WAITS) - waits);
 
     busyPixel(&b.t, SW / 4, SH / 2, c);
     CHECK_MSG(abs(c[0] - 0x15) <= 1, "first draw read %d, want %d", c[0], 0x15);
@@ -657,6 +695,8 @@ GPU_TEST(buffer_texture, unaligned_writes_beside_and_into_a_busy_range)
     for (int i = 0; i < 64; i++)
         CHECK_MSG(back[i] == model[i], "byte %d is %02x, want %02x", 8192 + i, back[i], model[i]);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteProgram(sp);
+    mgl_target_destroy(&big);
     tboTeardown(&b);
 }
 
@@ -832,7 +872,7 @@ GPU_TEST(buffer_texture, a_copy_into_an_rgb32_texel_buffer_out_of_a_staged_write
 {
     static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 };
     TboSetup b;
-    GLuint dst, dtex, waits;
+    GLuint dst, dtex, waits, commits;
     unsigned char c[4], *zeros = calloc(1, 64 * 1024);
 
     if (!tboSetup(&b, SW, SH, BUSY_FS_TBO, GL_RGBA32F, 4096, 16)) SKIP("no target");
@@ -855,10 +895,16 @@ GPU_TEST(buffer_texture, a_copy_into_an_rgb32_texel_buffer_out_of_a_staged_write
     glBindBuffer(GL_TEXTURE_BUFFER, b.buf);
     BUSY_WRITE(GL_TEXTURE_BUFFER, 4096, 16, green, 1, 0);
 
+    // the CPU path sends the staged write and waits for it: one commit, and
+    // at most one wait (a bound: none is counted when the command buffer has
+    // already completed by the time it looks, which work this small can)
     glBindBuffer(GL_COPY_READ_BUFFER, b.buf);
     waits = busyStat(MGL_STAT_GPU_WAITS);
+    commits = busyStat(MGL_STAT_COMMITS);
     glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 4096, 0, 12);
-    CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - waits, 1);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_COMMITS) - commits, 1);
+    CHECK_MSG(busyStat(MGL_STAT_GPU_WAITS) - waits <= 1, "the copy waited %u times, want at most 1",
+              busyStat(MGL_STAT_GPU_WAITS) - waits);
 
     glBindTexture(GL_TEXTURE_BUFFER, dtex);
     glClearColor(0, 0, 0, 1);

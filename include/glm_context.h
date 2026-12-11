@@ -2415,6 +2415,19 @@ typedef struct GLMContextRec_t {
     struct {
         GLuint pipelines_built;
         GLuint pipeline_lookups;
+        // The CPU blocking on the GPU: every waitUntilCompleted on a command
+        // buffer not yet complete, a wait for other queues' uploads, a
+        // queue drain, and a GPU-time read that waits for handlers. A new
+        // blocking wait counts here, or is added to this list of ones that
+        // deliberately do not, with the reason:
+        // - glClientWaitSync (mtlSyncWait): the application asked to wait;
+        // - nextDrawable: the display's frame pacing, paid by every
+        //   windowed frame, not work the driver chose to wait for;
+        // - contextGone's wait for completion handlers, after its own
+        //   counted wait: the context and its counters are being freed;
+        // - waitForLandings: another thread's CPU copy of a deferred read,
+        //   whose own GPU wait counts in that thread's context;
+        // - the MGL_GPU_REPORT write at exit: no context is left to count in.
         GLuint gpu_waits;
         GLuint render_passes;
         GLuint buffer_rebinds;

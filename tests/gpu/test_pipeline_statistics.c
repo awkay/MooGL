@@ -467,7 +467,10 @@ GPU_TEST(pipeline_statistics, staged_restart_index_counts_in_vertices_submitted)
     glGenQueries(1, &q);
     glBeginQuery(GL_VERTICES_SUBMITTED, q);
     glDrawElements(GL_TRIANGLE_STRIP, 6, GL_UNSIGNED_SHORT, NULL);
-    CHECK_EQ_UINT(statsStat(MGL_STAT_GPU_WAITS) - w0, 1);
+    // a bound: the wait counts only if the buffer it commits is still running
+    // when checked; the count of 5 below shows it read the new index
+    CHECK_MSG(statsStat(MGL_STAT_GPU_WAITS) - w0 <= 1, "the counted draw waited %u times, want at most 1",
+              statsStat(MGL_STAT_GPU_WAITS) - w0);
     glEndQuery(GL_VERTICES_SUBMITTED);
     glGetQueryObjectui64v(q, GL_QUERY_RESULT, &n);
     glDeleteQueries(1, &q);

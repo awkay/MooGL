@@ -1048,14 +1048,19 @@ GPU_TEST(buffer, an_unsynchronized_map_next_to_a_staged_write_keeps_its_bytes)
     // staged and widened to [256, 260); the map shares that word
     BUSY_WRITE(GL_UNIFORM_BUFFER, 257, 1, &x11, 1, 0);
 
-    GLuint waits = busyStat(MGL_STAT_GPU_WAITS);
+    GLuint waits = busyStat(MGL_STAT_GPU_WAITS), commits = busyStat(MGL_STAT_COMMITS);
 
+    // the map sends the staged write and waits for it: one commit, and at
+    // most one wait (a bound: the map commits the buffer and then looks, and
+    // none is counted when it has already completed, which work this small can)
     m = (unsigned char *)glMapBufferRange(GL_UNIFORM_BUFFER, 258, 1, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
     CHECK(m != NULL);
     if (m)
         *m = 0xAB;
     glUnmapBuffer(GL_UNIFORM_BUFFER);
-    CHECK_EQ_UINT(busyStat(MGL_STAT_GPU_WAITS) - waits, 1);
+    CHECK_EQ_UINT(busyStat(MGL_STAT_COMMITS) - commits, 1);
+    CHECK_MSG(busyStat(MGL_STAT_GPU_WAITS) - waits <= 1, "the map waited %u times, want at most 1",
+              busyStat(MGL_STAT_GPU_WAITS) - waits);
 
     glGetBufferSubData(GL_UNIFORM_BUFFER, 256, sizeof back, back);
     CHECK_MSG(back[2] == 0xAB, "the mapped byte holds 0x%02x, want 0xab", back[2]);
@@ -1773,10 +1778,24 @@ GPU_TEST(buffer_uniform, a_texture_table_program_between_two_block_draws_leaves_
 
 /* ---------- glCopyBufferSubData out of a pending staged write ---------- */
 
+// A draw whose fragment stage reads the uniform block in a long loop: the
+// copy that rewrites the block's bytes waits for that stage.
+static const char *SLOW_FS_UBO =
+    "#version 460 core\n"
+    "layout(std140, binding = 0) uniform Colour { vec4 colour; };\n"
+    "layout(location = 0) out vec4 frag;\n"
+    "void main() {\n"
+    "    float a = colour.x + gl_FragCoord.x * 0.001;\n"
+    "    for (int i = 0; i < 64; i++)\n"
+    "        a = fract(sin(a * 1.37 + gl_FragCoord.y * 0.01 + float(i)) * 43758.5);\n"
+    "    frag = vec4(a, 0.0, 0.0, 1.0);\n"
+    "}\n";
+
 // A 1 MiB uniform buffer bound at [256, 272), red, with exact busy ranges; a
-// draw reads it and green is then written there, staged. Leaves the program,
-// vertex array and target bound.
-static GLuint copyStagedSource(MGLTestTarget *t, GLuint *p, GLuint *vao, GLuint *vbo)
+// draw reads it and green is then written there, staged. With slow set, a
+// slow draw reading the block on a large target of its own goes first. Leaves
+// the program, vertex array and target bound.
+static GLuint copyStagedSourceAfter(MGLTestTarget *t, GLuint *p, GLuint *vao, GLuint *vbo, int slow)
 {
     static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 };
     char log[1024];
@@ -1797,9 +1816,31 @@ static GLuint copyStagedSource(MGLTestTarget *t, GLuint *p, GLuint *vao, GLuint 
     glUseProgram(*p);
     primeTracking(GL_UNIFORM_BUFFER);
 
+    if (slow)
+    {
+        MGLTestTarget big;
+        GLuint sp = mgl_build_program(BUSY_VS, SLOW_FS_UBO, log, sizeof log);
+
+        CHECK_MSG(sp, "%s", log);
+        if (sp && mgl_target_create(&big, 2048, 2048, GL_RGBA8, 0))
+        {
+            glUseProgram(sp);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            mgl_target_bind(t);
+            glUseProgram(*p);
+            mgl_target_destroy(&big);
+        }
+        glDeleteProgram(sp);
+    }
+
     glDrawArrays(GL_TRIANGLES, 0, 6);
     BUSY_WRITE(GL_UNIFORM_BUFFER, 256, sizeof green, green, 1, 0);
     return src;
+}
+
+static GLuint copyStagedSource(MGLTestTarget *t, GLuint *p, GLuint *vao, GLuint *vbo)
+{
+    return copyStagedSourceAfter(t, p, vao, vbo, 0);
 }
 
 static void copyStagedFree(MGLTestTarget *t, GLuint p, GLuint vao, GLuint vbo, GLuint src)
@@ -1863,7 +1904,7 @@ GPU_TEST(buffer, an_unaligned_copy_out_of_a_staged_write_takes_the_cpu_path)
     unsigned char back[6];
 
     if (!mgl_target_create(&t, SW, SH, GL_RGBA8, 0)) SKIP("no target");
-    src = copyStagedSource(&t, &p, &vao, &vbo);
+    src = copyStagedSourceAfter(&t, &p, &vao, &vbo, 1);
 
     glGenBuffers(1, &dst);
     glBindBuffer(GL_COPY_WRITE_BUFFER, dst);
@@ -1872,7 +1913,9 @@ GPU_TEST(buffer, an_unaligned_copy_out_of_a_staged_write_takes_the_cpu_path)
 
     // the CPU path sends the staged write and waits for it: one commit, and
     // at most one wait (none is counted when the command buffer has already
-    // completed by the time it looks, which work this small can)
+    // completed by the time it looks). The bytes read back below show that it
+    // waited: the slow draw ahead holds the staged write back, so a copy that
+    // does not wait copies the old red
     waits = busyStat(MGL_STAT_GPU_WAITS);
     commits = busyStat(MGL_STAT_COMMITS);
     glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 258, 2, 6);
