@@ -81,6 +81,7 @@ enum {
     MGL_TEST_FAIL_COMPLETION_CODE,  // the MTLCommandBufferError those report: 0 or 2 a hang; 4 ignored, which also drops their event signals and waits
     MGL_TEST_PAGE_CHECKS_OFF,       // 1: every stage takes its function without the sparse-page checks, even where an image unit needs them
     MGL_TEST_FAIL_FN_VARIANTS,      // 1: every function variant compile fails with a compiler error; 2: with an internal error (retried)
+    MGL_TEST_TEX_WRAP_OFF,          // 1: every stage takes its function without the texture-parameter wrapper, even where a texture needs it
 
     // context options, for MGLset and MGLget. Public: each has a fixed value
     // that is never renumbered, so counters and test switches added above

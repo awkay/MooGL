@@ -324,7 +324,7 @@ enum {
 
 enum {
     FG_ENV = 0,             // per unit: env colour
-    FG_SCALE = 8,           // per unit: (lod bias, rgb scale, alpha scale)
+    FG_SCALE = 8,           // per unit: (unused, rgb scale, alpha scale)
     FG_FOG_COLOR = 16,
     FG_FOG = 17,            // density, start, end, scale
     FG_COUNT = 18,
@@ -719,13 +719,13 @@ static char *fragmentShader(const FFKey *k)
         switch (uk->target)
         {
             case T_CUBE:
-                add(&b, "    vec4 t%d = texture(mgl_Texture%d, c%d.xyz, mgl_FFFrag[%d].x);\n", u, u, u, FG_SCALE + u);
+                add(&b, "    vec4 t%d = texture(mgl_Texture%d, c%d.xyz);\n", u, u, u);
                 break;
             case T_RECT:
                 add(&b, "    vec4 t%d = textureProj(mgl_Texture%d, c%d);\n", u, u, u);
                 break;
             default:
-                add(&b, "    vec4 t%d = textureProj(mgl_Texture%d, c%d, mgl_FFFrag[%d].x);\n", u, u, u, FG_SCALE + u);
+                add(&b, "    vec4 t%d = textureProj(mgl_Texture%d, c%d);\n", u, u, u);
                 break;
         }
     }
@@ -1250,7 +1250,9 @@ static void ffValues(GLMContext ctx, GLfloat *mat, GLfloat *normal, GLfloat *vec
         memcpy(g + 16, C->tex[u].eye_plane, 64);
 
         memcpy(frag + (FG_ENV + u) * 4, C->tex[u].color, 16);
-        frag[(FG_SCALE + u) * 4 + 0] = C->tex[u].lod_bias;
+        // the unit's LOD bias reaches the lookup through the texture
+        // parameters, as it does for any program (texParamFor)
+        frag[(FG_SCALE + u) * 4 + 0] = 0.0f;
         frag[(FG_SCALE + u) * 4 + 1] = C->tex[u].rgb_scale;
         frag[(FG_SCALE + u) * 4 + 2] = C->tex[u].alpha_scale;
         frag[(FG_SCALE + u) * 4 + 3] = 1.0f;

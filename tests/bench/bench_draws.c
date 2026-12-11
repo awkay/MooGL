@@ -45,6 +45,7 @@ static const char *FS_TEX4 =
 
 typedef struct {
     int mode;
+    int reps;
     BenchTarget t;
     BenchGrid g;
     BenchTexPool pool;
@@ -78,7 +79,9 @@ typedef struct {
 
 enum { M_TEXSWITCH, M_SAME, M_UNIFORMS, M_PROGSWITCH, M_REDUNDANT, M_LOOKUP, M_TABLE, M_VAOSWITCH };
 
-typedef struct { int mode; int switch_every; } DrawsParam;
+// reps: the frame repeats its draws this many times (0 means once), to lift a
+// sub-millisecond frame into the band where GPU time is stable
+typedef struct { int mode; int switch_every; int reps; } DrawsParam;
 
 static void set_samplers(GLuint prog, int n)
 {
@@ -248,6 +251,7 @@ static void *draws_setup(const void *param)
     Draws *s = calloc(1, sizeof *s);
 
     s->mode = pa->mode;
+    s->reps = pa->reps > 0 ? pa->reps : 1;
     if (!common_setup(s))
         goto fail;
 
@@ -375,12 +379,13 @@ static void frame_texswitch(void *st, int frame)
     begin(s);
     glUseProgram(s->prog);
 
-    for (int d = 0; d < DRAWS; d++)
-    {
-        for (int u = 0; u < TEX_UNITS; u++)
-            bench_bind_tex(u, s->pool.tex[s->pick[d][u]], TEXPARAMS_PER_BIND);
-        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(d));
-    }
+    for (int r = 0; r < s->reps; r++)
+        for (int d = 0; d < DRAWS; d++)
+        {
+            for (int u = 0; u < TEX_UNITS; u++)
+                bench_bind_tex(u, s->pool.tex[s->pick[d][u]], TEXPARAMS_PER_BIND);
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(d));
+        }
 }
 
 static void frame_same(void *st, int frame)
@@ -391,7 +396,7 @@ static void frame_same(void *st, int frame)
     begin(s);
     glUseProgram(s->prog);
 
-    for (int d = 0; d < DRAWS; d++)
+    for (int d = 0; d < DRAWS * s->reps; d++)
         glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(0));
 }
 
@@ -708,6 +713,8 @@ static const DrawsParam P_RED = { M_REDUNDANT, 0 };
 static const DrawsParam P_LOOK = { M_LOOKUP, 0 };
 static const DrawsParam P_TABLE = { M_TABLE, 0 };
 static const DrawsParam P_VAO = { M_VAOSWITCH, 0 };
+static const DrawsParam P_TEX_LONG = { M_TEXSWITCH, 0, 2 };
+static const DrawsParam P_SAME_LONG = { M_SAME, 0, 20 };
 
 const BenchScenario bench_draws_texture_switch = {
     "draws_texture_switch",
@@ -719,6 +726,18 @@ const BenchScenario bench_draws_same_state = {
     "draws_same_state",
     "1500 identical glDrawElements with nothing changed between them (per-draw floor)",
     draws_setup, frame_same, draws_verify, draws_teardown, &P_SAME
+};
+
+const BenchScenario bench_draws_texture_switch_long = {
+    "draws_texture_switch_long",
+    "draws_texture_switch twice per frame (3000 draws), so GPU time is out of the sub-4 ms band",
+    draws_setup, frame_texswitch, draws_verify, draws_teardown, &P_TEX_LONG
+};
+
+const BenchScenario bench_draws_same_state_long = {
+    "draws_same_state_long",
+    "draws_same_state 20 times per frame (30000 identical draws), so GPU time is out of the sub-4 ms band",
+    draws_setup, frame_same, draws_verify, draws_teardown, &P_SAME_LONG
 };
 
 const BenchScenario bench_draws_uniforms = {
@@ -1081,4 +1100,139 @@ const BenchScenario bench_draws_geometry_images = {
     "draws_geometry_images",
     "draws_geometry with the geometry stage reading a bound (plain) storage image",
     geometry_setup, geometry_frame, geometry_verify, geometry_teardown, &GEOMETRY_WITH_IMAGES
+};
+
+/* ---------- the texture wrapper chosen per draw ---------- */
+
+// 1,200 draws rotating through 12 programs, more pipeline states than the
+// pipeline memo holds, each sampling one texture through a sampler object.
+// Steady: the sampler never needs the texture wrapper. Toggle: each program
+// alternates, from one turn of the rotation to the next, between a sampler
+// with a LOD bias (the wrapped function) and one without (the plain one), so
+// 24 pipeline states rotate and the choice changes on every draw.
+#define WRAP_PROGS 12
+#define WRAP_COLS 40
+#define WRAP_ROWS 30
+
+typedef struct {
+    BenchTarget t;
+    BenchGrid g;
+    GLuint prog[WRAP_PROGS];
+    GLuint tex, smp[2];
+    int toggle;
+} WrapRot;
+
+static void *wrap_setup(const void *param)
+{
+    WrapRot *s = calloc(1, sizeof *s);
+    static const unsigned char white[4] = { 255, 255, 255, 255 };
+
+    if (s == NULL)
+        return NULL;
+    s->toggle = param != NULL;
+    if (!bench_target(&s->t, TW, TH, 1) || !bench_grid(&s->g, WRAP_COLS, WRAP_ROWS, 7, 0))
+        return NULL;
+
+    for (int p = 0; p < WRAP_PROGS; p++)
+    {
+        char fs[512];
+
+        // a function of its own per program, drawing the same colour to the
+        // byte: the factor must differ in float (1e-9 would round to 1.0, and
+        // all twelve would share one function and one pipeline)
+        snprintf(fs, sizeof fs,
+                 "#version 460 core\n"
+                 "uniform sampler2D t0;\n"
+                 "in vec2 v_uv;\n"
+                 "in vec4 v_col;\n"
+                 "layout(location = 0) out vec4 o;\n"
+                 "void main() { o = texture(t0, v_uv) * v_col * (1.0 + float(%d) * 1e-5); }\n", p);
+        s->prog[p] = bench_program(BENCH_VS, fs, "tex_wrap_rotate");
+        if (!s->prog[p])
+            return NULL;
+        glUseProgram(s->prog[p]);
+        glUniform1i(glGetUniformLocation(s->prog[p], "t0"), 0);
+    }
+
+    // every level white, so the bias changes no colour
+    s->tex = bench_solid_texture(64, white);
+    glBindTexture(GL_TEXTURE_2D, s->tex);
+    glGenerateMipmap(GL_TEXTURE_2D);
+
+    glGenSamplers(2, s->smp);
+    for (int i = 0; i < 2; i++)
+    {
+        glSamplerParameteri(s->smp[i], GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glSamplerParameteri(s->smp[i], GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glSamplerParameterf(s->smp[i], GL_TEXTURE_LOD_BIAS, i ? 0.5f : 0.0f);
+    }
+    return s;
+}
+
+static void wrap_frame(void *st, int frame)
+{
+    WrapRot *s = st;
+
+    (void)frame;
+    bench_bind_target(&s->t);
+    glViewport(0, 0, s->t.w, s->t.h);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, s->tex);
+    glBindVertexArray(s->g.vao);
+
+    for (int i = 0; i < s->g.tiles; i++)
+    {
+        glUseProgram(s->prog[i % WRAP_PROGS]);
+        // toggled: every draw takes the other selection from the one before,
+        // and each program the other from its last draw (24 states)
+        glBindSampler(0, s->smp[s->toggle ? (i + i / WRAP_PROGS) & 1 : 0]);
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(i));
+    }
+    glBindSampler(0, 0);
+}
+
+static int wrap_verify(void *st, char *msg, size_t n)
+{
+    WrapRot *s = st;
+    static const int tiles[4] = { 0, 13, 600, WRAP_COLS * WRAP_ROWS - 1 };
+
+    for (int k = 0; k < 4; k++)
+    {
+        unsigned char got[4];
+        int x, y;
+
+        bench_tile_centre(&s->g, tiles[k], s->t.w, s->t.h, &x, &y);
+        bench_read(&s->t, x, y, got);
+        if (!bench_near(got, s->g.rgba[tiles[k]], 2))
+        {
+            snprintf(msg, n, "tile %d at (%d,%d) is %d,%d,%d, expected %d,%d,%d", tiles[k], x, y, got[0], got[1],
+                     got[2], s->g.rgba[tiles[k]][0], s->g.rgba[tiles[k]][1], s->g.rgba[tiles[k]][2]);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void wrap_teardown(void *st)
+{
+    WrapRot *s = st;
+
+    bench_grid_free(&s->g);
+    free(s);
+}
+
+static const int P_WRAP_TOGGLE = 1;
+
+const BenchScenario bench_tex_wrap_rotate_steady = {
+    "tex_wrap_rotate_steady",
+    "1200 draws rotating 12 programs, each sampling through a sampler with no LOD bias",
+    wrap_setup, wrap_frame, wrap_verify, wrap_teardown, NULL
+};
+
+const BenchScenario bench_tex_wrap_rotate_toggle = {
+    "tex_wrap_rotate_toggle",
+    "1200 draws rotating 12 programs, the sampler alternating every draw between a LOD bias and none (24 pipeline states)",
+    wrap_setup, wrap_frame, wrap_verify, wrap_teardown, &P_WRAP_TOGGLE
 };

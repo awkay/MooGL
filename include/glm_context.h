@@ -837,6 +837,7 @@ bool mglBuildSampleRateFragment(struct GLMContextRec_t *ctx, struct Program_t *p
 // under gl_MGLPageChecks, SPIRV-Cross's depth fix-up under gl_MGLClipZeroToOne
 // (program.c)
 char *mglFenceMsl(const char *head, const char *msl);
+char *mglFenceTexWrap(const char *msl);
 bool mglBuildBothBuffersFragment(struct GLMContextRec_t *ctx, struct Program_t *pptr);
 
 // a compatibility context's line width, for a geometry stage's lines
@@ -1181,13 +1182,13 @@ typedef struct Shader_t {
 // (gl_Position, gl_MeshVerticesEXT, ...), none starting gl_MGL.
 #define MGL_FN_PAGE_CHECKS       0x1    // gl_MGLPageChecks: storage images' sparse-page checks (mglFenceMsl)
 #define MGL_FN_CLIP_ZERO_TO_ONE  0x2    // gl_MGLClipZeroToOne: SPIRV-Cross's depth fix-up left out (glClipControl)
-// Reserved, defined by the branches that bring them, so they cannot collide:
-//   0x4 MGL_FN_TEX_WRAP  gl_MGLTexWrap          texture-parameter wrapper (selected per stage)
+#define MGL_FN_TEX_WRAP          0x4    // gl_MGLTexWrap: the texture-parameter wrapper around sampling (mglFenceTexWrap)
+// Reserved, defined by the branch that brings it, so it cannot collide:
 //   0x8 MGL_FN_COVERAGE  gl_MGLCoverageVariant  alpha-test coverage (per draw, outside the key)
 // That is all four bits; a fifth macro needs MGL_MSL_FENCES widened first.
-#define MGL_FN_MACRO_COUNT       2      // at most 4: the MGL_MSL_FENCES flags take 4 bits
+#define MGL_FN_MACRO_COUNT       3      // at most 4: the MGL_MSL_FENCES flags take 4 bits
 #define MGL_FN_MACROS            ((1u << MGL_FN_MACRO_COUNT) - 1)
-#define MGL_FN_MACRO_NAMES       { "gl_MGLPageChecks", "gl_MGLClipZeroToOne" }
+#define MGL_FN_MACRO_NAMES       { "gl_MGLPageChecks", "gl_MGLClipZeroToOne", "gl_MGLTexWrap" }
 #define MGL_FN_MACRO_PREFIX      "gl_MGL"   // every fence macro's, see above
 // the KHR_debug id of the report of a variant that could not be compiled
 // (functionFor:macros:): told once per function and macro set
@@ -1206,6 +1207,7 @@ void mglDebugEmit(struct GLMContextRec_t *ctx, GLenum source, GLenum type, GLuin
 #define MGL_MSL_FENCES(m)        ((m) << MGL_MSL_FENCES_SHIFT)
 #define MGL_MSL_PAGE_CHECKS      MGL_MSL_FENCES(MGL_FN_PAGE_CHECKS)        // 0x10
 #define MGL_MSL_CLIP_ZERO_TO_ONE MGL_MSL_FENCES(MGL_FN_CLIP_ZERO_TO_ONE)   // 0x20
+#define MGL_MSL_TEX_WRAP         MGL_MSL_FENCES(MGL_FN_TEX_WRAP)           // 0x40
 
 typedef struct Spirv_t {
     GLuint stage;
@@ -2384,6 +2386,9 @@ typedef struct GLMContextRec_t {
     // MGL_TEST_PAGE_CHECKS_OFF (MGLset): pageCheckStages: answers none,
     // the wrong choice the page-check tests must catch
     bool        test_page_checks_off;
+    // MGL_TEST_TEX_WRAP_OFF (MGLset): no sampled slot needs the texture
+    // wrapper, the wrong choice the wrapper tests must catch
+    bool        test_tex_wrap_off;
     // MGL_TEST_FAIL_COMPLETION_CODE (MGLset): the MTLCommandBufferError they
     // report; 4 (ignored) also leaves out the fence signals they carry, as a
     // buffer the system ignores never signals
@@ -2570,6 +2575,7 @@ enum {
     MGL_TEST_FAIL_COMPLETION_CODE,  // the MTLCommandBufferError those report: 0 or 2 a hang; 4 ignored, which also drops their event signals and waits
     MGL_TEST_PAGE_CHECKS_OFF,       // 1: every stage takes its function without the sparse-page checks, even where an image unit needs them
     MGL_TEST_FAIL_FN_VARIANTS,      // 1: every function variant compile fails with a compiler error; 2: with an internal error (retried)
+    MGL_TEST_TEX_WRAP_OFF,          // 1: every stage takes its function without the texture-parameter wrapper, even where a texture needs it
 
     // context options, for MGLset and MGLget. Public: each has a fixed value
     // that is never renumbered, so counters and test switches added above

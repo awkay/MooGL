@@ -25,6 +25,7 @@ The form that worked: goal and why; what depends on what; the files it touches (
 | `g1-store-actions.md` | Store actions decided at pass end: built, measured, removed (DontCare contents are undefined; no gain on M1 Pro); fixes to `glInvalidateFramebuffer`'s next-pass DontCare load (draw buffers vs attachments, the binding vs the open pass, MGL's own passes, new attachments; the window and the sub forms); image stores into attachments (pre-existing, unfixed) |
 | `g3-keep-the-gbuffer-pass-open.md` | Killed, not built: keeping a G-buffer pass open across small unrelated passes (a second command buffer committed ahead). The game's frame, the `gbuffer_reentry*` measurements, why commits cost no GPU time, and the hazards that made it unsafe |
 | `g4-image-atomics-ordering.md` | Written after the code: Metal misses image atomics in work only its hazard tracking orders (blits, and shader reads after fragment atomics); an event orders it. The stamp, the readers and copies that order, `glMemoryBarrier`, and lost signals through the renderer's promise list |
+| `texture-wrapper-only-where-needed.md` | SPIRV-Cross's texture-parameter wrapper compiled only into stages whose sampled slots need it (a LOD bias, a border colour Metal cannot hold, a non-seamless cube map), as a selected macro of the function-variant table: the fence, the selection and its dirty bits, the tests, and the measured trade on tiny draws (`tools/perf/tiny-draw-probe/`) |
 
 ## What later changes superseded
 

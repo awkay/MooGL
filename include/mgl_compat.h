@@ -68,6 +68,10 @@ void mglCompatFree(struct GLMContextRec_t *ctx);
 
 void mglCompatFreeListTable(void *table);
 
+// a compatibility context's TEXTURE_FILTER_CONTROL bias for a texture unit
+// (glTexEnv; GL 4.6 compatibility 8.14.1, biastexunit); 0 in a core context
+float mglCompatUnitLodBias(struct GLMContextRec_t *ctx, unsigned unit);
+
 // GLSL 1.10 to 1.30, or a compatibility profile shader, as GLSL 4.10 reading
 // the driver's own uniforms; NULL when the source needs no change
 char *mglCompatRewriteGLSL(const char *src, GLenum type);

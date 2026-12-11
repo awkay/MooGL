@@ -3171,3 +3171,212 @@ GPU_TEST(compat_profile, wide_lines_from_a_vertex_stage_of_two_shader_objects)
     glDeleteProgram(prog);
     closeCompat(c, &t);
 }
+
+// GL 4.6 compatibility 8.14.1, equation 8.9: the level of detail is biased by
+// the texture's TEXTURE_LOD_BIAS plus the unit's (glTexEnv with
+// TEXTURE_FILTER_CONTROL), clamped together, for every lookup, a GLSL
+// program's as much as fixed function's.
+
+// 8x8 red, 4x4 green, 2x2 blue, 1x1 white
+static GLuint biasLevels(void)
+{
+    static GLubyte lv[4][64 * 4];
+    static const GLubyte rgb[4][3] = { { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 }, { 255, 255, 255 } };
+    GLuint tex;
+
+    for (int l = 0; l < 4; l++)
+        for (int i = 0; i < 64; i++)
+        {
+            memcpy(&lv[l][i * 4], rgb[l], 3);
+            lv[l][i * 4 + 3] = 255;
+        }
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    for (int l = 0; l < 4; l++)
+        glTexImage2D(GL_TEXTURE_2D, l, GL_RGBA8, 8 >> l, 8 >> l, 0, GL_RGBA, GL_UNSIGNED_BYTE, lv[l]);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    return tex;
+}
+
+// pixels slot * 8 to slot * 8 + 7 across, 0 to 7 up, a texel a pixel
+static void biasQuad(int slot)
+{
+    GLfloat x0 = slot * 8 / (GLfloat)W * 2 - 1, x1 = (slot + 1) * 8 / (GLfloat)W * 2 - 1;
+    GLfloat y0 = -1, y1 = 8 / (GLfloat)H * 2 - 1;
+
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 0); glVertex2f(x0, y0);
+    glTexCoord2f(1, 0); glVertex2f(x1, y0);
+    glTexCoord2f(1, 1); glVertex2f(x1, y1);
+    glTexCoord2f(0, 1); glVertex2f(x0, y1);
+    glEnd();
+}
+
+// unit bias 1, 0, 1, then 1 with a texture bias of 1, drawn in one pass:
+// levels 1, 0, 1 and 2
+static void unitBiasCheck(const MGLTestTarget *t, const char *what)
+{
+    static const unsigned char want[4][3] = { { 0, 255, 0 }, { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 } };
+    unsigned char *px = mgl_read_rgba8(t), got[4];
+
+    for (int i = 0; i < 4; i++)
+    {
+        memset(got, 0, sizeof got);
+        if (px)
+            mgl_pixel_at(px, t, i * 8 + 3, 3, got);
+        CHECK_MSG(IS(got, want[i][0], want[i][1], want[i][2]), "%s, draw %d read %d %d %d, want %d %d %d", what, i,
+                  got[0], got[1], got[2], want[i][0], want[i][1], want[i][2]);
+    }
+    free(px);
+}
+
+GPU_TEST(compat_profile, the_unit_lod_bias_applies_to_glsl_programs)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    static const char *vs =
+        "#version 120\n"
+        "void main() { gl_Position = gl_Vertex; gl_TexCoord[0] = gl_MultiTexCoord0; }\n";
+    static const char *fs =
+        "#version 120\n"
+        "uniform sampler2D tex;\n"
+        "void main() { gl_FragColor = texture2D(tex, gl_TexCoord[0].xy); }\n";
+    char log[1024] = "";
+    GLuint tex, prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = mgl_build_program(vs, fs, log, sizeof(log));
+    CHECK_MSG(prog != 0, "build: %s", log);
+    if (!prog)
+    {
+        closeCompat(c, &t);
+        return;
+    }
+
+    tex = biasLevels();
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+    for (int i = 0; i < 4; i++)
+    {
+        static const GLfloat unit[4] = { 1, 0, 1, 1 };
+
+        glTexEnvf(GL_TEXTURE_FILTER_CONTROL, GL_TEXTURE_LOD_BIAS, unit[i]);
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, i == 3 ? 1.0f : 0.0f);
+        biasQuad(i);
+    }
+    unitBiasCheck(&t, "GLSL program");
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+// fixed function had the unit's bias in its shader; it must not be applied
+// twice now that the texture parameters carry it
+GPU_TEST(compat_profile, the_unit_lod_bias_applies_once_in_fixed_function)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    GLuint tex;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    tex = biasLevels();
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    for (int i = 0; i < 4; i++)
+    {
+        static const GLfloat unit[4] = { 1, 0, 1, 1 };
+
+        glTexEnvf(GL_TEXTURE_FILTER_CONTROL, GL_TEXTURE_LOD_BIAS, unit[i]);
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, i == 3 ? 1.0f : 0.0f);
+        biasQuad(i);
+    }
+    unitBiasCheck(&t, "fixed function");
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glDisable(GL_TEXTURE_2D);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}
+
+// a program drawing wide lines is drawn through a twin with a geometry stage;
+// the twin's fragment stage takes the wrapper when the texture needs it:
+// clamp to edge, clamp to a border Metal cannot hold, clamp to edge, in one
+// pass
+GPU_TEST(compat_profile, wide_lines_take_the_texture_wrapper_when_needed)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    static const char *vs =
+        "#version 120\n"
+        "void main() { gl_Position = gl_Vertex; }\n";
+    static const char *fs =
+        "#version 120\n"
+        "uniform sampler2D tex;\n"
+        "void main() { gl_FragColor = texture2DLod(tex, vec2(2.5), 0.0); }\n";
+    static const GLfloat border[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+    char log[1024] = "";
+    unsigned char *px, got[3][4];
+    GLuint tex, prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = mgl_build_program(vs, fs, log, sizeof(log));
+    CHECK_MSG(prog != 0, "build: %s", log);
+    if (!prog)
+    {
+        closeCompat(c, &t);
+        return;
+    }
+
+    tex = biasLevels();
+    glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+    glLineWidth(5.0f);
+    for (int i = 0; i < 3; i++)
+    {
+        GLfloat y = (4 + i * 10) / (GLfloat)H * 2 - 1;
+        GLenum wrap = i == 1 ? GL_CLAMP_TO_BORDER : GL_CLAMP_TO_EDGE;
+
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+        glBegin(GL_LINES);
+        glVertex2f(-1, y);
+        glVertex2f(1, y);
+        glEnd();
+    }
+    glLineWidth(1.0f);
+
+    px = mgl_read_rgba8(&t);
+    for (int i = 0; i < 3; i++)
+    {
+        memset(got[i], 0, 4);
+        if (px)
+            mgl_pixel_at(px, &t, W / 2, 4 + i * 10 + 1, got[i]);
+    }
+    free(px);
+
+    CHECK_MSG(IS(got[0], 255, 0, 0), "first line, clamped to the edge, read %d %d %d", got[0][0], got[0][1], got[0][2]);
+    CHECK_MSG(IS(got[1], 64, 128, 191), "second line, clamped to the border, read %d %d %d",
+              got[1][0], got[1][1], got[1][2]);
+    CHECK_MSG(IS(got[2], 255, 0, 0), "third line, clamped to the edge, read %d %d %d", got[2][0], got[2][1], got[2][2]);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &tex);
+    closeCompat(c, &t);
+}

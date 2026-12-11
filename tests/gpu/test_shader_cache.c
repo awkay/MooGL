@@ -36,7 +36,7 @@
 void mglShaderCacheUseDir(const char *dir);
 unsigned mglShaderCacheHits(void);
 
-#define N 64
+#define N 64             // the shaders below assume 64
 
 static const char *VS =
     "#version 410\n"
@@ -337,6 +337,111 @@ GPU_TEST(shader_cache, a_damaged_entry_is_made_again)
     free(first);
     free(again);
     free(third);
+    mglShaderCacheUseDir(NULL);
+    removeTree(dir);
+    mgl_target_destroy(&t);
+}
+
+// The fragment stage's MSL is cached with the texture wrapper fenced
+// (program.c, mglFenceTexWrap); a program built from the cache still takes
+// the plain function where nothing needs the wrapper and the wrapped one
+// where a texture has a LOD bias, draw by draw in one pass. MSL cached before
+// the fence is never found: the cache key holds the fence's scheme.
+static void wrapFromCache(MGLTestTarget *t, unsigned char got[3][4])
+{
+    static const char *vs =
+        "#version 410\n"
+        "layout(location = 0) in vec2 p;\n"
+        "uniform int slot;\n"
+        "out vec2 uv;\n"
+        "void main() {\n"
+        "    uv = p * 0.5 + 0.5;\n"
+        "    vec2 px = vec2(float(slot) * 8.0 + 2.0, 2.0) + uv * 4.0;\n"
+        "    gl_Position = vec4(px / 64.0 * 2.0 - 1.0, 0.0, 1.0);\n"
+        "}\n";
+    static const char *fs =
+        "#version 410\n"
+        "uniform sampler2D tex;\n"
+        "in vec2 uv;\n"
+        "out vec4 o;\n"
+        "void main() { o = texture(tex, uv); }\n";
+    static GLubyte lv[2][16 * 4];
+    char log[1024];
+    GLuint prog = mgl_build_program(vs, fs, log, sizeof log), tex, vbo, vao;
+    unsigned char *px;
+
+    memset(got, 0, 3 * 4);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog)
+        return;
+
+    for (int l = 0; l < 2; l++)
+        for (int i = 0; i < 16; i++)
+        {
+            lv[l][i * 4 + l] = 255;
+            lv[l][i * 4 + 3] = 255;
+        }
+    glGenTextures(1, &tex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 2, GL_RGBA8, 4, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, lv[0]);
+    glTexSubImage2D(GL_TEXTURE_2D, 1, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, lv[1]);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+    mgl_target_bind(t);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    for (int i = 0; i < 3; i++)
+    {
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, i == 1 ? 1.0f : 0.0f);
+        glUniform1i(glGetUniformLocation(prog, "slot"), i);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    px = mgl_read_rgba8(t);
+    for (int i = 0; i < 3; i++)
+        if (px)
+            mgl_pixel_at(px, t, i * 8 + 3, 3, got[i]);
+    free(px);
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(prog);
+}
+
+GPU_TEST(shader_cache, a_cached_program_chooses_the_texture_wrapper_per_draw)
+{
+    MGLTestTarget t;
+    char dir[1024];
+    unsigned char fresh[3][4], cached[3][4];
+
+    if (!tempDir(dir, sizeof dir) || !mgl_target_create(&t, N, N, GL_RGBA8, 0))
+        SKIP("no target or temporary folder");
+
+    mglShaderCacheUseDir(dir);
+    wrapFromCache(&t, fresh);
+
+    unsigned hits = mglShaderCacheHits();
+
+    wrapFromCache(&t, cached);
+    CHECK_MSG(mglShaderCacheHits() > hits, "the second build read nothing from the cache");
+
+    for (int i = 0; i < 3; i++)
+    {
+        bool biased = i == 1;
+
+        CHECK_MSG(biased ? fresh[i][1] == 255 && fresh[i][0] == 0 : fresh[i][0] == 255 && fresh[i][1] == 0,
+                  "fresh build, draw %d read %d %d %d", i, fresh[i][0], fresh[i][1], fresh[i][2]);
+        CHECK_MSG(biased ? cached[i][1] == 255 && cached[i][0] == 0 : cached[i][0] == 255 && cached[i][1] == 0,
+                  "cached build, draw %d read %d %d %d", i, cached[i][0], cached[i][1], cached[i][2]);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
     mglShaderCacheUseDir(NULL);
     removeTree(dir);
     mgl_target_destroy(&t);

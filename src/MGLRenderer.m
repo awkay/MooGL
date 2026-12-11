@@ -317,8 +317,8 @@ static inline uint32_t fnMacros(GLMContext ctx, bool last_raster, uint32_t selec
 
 // how many macros are selected per stage from GL state (kFnSelectors), and
 // all of them, which the mesh and task stages always take
-#define MGL_FN_SELECTORS   1
-#define MGL_FN_SELECTED    MGL_FN_PAGE_CHECKS
+#define MGL_FN_SELECTORS   2
+#define MGL_FN_SELECTED    (MGL_FN_PAGE_CHECKS | MGL_FN_TEX_WRAP)
 
 enum {
     MGL_PIN_RASTER_DISCARD   = 1u << 0,
@@ -6228,20 +6228,62 @@ static bool isCubeSampler(GLenum t)
     return false;
 }
 
-static MGLTexParam texParamFor(GLMContext ctx, const TextureParameter *p, GLenum sampler_type)
+// Metal's three border colours cover a float border of all zeros, or of
+// zeros or ones with alpha one; an integer texture needs the exact values
+static inline bool nativeBorder(const TextureParameter *p, GLenum sampler_type)
+{
+    const GLfloat *c = p->border_color;
+
+    return !isIntegerSampler(sampler_type) && !isUnsignedSampler(sampler_type) &&
+           ((c[0] == 0 && c[1] == 0 && c[2] == 0 && (c[3] == 0 || c[3] == 1)) ||
+            (c[0] == 1 && c[1] == 1 && c[2] == 1 && c[3] == 1));
+}
+
+// The texture's or sampler's LOD bias plus, in a compatibility context, the
+// unit's (GL 4.6 compatibility 8.14.1, equation 8.9: biastexobj +
+// biastexunit, clamped together); the shader's own bias is added in the MSL
+static inline GLfloat lodBiasFor(GLMContext ctx, const TextureParameter *p, GLuint unit)
+{
+    GLfloat b = p->lod_bias;
+
+    if (__builtin_expect(ctx->compat != NULL, 0))
+        b += mglCompatUnitLodBias(ctx, unit);
+    return b;
+}
+
+// Whether sampling the texture tex through unit, with the sampler object so
+// if there is one, needs the texture-parameter wrapper: when texParamFor
+// gives a record the wrapper acts on (a bias, a border axis, the cube bit).
+// A slot with nothing bound gets a zero record, which needs nothing; an
+// incomplete texture is asked about as bound, and its wrapped function then
+// reads the zero record its stand-in is sent.
+static inline bool texWrapNeeded(GLMContext ctx, const Texture *tex, const Sampler *so, GLenum sampler_type,
+                                 GLuint unit)
+{
+    if (tex == NULL || __builtin_expect(ctx->test_tex_wrap_off, 0))
+        return false;
+
+    const TextureParameter *p = so ? &so->params : &tex->params;
+
+    if (lodBiasFor(ctx, p, unit) != 0.0f)
+        return true;
+    if (!ctx->state.caps.texture_cube_map_seamless && isCubeSampler(sampler_type))
+        return true;
+    if (p->wrap_s != GL_CLAMP_TO_BORDER && p->wrap_t != GL_CLAMP_TO_BORDER && p->wrap_r != GL_CLAMP_TO_BORDER)
+        return false;
+    return !nativeBorder(p, sampler_type);
+}
+
+static MGLTexParam texParamFor(GLMContext ctx, const TextureParameter *p, GLenum sampler_type, GLuint unit)
 {
     MGLTexParam tp = { 0 };
     GLfloat max = (GLfloat)ctx->state.var.max_texture_lod_bias;
     bool is_int = isIntegerSampler(sampler_type), is_uint = isUnsignedSampler(sampler_type);
-    const GLfloat *c = p->border_color;
+    GLfloat bias = lodBiasFor(ctx, p, unit);
 
-    tp.lod_bias = p->lod_bias > max ? max : (p->lod_bias < -max ? -max : p->lod_bias);
+    tp.lod_bias = bias > max ? max : (bias < -max ? -max : bias);
 
-    // Metal's three border colours cover a float border of all zeros, or of
-    // zeros or ones with alpha one; an integer texture needs the exact values
-    bool native = !is_int && !is_uint &&
-                  ((c[0] == 0 && c[1] == 0 && c[2] == 0 && (c[3] == 0 || c[3] == 1)) ||
-                   (c[0] == 1 && c[1] == 1 && c[2] == 1 && c[3] == 1));
+    bool native = nativeBorder(p, sampler_type);
 
     if (!native)
     {
@@ -6334,13 +6376,22 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
     MGLTexParam params[MGL_TEX_PARAM_SLOTS];
     GLuint param_count = 0;
     bool wants_params = setParams && (program->spirv[stage].msl_flags & MGL_MSL_TEX_PARAMS);
+    // The sampled slots' records are read only by the wrapped function. A
+    // stage whose MSL fences the wrapper and that takes its plain function
+    // (the selection, read through selectedFor:compute:; a flip raises
+    // DIRTY_TEX_BINDING, which brings the binding back here) is sent none,
+    // unless a storage image needs its own record. Until then only what to
+    // make each record from is noted.
+    bool wrapped = !(program->spirv[stage].msl_flags & MGL_MSL_TEX_WRAP) ||
+                   ([self selectedFor: stage compute: stage == _COMPUTE_SHADER] & MGL_FN_TEX_WRAP);
+    struct { const TextureParameter *p; GLenum type; GLuint unit, slot; } sampled[MGL_TEX_PARAM_SLOTS];
+    struct { MGLTexParam tp; GLuint slot; } image_params[MGL_TEX_PARAM_SLOTS];
+    GLuint sampled_count = 0, image_count = 0;
     // page maps of sparse image units, sent after the params; a unit's
     // pad[1] says how many words on from its own entry its map starts
     GLuint pages[512], page_words = 0, page_slot[MGL_TEX_PARAM_SLOTS], page_at[MGL_TEX_PARAM_SLOTS], page_units = 0;
     // where the page map that has every page missing went, once one is needed
     GLuint missing_at = (GLuint)-1;
-
-    memset(params, 0, sizeof params);
 
     SpirvResourceList *samplers = &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE];
 
@@ -6410,9 +6461,12 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
 
             GLuint slot = res->msl_index + (GLuint)e;
 
-            if (wants_params && slot < MGL_TEX_PARAM_SLOTS)
+            if (wants_params && wrapped && slot < MGL_TEX_PARAM_SLOTS)
             {
-                params[slot] = texParamFor(ctx, so ? &so->params : &ptr->params, res->gl_type);
+                sampled[sampled_count].p = so ? &so->params : &ptr->params;
+                sampled[sampled_count].type = res->gl_type;
+                sampled[sampled_count].unit = (GLuint)unit;
+                sampled[sampled_count++].slot = slot;
                 if (slot + 1 > param_count)
                     param_count = slot + 1;
             }
@@ -6497,16 +6551,28 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
                         page_words += (GLuint)n;
                     }
                 }
-                params[slot] = tp;
+                image_params[image_count].tp = tp;
+                image_params[image_count++].slot = slot;
                 if (slot + 1 > param_count)
                     param_count = slot + 1;
             }
         }
     }
 
+    // the plain function reads no record, so with no image record either
+    // none is made or sent: the CPU side of the plain function's saving
+    if (!wrapped && image_count == 0)
+        wants_params = false;
+
     if (wants_params)
     {
         size_t head = sizeof(MGLTexParam) * (param_count ? param_count : 1);
+
+        memset(params, 0, head);
+        for (GLuint k = 0; k < sampled_count; k++)
+            params[sampled[k].slot] = texParamFor(ctx, sampled[k].p, sampled[k].type, sampled[k].unit);
+        for (GLuint k = 0; k < image_count; k++)
+            params[image_params[k].slot] = image_params[k].tp;
 
         if (page_units && head + page_words * sizeof(GLuint) <= 4096)
         {
@@ -16653,6 +16719,60 @@ __attribute__((noinline)) static uint32_t pageCheckScan(GLMContext ctx, Program 
     return need;
 }
 
+// The stages of p that sample through a slot needing the texture wrapper
+// now (texWrapNeeded): a stage of fenced (whose MSL fences the wrapper) with a
+// sampled slot whose texture, sampler object or unit asks for a LOD bias, a
+// border colour Metal cannot hold, or a non-seamless cube map. Reads the
+// program, the textures' parameters (and the seamless-cube enable and a
+// compatibility unit's bias, which raise DIRTY_TEX), what each unit holds and
+// which unit a sampler uniform names, and the sampler objects and their
+// parameters: kFnSelectors gives the dirty bits. Out of line, as selectStages
+// expects of a scan.
+__attribute__((noinline)) static uint32_t texWrapScan(GLMContext ctx, Program *p, uint32_t fenced)
+{
+    uint32_t need = 0;
+
+    if (__builtin_expect(ctx->test_tex_wrap_off, 0))
+        return 0;
+
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+    {
+        if (!(fenced & (1u << s)))
+            continue;
+
+        SpirvResourceList *samplers = &p->spirv_resources_list[s][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE];
+
+        for (GLuint i = 0; i < samplers->count && !(need & (1u << s)); i++)
+        {
+            SpirvResource *res = &samplers->list[i];
+
+            if (res->msl_index == (GLuint)-1)
+                continue;
+
+            // as bindTexturesForStage finds the texture and sampler
+            for (GLint e = 0; e < (res->array_size > 1 ? res->array_size : 1); e++)
+            {
+                GLint unit = mglResourceUnit(res, e);
+
+                if (unit < 0 || unit >= TEXTURE_UNITS)
+                    unit = 0;
+
+                GLenum target = targetForSampler(res->gl_type);
+                Texture *ptr = target ? STATE(texture_units[unit].textures[textureIndexFromTarget(ctx, target)])
+                                      : STATE(active_textures[unit]);
+
+                if (texWrapNeeded(ctx, ptr, STATE(texture_samplers[unit]), res->gl_type, (GLuint)unit))
+                {
+                    need |= 1u << s;
+                    break;
+                }
+            }
+        }
+    }
+
+    return need;
+}
+
 // ---- Selected macros ------------------------------------------------------
 //
 // A selected macro is one the GL state turns on per stage, as against one it
@@ -16686,6 +16806,13 @@ static const MGLFnSelector kFnSelectors[MGL_FN_SELECTORS] = {
     // raises DIRTY_TEX alone (image_store.one_program_follows_a_texture_made_
     // incomplete_between_draws fails without it)
     { MGL_FN_PAGE_CHECKS, DIRTY_PROGRAM | DIRTY_TEX | DIRTY_IMAGE_UNIT_STATE, 0, pageCheckScan },
+    // a sampled slot needing a LOD bias, a border colour Metal cannot hold or
+    // a non-seamless cube map; bindTexturesForStage sends the parameter
+    // records only to a stage that takes it, so a flip binds them again.
+    // on_change is a guard: today every bit of the dirty set rebinds the
+    // textures anyway, and a flip from a stale note follows a dispatch, which
+    // ends the render encoder, so no test fails without it.
+    { MGL_FN_TEX_WRAP, DIRTY_PROGRAM | DIRTY_TEX | DIRTY_TEX_BINDING | DIRTY_SAMPLER, DIRTY_TEX_BINDING, texWrapScan },
 };
 
 // The stages of p whose MSL fences selector i's macro, once per link. Two
@@ -16827,17 +16954,23 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
 // MGL_DEBUG_FRAMES: what a draw is made with
 - (void) traceDraw
 {
-    char tex[512] = "";
+    char tex[1024] = "";
     size_t n = 0;
     Program *p = ctx->state.program;
     VertexArray *vao = ctx->state.vao;
     const GLfloat *col = STATE(attrib_constant[MGL_ATTR_COLOR]).v.f;
 
-    if (p)
+    // every stage that samples, its slots after its letter: vertex, control,
+    // evaluation, geometry, fragment
+    for (int stage = 0; p && stage <= _FRAGMENT_SHADER; stage++)
     {
-        SpirvResourceList *samplers = &p->spirv_resources_list[_FRAGMENT_SHADER][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE];
+        static const char letter[] = "vcegf";
+        SpirvResourceList *samplers = &p->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_SAMPLED_IMAGE];
 
-        for (GLuint i = 0; i < samplers->count && n + 64 < sizeof tex; i++)
+        if (samplers->count && n + 8 < sizeof tex)
+            n += snprintf(tex + n, sizeof tex - n, " %c:", letter[stage]);
+
+        for (GLuint i = 0; i < samplers->count && n + 128 < sizeof tex; i++)
         {
             SpirvResource *res = &samplers->list[i];
             GLint unit = mglResourceUnit(res, 0);
@@ -16852,15 +16985,30 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
             Sampler *so = STATE(texture_samplers[unit]);
             bool usable = t && mglTextureSamplingComplete(t, so ? &so->params : NULL);
 
-            // name/format/size, the sampler object on the unit, and "!" for a texture that samples as black
-            n += snprintf(tex + n, sizeof tex - n, " %s@%d=%u/%x/%ux%u/s%u%s", res->name ? res->name : "?", unit,
-                          t ? t->name : 0, t ? t->internalformat : 0, t ? t->width : 0, t ? t->height : 0,
-                          so ? so->name : 0, usable ? "" : "!");
+            const TextureParameter *tp = so ? &so->params : t ? &t->params : NULL;
+
+            // name/format/size, the sampler object on the unit, the wrap modes
+            // and LOD bias it samples with (a compatibility unit's included),
+            // the border colour when an axis clamps to it, "+w" when the slot
+            // needs the texture wrapper, and "!" for a texture that samples as
+            // black
+            n += snprintf(tex + n, sizeof tex - n, " %s@%d=%u/%x/%ux%u/s%u/w%x,%x,%x/b%g", res->name ? res->name : "?",
+                          unit, t ? t->name : 0, t ? t->internalformat : 0, t ? t->width : 0, t ? t->height : 0,
+                          so ? so->name : 0, tp ? tp->wrap_s : 0, tp ? tp->wrap_t : 0, tp ? tp->wrap_r : 0,
+                          tp ? lodBiasFor(ctx, tp, (GLuint)unit) : 0.0f);
+            if (tp && n + 48 < sizeof tex &&
+                (tp->wrap_s == GL_CLAMP_TO_BORDER || tp->wrap_t == GL_CLAMP_TO_BORDER || tp->wrap_r == GL_CLAMP_TO_BORDER))
+                n += snprintf(tex + n, sizeof tex - n, "/c%g,%g,%g,%g", tp->border_color[0], tp->border_color[1],
+                              tp->border_color[2], tp->border_color[3]);
+            if (n + 4 < sizeof tex && texWrapNeeded(ctx, t, so, res->gl_type, (GLuint)unit))
+                n += snprintf(tex + n, sizeof tex - n, "+w");
+            if (n + 2 < sizeof tex && !usable)
+                n += snprintf(tex + n, sizeof tex - n, "!");
         }
     }
 
     mglFrameTrace("draw fbo=%u vp=%.0f,%.0f %.0fx%.0f prog=%u(bound %u) blend=%d %x/%x scissor=%d depth=%d "
-                  "vao=%u arrays=%x colour=%.2f %.2f %.2f %.2f alpha-test=%d ff-tex=%x mask=%d%d%d%d |%s",
+                  "vao=%u arrays=%x colour=%.2f %.2f %.2f %.2f alpha-test=%d ff-tex=%x mask=%d%d%d%d seamless=%d |%s",
                   ctx->state.framebuffer ? ctx->state.framebuffer->name : 0,
                   STATE(viewport[0]).x, STATE(viewport[0]).y, STATE(viewport[0]).w, STATE(viewport[0]).h,
                   p ? p->name : 0, STATE(var.current_program),
@@ -16874,7 +17022,8 @@ __attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ct
                   0u,
 #endif
                   STATE(var.color_writemask[0][0]), STATE(var.color_writemask[0][1]),
-                  STATE(var.color_writemask[0][2]), STATE(var.color_writemask[0][3]), tex);
+                  STATE(var.color_writemask[0][2]), STATE(var.color_writemask[0][3]),
+                  ctx->state.caps.texture_cube_map_seamless, tex);
 }
 
 // The attachments of the pass just opened, which every pipeline drawn in it

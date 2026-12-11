@@ -2030,7 +2030,7 @@ static bool mslCacheKey(GLMContext ctx, Program *ptr, int stage, Spirv *sp, cons
     {
         static const char *const fenced[MGL_FN_MACRO_COUNT] = MGL_FN_MACRO_NAMES;
 
-        mglHashStr(&h, "fences 3");
+        mglHashStr(&h, "fences 4");
         for (int i = 0; i < MGL_FN_MACRO_COUNT; i++)
             mglHashStr(&h, fenced[i]);
     }
@@ -2274,6 +2274,285 @@ static char *fencePageChecks(const char *head, const char *msl)
     memcpy(w, close, sizeof close - 1);                 w += sizeof close - 1;
     strcpy(w, end);
     return out;
+}
+
+// The texture-parameter wrapper SPIRV-Cross puts around sampling (the GL
+// border colour Metal's sampler cannot hold, the texture's LOD bias, a cube
+// map's per-face clamp when seamless filtering is off), fenced so that the
+// function compiles without it unless gl_MGLTexWrap is 1. Each helper that reads
+// the parameters is kept as written under the fence and returns its first
+// argument without it; each read of a bias becomes gl_MGLLodBias(..), 0.0
+// without the fence. Compiled at 0, nothing reads spvTexParams for sampling,
+// so the per-sample size, level-count and LOD queries the helpers take as
+// arguments are dropped, and so is the parameter buffer itself unless storage
+// images read it (a multisampled image's sample count, the page map). The
+// renderer compiles the wrapped form only for a draw that needs it
+// (texWrapScan). Anything that does not read exactly as expected leaves the
+// MSL unfenced: always wrapped, correct, without the saving.
+// Returns msl, fenced, in memory the caller frees.
+static const struct { const char *name, *sig, *plain; } texWrapHelpers[] = {
+    { " spvTexBorder(",
+      "template<typename T> inline vec<T, 4> spvTexBorder(vec<T, 4> v, constant spvTexParam& p, float3 c) {",
+      "template<typename T> inline vec<T, 4> spvTexBorder(vec<T, 4> v, constant spvTexParam&, float3) { return v; }" },
+    { " spvTexBorderF(",
+      "template<typename T> inline vec<T, 4> spvTexBorderF(vec<T, 4> v, constant spvTexParam& p, float3 c, "
+      "float3 sz, float lod, float levels) {",
+      "template<typename T> inline vec<T, 4> spvTexBorderF(vec<T, 4> v, constant spvTexParam&, float3, float3, "
+      "float, float) { return v; }" },
+    { " spvGatherBorder(",
+      "template<typename T, typename Tex> inline vec<T, 4> spvGatherBorder(vec<T, 4> v, constant spvTexParam& p, "
+      "Tex t, float2 c, int2 o0, int2 o1, int2 o2, int2 o3, uint comp, bool each) {",
+      "template<typename T, typename Tex> inline vec<T, 4> spvGatherBorder(vec<T, 4> v, constant spvTexParam&, "
+      "Tex, float2, int2, int2, int2, int2, uint, bool) { return v; }" },
+    { " spvCubeClamp(",
+      "template<typename T> inline float3 spvCubeClamp(float3 d, constant spvTexParam& p, T t, float lod) {",
+      "template<typename T> inline float3 spvCubeClamp(float3 d, constant spvTexParam&, T, float) { return d; }" },
+};
+
+// The names SPIRV-Cross declares as parameter records, outside the helpers:
+// the entry point's "constant spvTexParam* spvTexParams", a function's
+// "constant spvTexParam& <name>TexP" (or "*" for an array), and the constant
+// spvTexParamNone. Only an expression rooted at one of these is a record; an
+// application's own member named lodBias, through whatever name, is not.
+typedef struct { const char *name[64]; size_t len[64]; int count; } TexParamNames;
+
+static bool texParamNamesAdd(TexParamNames *names, const char *line, size_t ll)
+{
+    static const char *const decl[] = { "constant spvTexParam* ", "constant spvTexParam& ", "constant spvTexParam " };
+
+    for (int d = 0; d < 3; d++)
+    {
+        size_t dl = strlen(decl[d]);
+
+        for (const char *at = line; (at = strstr(at, decl[d])) && at + dl <= line + ll; at += dl)
+        {
+            const char *n = at + dl, *e = n;
+
+            while (e < line + ll && (isalnum((unsigned char)*e) || *e == '_'))
+                e++;
+            if (e == n)
+                continue;
+
+            bool known = false;
+
+            for (int k = 0; k < names->count && !known; k++)
+                known = names->len[k] == (size_t)(e - n) && !memcmp(names->name[k], n, (size_t)(e - n));
+            if (known)
+                continue;
+            if (names->count == 64)
+                return false;
+            names->name[names->count] = n;
+            names->len[names->count++] = (size_t)(e - n);
+        }
+    }
+    return true;
+}
+
+// The start of the expression whose ".lodBias" begins at dot: an identifier
+// followed by any number of [..] and (..), as SPIRV-Cross writes
+// spvTexParams[n], (&spvTexParams[n])[i] and xTexP[i]. *record says whether it
+// is rooted at a name of names, a parameter record. NULL when it is neither a
+// record nor plainly the application's: an expression it cannot read, or one
+// rooted at a name that looks like a record's (spvTexParams, ..TexP) but is
+// not declared as one.
+static const char *texParamExprStart(const TexParamNames *names, const char *text, const char *dot, bool *record)
+{
+    *record = false;
+
+    const char *i = dot;
+
+    while (i > text)
+    {
+        char c = i[-1];
+
+        if (c == ']' || c == ')')
+        {
+            int depth = 0;
+
+            do
+            {
+                i--;
+                if (*i == ']' || *i == ')')
+                    depth++;
+                else if (*i == '[' || *i == '(')
+                    depth--;
+                if (*i == '\n')
+                    return NULL;
+            } while (depth > 0 && i > text);
+            if (depth)
+                return NULL;
+        }
+        else if (isalnum((unsigned char)c) || c == '_')
+            i--;
+        else
+            break;
+    }
+
+    if (i == dot)
+        return NULL;
+
+    // the root: the first identifier, after any "(" and "&" of (&x[n])[i]
+    const char *r = i, *e;
+
+    while (r < dot && (*r == '(' || *r == '&'))
+        r++;
+    for (e = r; e < dot && (isalnum((unsigned char)*e) || *e == '_'); e++)
+        ;
+    if (e == r || isdigit((unsigned char)*r))
+        return NULL;
+    for (int k = 0; k < names->count; k++)
+        if (names->len[k] == (size_t)(e - r) && !memcmp(names->name[k], r, (size_t)(e - r)))
+        {
+            *record = true;
+            return i;
+        }
+
+    // the application's own member, unless its name could be mistaken for a
+    // record's, which leaves the shader as SPIRV-Cross wrote it
+    char root[256];
+    size_t n = (size_t)(e - r);
+
+    if (n >= sizeof root)
+        return NULL;
+    memcpy(root, r, n);
+    root[n] = 0;
+    return strstr(root, "spvTexParam") || strstr(root, "TexP") ? NULL : i;
+}
+
+// which of texWrapHelpers the line defines, or -1: the name before the
+// line's first parenthesis, on a line that starts a template or an inline
+static int texWrapHelperDefined(const char *line, size_t ll)
+{
+    if (strncmp(line, "template<", 9) && strncmp(line, "static inline", 13))
+        return -1;
+
+    const char *paren = memchr(line, '(', ll);
+
+    if (paren == NULL)
+        return -1;
+    for (int h = 0; h < (int)(sizeof texWrapHelpers / sizeof texWrapHelpers[0]); h++)
+    {
+        size_t n = strlen(texWrapHelpers[h].name);
+
+        if ((size_t)(paren + 1 - line) >= n && !memcmp(paren + 1 - n, texWrapHelpers[h].name, n))
+            return h;
+    }
+    return -1;
+}
+
+char *mglFenceTexWrap(const char *msl)
+{
+    static const char pre[] = "#ifndef gl_MGLTexWrap\n#define gl_MGLTexWrap 0\n#endif\n#if gl_MGLTexWrap\n"
+                              "#define gl_MGLLodBias(p) ((p).lodBias)\n#else\n#define gl_MGLLodBias(p) 0.0\n#endif\n";
+    static const char bias[] = ".lodBias";
+    size_t len = strlen(msl), helpers = 0, biases = 0, extra = 0;
+    TexParamNames names = { .count = 0 };
+
+    // the record names, from every line but the helpers' own
+    for (const char *line = msl; *line; )
+    {
+        const char *end = strchr(line, '\n');
+        size_t ll = end ? (size_t)(end - line) : strlen(line);
+
+        if (texWrapHelperDefined(line, ll) < 0 && !texParamNamesAdd(&names, line, ll))
+            goto unfenced;
+        line = end ? end + 1 : line + ll;
+    }
+
+    // first pass: check every helper and every bias read, and size the result
+    for (const char *line = msl; *line; )
+    {
+        const char *end = strchr(line, '\n');
+        size_t ll = end ? (size_t)(end - line) : strlen(line);
+        bool helper = false;
+
+        int h = texWrapHelperDefined(line, ll);
+
+        if (h >= 0)
+        {
+            // the signature exactly, the body on the same line
+            if (strncmp(line, texWrapHelpers[h].sig, strlen(texWrapHelpers[h].sig)))
+                goto unfenced;
+            extra += strlen("#if gl_MGLTexWrap\n\n#else\n\n#endif") + strlen(texWrapHelpers[h].plain);
+            helpers++;
+            helper = true;
+        }
+
+        if (!helper && strncmp(line, "struct spvTexParam ", 19))
+            for (const char *b = line; (b = strstr(b, bias)) && b < line + ll; b += sizeof bias - 1)
+            {
+                if (isalnum((unsigned char)b[sizeof bias - 1]) || b[sizeof bias - 1] == '_')
+                    continue;
+                bool record;
+
+                if (texParamExprStart(&names, msl, b, &record) == NULL)
+                    goto unfenced;
+                if (!record)
+                    continue;
+                extra += strlen("gl_MGLLodBias()") - strlen(bias);
+                biases++;
+            }
+
+        line = end ? end + 1 : line + ll;
+    }
+
+    if (helpers == 0 && biases == 0)
+        goto unfenced;
+
+    char *out = malloc(sizeof pre + len + extra + 1), *w = out;
+
+    if (out == NULL)
+        return NULL;
+    memcpy(w, pre, sizeof pre - 1);
+    w += sizeof pre - 1;
+
+    for (const char *line = msl; *line; )
+    {
+        const char *end = strchr(line, '\n');
+        size_t ll = end ? (size_t)(end - line) : strlen(line);
+        int h = texWrapHelperDefined(line, ll);
+        const char *plain = h >= 0 ? texWrapHelpers[h].plain : NULL;
+
+        if (plain)
+        {
+            w += sprintf(w, "#if gl_MGLTexWrap\n%.*s\n#else\n%s\n#endif", (int)ll, line, plain);
+        }
+        else if (strncmp(line, "struct spvTexParam ", 19))
+        {
+            const char *from = line;
+
+            for (const char *b = line; (b = strstr(b, bias)) && b < line + ll; b += sizeof bias - 1)
+            {
+                if (isalnum((unsigned char)b[sizeof bias - 1]) || b[sizeof bias - 1] == '_')
+                    continue;
+
+                bool record;
+                const char *start = texParamExprStart(&names, msl, b, &record);
+
+                if (!record)
+                    continue;
+
+                memcpy(w, from, (size_t)(start - from));    w += start - from;
+                w += sprintf(w, "gl_MGLLodBias(%.*s)", (int)(b - start), start);
+                from = b + sizeof bias - 1;
+            }
+            memcpy(w, from, (size_t)(line + ll - from));    w += line + ll - from;
+        }
+        else
+        {
+            memcpy(w, line, ll);
+            w += ll;
+        }
+
+        if (end)
+            *w++ = '\n';
+        line = end ? end + 1 : line + ll;
+    }
+    *w = 0;
+    return out;
+
+unfenced:
+    return strdup(msl);
 }
 
 char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp,
@@ -3761,6 +4040,15 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
     static const char pragma[] = "#pragma clang diagnostic ignored \"-Wmtl-shader-return-type\"\n";
 
     str_ret = mglFenceMsl(pragma, result);
+
+    // and the texture-parameter wrapper
+    if (str_ret)
+    {
+        char *fenced = mglFenceTexWrap(str_ret);
+
+        free(str_ret);
+        str_ret = fenced;
+    }
 
     // Frees all memory we allocated so far.
     spvc_context_destroy(context);
@@ -5254,6 +5542,8 @@ static void scanMsl(Spirv *sp)
     // renamed by mglFenceMsl
     if (strstr(m, "#ifndef gl_MGLClipZeroToOne\n"))
         sp->msl_flags |= MGL_MSL_CLIP_ZERO_TO_ONE;
+    if (strstr(m, "#ifndef gl_MGLTexWrap\n"))
+        sp->msl_flags |= MGL_MSL_TEX_WRAP;
 }
 
 // Size and alignment of a SPIR-V type as Metal lays it out, erring large;

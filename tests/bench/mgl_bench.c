@@ -48,11 +48,15 @@ extern void *CppCreateMGLRendererHeadlessSize(void *glm_ctx, int width, int heig
 
 extern const BenchScenario bench_draws_texture_switch;
 extern const BenchScenario bench_draws_same_state;
+extern const BenchScenario bench_draws_texture_switch_long;
+extern const BenchScenario bench_draws_same_state_long;
 extern const BenchScenario bench_draws_uniforms;
 extern const BenchScenario bench_draws_uniform_table;
 extern const BenchScenario bench_draws_image_units;
 extern const BenchScenario bench_draws_geometry;
 extern const BenchScenario bench_draws_geometry_images;
+extern const BenchScenario bench_tex_wrap_rotate_steady;
+extern const BenchScenario bench_tex_wrap_rotate_toggle;
 extern const BenchScenario bench_vao_switch_same_program;
 extern const BenchScenario bench_program_switch_30;
 extern const BenchScenario bench_program_switch_every;
@@ -115,11 +119,15 @@ extern const BenchScenario bench_swap_full_redraw_blit;
 static const BenchScenario *const kScenarios[] = {
     &bench_draws_texture_switch,
     &bench_draws_same_state,
+    &bench_draws_texture_switch_long,
+    &bench_draws_same_state_long,
     &bench_draws_uniforms,
     &bench_draws_uniform_table,
     &bench_draws_image_units,
     &bench_draws_geometry,
     &bench_draws_geometry_images,
+    &bench_tex_wrap_rotate_steady,
+    &bench_tex_wrap_rotate_toggle,
     &bench_vao_switch_same_program,
     &bench_program_switch_30,
     &bench_program_switch_every,

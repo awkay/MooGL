@@ -577,6 +577,7 @@ void MGLset(GLMContext ctx, GLenum param, GLuint value)
         case MGL_TEST_PAGE_CHECKS_OFF: ctx->test_page_checks_off = value != 0; ctx->state.dirty_bits |= DIRTY_IMAGE_UNIT_STATE; break;
         case MGL_TEST_FAIL_COMPLETION_CODE: ctx->test_fail_code = value; break;
         case MGL_TEST_FAIL_FN_VARIANTS: ctx->test_fail_fn_variants = value; break;
+        case MGL_TEST_TEX_WRAP_OFF: ctx->test_tex_wrap_off = value != 0; ctx->state.dirty_bits |= DIRTY_TEX; break;
         case MGL_SWAP_UNDEFINED: ctx->swap_undefined = value != 0; break;
     }
 }

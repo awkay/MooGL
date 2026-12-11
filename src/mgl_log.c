@@ -71,7 +71,7 @@ void mglBuildTimeAdd(int step, unsigned long long start)
 static int trace_every = -1;    // seconds between traced frames, 0 for never
 static bool tracing;
 static time_t trace_next;
-static char trace_last[1024];
+static char trace_last[2048];
 static unsigned trace_repeat, trace_frame;
 
 static void traceRepeats(void)
@@ -98,7 +98,7 @@ bool mglFrameTraceOn(void)
 
 void mglFrameTrace(const char *fmt, ...)
 {
-    char line[1024];
+    char line[2048];
     va_list ap;
 
     va_start(ap, fmt);

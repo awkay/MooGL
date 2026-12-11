@@ -23,6 +23,8 @@ include/mgl.h
 *.spv
 *.msl
 *.metal
+# the tiny-draw probe's shaders are its data (README there)
+!tools/perf/tiny-draw-probe/*.metal
 *.air
 *.metallib
 *.qpa

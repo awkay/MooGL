@@ -732,6 +732,11 @@ static void cShadeModel(GLMContext ctx, GLenum mode)
 
 // --- texture environment and coordinate generation ---------------------------
 
+float mglCompatUnitLodBias(GLMContext ctx, unsigned unit)
+{
+    return C && unit < MGL_COMPAT_UNITS ? C->tex[unit].lod_bias : 0.0f;
+}
+
 static MGLTexEnv *activeEnv(GLMContext ctx)
 {
     return STATE(active_texture) < MGL_COMPAT_UNITS ? &C->tex[STATE(active_texture)] : NULL;
@@ -784,6 +789,9 @@ static void texEnvv(GLMContext ctx, GLenum target, GLenum pname, const GLfloat *
     {
         ERROR_CHECK_RETURN(pname == GL_TEXTURE_LOD_BIAS, GL_INVALID_ENUM);
         e->lod_bias = p[0];
+        // the unit's bias is added to every lookup's, through the texture
+        // parameters the shaders read (texParamFor), so they are sent again
+        ctx->state.dirty_bits |= DIRTY_TEX;
         return;
     }
 
