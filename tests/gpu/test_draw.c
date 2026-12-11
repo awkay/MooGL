@@ -2867,3 +2867,60 @@ GPU_TEST(draw, pipeline_reuse_passes_metal_validation)
               "under validation the child %s %d: %s", WIFSIGNALED(status) ? "died of signal" : "exited",
               WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status), first[0] ? first : "(no message)");
 }
+
+// GL 4.6 7.3: with no current program and no pipeline object, the results of
+// a draw are undefined, but not an error. MGL drew with the last program's
+// Metal pipeline and the buffers mapped for it, which include the program's
+// own uniform storage: a program deleted and then unbound was freed, and the
+// next draw with no program bound its freed buffers (a fault under Guard
+// Malloc). Such a draw now draws nothing.
+GPU_TEST(draw, a_draw_with_no_program_after_the_last_was_deleted_draws_nothing)
+{
+    static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };
+    static const char *FS_UNIFORM =
+        "#version 460 core\n"
+        "uniform vec4 colour = vec4(1, 0, 0, 1);\n"
+        "layout(location = 0) out vec4 frag;\n"
+        "void main() { frag = colour; }\n";
+    char log[2048] = { 0 };
+    MGLTestTarget t;
+    GLuint vbo, vao, p;
+    unsigned char *px, c[4];
+
+    if (!mgl_run_in_child("draw.a_draw_with_no_program_after_the_last_was_deleted_draws_nothing", guard))
+        return;
+
+    p = mgl_build_program(VS_PASSTHRU, FS_UNIFORM, log, sizeof log);
+    CHECK_MSG(p != 0, "link failed: %s", log);
+    if (!p)
+        return;
+
+    mgl_target_create(&t, W, H, GL_RGBA8, 0);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glViewport(0, 0, W, H);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glDeleteProgram(p);
+    glUseProgram(0);
+    glFlush();
+
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    px = mgl_read_rgba8(&t);
+    CHECK(px != NULL);
+    if (px)
+    {
+        mgl_pixel_at(px, &t, W / 2, H / 2, c);
+        CHECK_MSG(c[0] == 0 && c[1] == 0 && c[2] == 255, "a draw with no program drew %d,%d,%d over the clear",
+                  c[0], c[1], c[2]);
+        free(px);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}

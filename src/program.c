@@ -209,20 +209,23 @@ Program *newProgram(GLMContext ctx, GLuint program)
 // whichever of them lets go last: every change to a program's refcount or
 // pipeline_refs, and the free when the last reference goes, is made under it.
 // A context on its own has no lock to take.
-static void programsLock(GLMContext ctx)
+// The lock is read once per call and the caller unlocks the one it took: a
+// second context joining the group in between sets it, and a call that began
+// alone must not unlock a lock it never held.
+static pthread_mutex_t *programsLock(GLMContext ctx)
 {
     pthread_mutex_t *lock = ctx->state.share ? SHARED(program_table).lock : NULL;
 
     if (lock)
         pthread_mutex_lock(lock);
+
+    return lock;
 }
 
-static void programsUnlock(GLMContext ctx)
+static void programsUnlock(pthread_mutex_t *held)
 {
-    pthread_mutex_t *lock = ctx->state.share ? SHARED(program_table).lock : NULL;
-
-    if (lock)
-        pthread_mutex_unlock(lock);
+    if (held)
+        pthread_mutex_unlock(held);
 }
 
 static void setPipelineStage(GLMContext ctx, ProgramPipeline *pp, int stage, Program *p);
@@ -355,13 +358,48 @@ static void freeStageLink(Program *ptr, int i)
 
 static void freeDeletedProgram(GLMContext ctx, Program *ptr);
 
+// THE RULE for every holder of a Program pointer that moves from one struct
+// to another (glUseProgram, a pipeline's stages and active program, the
+// follow at flush, finish and swap, a relink's own context, teardown): take
+// the new reference BEFORE letting go of the old one. Letting go can free the
+// old struct, and a superseded struct holds its successor, so the new struct
+// can go with it if it is taken second: glUseProgram of a program relinked
+// and deleted in another context freed the struct it then made current.
+// Under the program lock.
+static void moveProgramRef(GLMContext ctx, Program **holder, Program *p)
+{
+    Program *old = *holder;
+
+    if (old == p)
+        return;
+
+    if (p)
+        p->refcount++;
+
+    *holder = p;
+
+    if (old && --old->refcount == 0 && old->delete_status)
+        freeDeletedProgram(ctx, old);
+}
+
 void mglFreeProgram(GLMContext ctx, Program *ptr)
 {
     // a struct a relink replaced lets go of the one that replaced it, which
-    // goes too, with its name, if the program was deleted meanwhile
+    // goes too, with its name, if the program was deleted meanwhile; it
+    // leaves that one's list of the structs it replaced first
     Program *successor = ptr->successor;
 
     ptr->successor = NULL;
+    if (successor)
+    {
+        Program **at = &successor->replaced;
+
+        while (*at && *at != ptr)
+            at = &(*at)->replaced_next;
+        if (*at)
+            *at = ptr->replaced_next;
+        ptr->replaced_next = NULL;
+    }
     if (successor && --successor->refcount == 0 && successor->delete_status)
         freeDeletedProgram(ctx, successor);
 
@@ -548,9 +586,9 @@ static void deleteProgramLocked(GLMContext ctx, GLuint program);
 
 void mglDeleteProgram(GLMContext ctx, GLuint program)
 {
-    programsLock(ctx);
+    pthread_mutex_t *held = programsLock(ctx);
     deleteProgramLocked(ctx, program);
-    programsUnlock(ctx);
+    programsUnlock(held);
 }
 
 static void deleteProgramLocked(GLMContext ctx, GLuint program)
@@ -6418,7 +6456,13 @@ static void freeSyntheticGeometry(Program *pptr)
 typedef void (*MatSetF)(GLMContext, GLuint, GLint, GLsizei, GLboolean, const GLfloat *);
 typedef void (*MatSetD)(GLMContext, GLuint, GLint, GLsizei, GLboolean, const GLdouble *);
 
-// Gives one uniform the value its declaration starts it with.
+// Gives one uniform the value its declaration starts it with. The location is
+// the struct's own (mglUniformLocationOf); the write goes through the
+// glProgramUniform* setters, by pptr->name, for the conversion each type
+// needs (matrix columns, doubles, booleans). The name finds pptr while it
+// links: a twin links under a hidden name of its own and takes the program's
+// only when published (publishRelink), and an in-place link is of the struct
+// the name finds.
 static void setUniformInitializer(GLMContext ctx, Program *pptr, const MglUniformInit *u)
 {
     // [columns - 2][rows - 2]
@@ -6432,7 +6476,7 @@ static void setUniformInitializer(GLMContext ctx, Program *pptr, const MglUnifor
         { mglProgramUniformMatrix3x2dv, mglProgramUniformMatrix3dv,   mglProgramUniformMatrix3x4dv },
         { mglProgramUniformMatrix4x2dv, mglProgramUniformMatrix4x3dv, mglProgramUniformMatrix4dv },
     };
-    GLint loc = mglGetUniformLocation(ctx, pptr->name, u->name);
+    GLint loc = mglUniformLocationOf(pptr, u->name);
     int n = u->rows ? u->cols * u->rows : u->cols;
     GLfloat f[16];
     GLint i[16];
@@ -7323,9 +7367,9 @@ void mglLinkProgram(GLMContext ctx, GLuint program)
 
     if (pptr && ctx->state.share)
     {
-        programsLock(ctx);
+        pthread_mutex_t *held = programsLock(ctx);
         company = ctx->state.share->context_count >= 2;
-        programsUnlock(ctx);
+        programsUnlock(held);
     }
 
     if (!company)
@@ -7536,6 +7580,21 @@ static void publishRelink(GLMContext ctx, Program *p, Program *twin)
     // the program object stays in use while p is (GL 4.6 5.1.3)
     p->successor = twin;
     twin->refcount++;
+
+    // The structs p replaced need only the newest, which carries the name,
+    // not each its own successor: they move their reference to the twin, so
+    // a struct in between goes as soon as no context draws with it. A context
+    // that never flushes or binds again keeps two structs alive however often
+    // another relinks, not one per relink.
+    for (Program *q = p->replaced; q; q = q->replaced_next)
+    {
+        twin->refcount++;
+        q->successor = twin;
+        p->refcount--;
+    }
+    p->replaced_next = p->replaced;
+    p->replaced = NULL;
+    twin->replaced = p;
 
     // this context's own references move to the new executable (rule 1)
     if (ctx->state.program == p)
@@ -8355,9 +8414,9 @@ static void useProgramLocked(GLMContext ctx, GLuint program);
 
 void mglUseProgram(GLMContext ctx, GLuint program)
 {
-    programsLock(ctx);
+    pthread_mutex_t *held = programsLock(ctx);
     useProgramLocked(ctx, program);
-    programsUnlock(ctx);
+    programsUnlock(held);
 }
 
 // The struct behind the name may not be the one current here, though the
@@ -8391,27 +8450,23 @@ static void useProgramLocked(GLMContext ctx, GLuint program)
 
     if (ctx->state.program != pptr)
     {
-        if (ctx->state.program)
-        {
-            ctx->state.program->refcount--;
-            if (ctx->state.program->refcount == 0 && ctx->state.program->delete_status)
-                freeDeletedProgram(ctx, ctx->state.program);
-        }
-
-        ctx->state.program = pptr;
+        // the new reference first (moveProgramRef): the old struct may be the
+        // last holder of this one
+        moveProgramRef(ctx, &ctx->state.program, pptr);
 
         // the queryable GL_CURRENT_PROGRAM lives in a separate variable
         STATE_VAR(current_program) = pptr ? pptr->name : 0;
 
-        if (ctx->state.program)
-        {
-            ctx->state.program->refcount++;
-            // Only mark dirty when binding a valid program
-            // Don't mark dirty when unbinding (pptr=NULL) to preserve existing pipeline
+        // Only mark dirty when binding a valid program; unbinding keeps the
+        // existing pipeline state
+        if (pptr)
             ctx->state.dirty_bits |= DIRTY_PROGRAM;
-        }
-        // When unbinding (pptr=NULL), don't mark dirty - keep existing pipeline state
     }
+
+    // binding at one point re-attaches the program at all of this context's
+    // (GL 4.6 5.3.3 rule 4): a bound pipeline's stages another context
+    // relinked move now too, not at the next flush
+    mglFollowRelinks(ctx);
 }
 
 // Copies a name into a caller's buffer the way the GL name queries do.
@@ -8978,9 +9033,9 @@ void mglBindProgramPipeline(GLMContext ctx, GLuint pipeline)
     STATE(dirty_bits) |= DIRTY_PROGRAM;
 
     // binding it again re-attaches its stages: one another context relinked
-    // takes the new executable (GL 4.6 5.3.2, 5.3.3 rule 4)
-    if (pipelineSuperseded(ptr))
-        followPipelineRelinks(ctx, ptr);
+    // takes the new executable (GL 4.6 5.3.2), and so does this context's
+    // program, rebinding at one point being a rebinding at all (5.3.3 rule 4)
+    mglFollowRelinks(ctx);
 
     // binding a pipeline resets its stages' subroutine choices, as
     // glUseProgram does for a program
@@ -9017,7 +9072,7 @@ static void setPipelineStage(GLMContext ctx, ProgramPipeline *pp, int stage, Pro
     if (old == p)
         return;
 
-    programsLock(ctx);
+    pthread_mutex_t *held = programsLock(ctx);
 
     if (p)
     {
@@ -9032,7 +9087,7 @@ static void setPipelineStage(GLMContext ctx, ProgramPipeline *pp, int stage, Pro
     if (old && --old->refcount == 0 && old->delete_status)
         freeDeletedProgram(ctx, old);
 
-    programsUnlock(ctx);
+    programsUnlock(held);
 }
 
 // glActiveShaderProgram's program is held the same way, so neither a deletion
@@ -9044,7 +9099,7 @@ static void setPipelineActive(GLMContext ctx, ProgramPipeline *pp, Program *p)
     if (old == p)
         return;
 
-    programsLock(ctx);
+    pthread_mutex_t *held = programsLock(ctx);
 
     if (p)
         p->refcount++;
@@ -9054,7 +9109,7 @@ static void setPipelineActive(GLMContext ctx, ProgramPipeline *pp, Program *p)
     if (old && --old->refcount == 0 && old->delete_status)
         freeDeletedProgram(ctx, old);
 
-    programsUnlock(ctx);
+    programsUnlock(held);
 }
 
 // The struct that now carries the GL program object a replaced struct was:
@@ -9092,7 +9147,7 @@ static void followPipelineRelinks(GLMContext ctx, ProgramPipeline *pp)
 {
     bool moved = false;
 
-    programsLock(ctx);
+    pthread_mutex_t *held = programsLock(ctx);
 
     for (int s = 0; s < _MAX_SHADER_TYPES; s++)
     {
@@ -9113,7 +9168,7 @@ static void followPipelineRelinks(GLMContext ctx, ProgramPipeline *pp)
             setPipelineActive(ctx, pp, now);
     }
 
-    programsUnlock(ctx);
+    programsUnlock(held);
 
     if (moved)
     {
@@ -9133,8 +9188,9 @@ static void followPipelineRelinks(GLMContext ctx, ProgramPipeline *pp)
 // executable until it binds again; this bounds how long it keeps the old one
 // for an application that sets its program once and never binds it again
 // while a loader context relinks it. One test per call when nothing was
-// relinked; feedback that is recording keeps its program, as glUseProgram
-// would refuse to change it.
+// relinked. Feedback that is active, paused or not, keeps its program: a
+// paused recording resumes with the executable it began with (GL 4.6 13.3.2
+// lets no relink change it; mglLinkProgram refuses one).
 void mglFollowRelinks(GLMContext ctx)
 {
     Program *p = ctx->state.program;
@@ -9144,27 +9200,28 @@ void mglFollowRelinks(GLMContext ctx)
     if (!programSuperseded(p) && !(pp && pipelineSuperseded(pp)))
         return;
 
-    if (tf && tf->active && !tf->paused)
+    // This also leaves a bound pipeline's stages that the feedback does not
+    // record with on their old executables until the first flush, swap or
+    // bind after End. GL allows that (5.3.3 rule 3), and it costs nothing
+    // while recording.
+    if (tf && tf->active)
         return;
 
     if (programSuperseded(p))
     {
-        programsLock(ctx);
+        pthread_mutex_t *held = programsLock(ctx);
 
         Program *now = liveProgramFor(ctx, p);
 
         if (now)
         {
-            now->refcount++;
-            ctx->state.program = now;
+            moveProgramRef(ctx, &ctx->state.program, now);
+            STATE_VAR(current_program) = now->name;
             ctx->state.dirty_bits |= DIRTY_PROGRAM;
             mglResetSubroutines(ctx, now);
-
-            if (--p->refcount == 0 && p->delete_status)
-                freeDeletedProgram(ctx, p);
         }
 
-        programsUnlock(ctx);
+        programsUnlock(held);
     }
 
     if (pp && pipelineSuperseded(pp))
@@ -9672,7 +9729,9 @@ void mglWriteSubroutineSelectors(GLMContext ctx, Program *to, const SubroutineIn
 
         snprintf(sel, sizeof(sel), "%s%s%d", si->uniform_names[u], MGL_SUBROUTINE_SUFFIX, stage);
 
-        loc = mglGetUniformLocation(ctx, to->name, sel);
+        // through the struct, never by its name, which after a relink in
+        // another context names the struct that replaced it
+        loc = mglUniformLocationOf(to, sel);
 
         if (loc >= 0)
         {

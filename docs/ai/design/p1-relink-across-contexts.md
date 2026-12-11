@@ -65,21 +65,32 @@ Linking even a program nobody uses on a twin is deliberate. A program not curren
 
 All of these are taken at the GL call, never per draw. It goes through the existing `freeDeletedProgram` path when the last of them lets go.
 
-It holds a reference on the struct that replaced it (`successor`). So a program relinked and then deleted elsewhere keeps its name, as 5.1.3 requires, while a context still draws with an old executable. Its name goes when that context lets go.
+It holds a reference on the struct that now carries the name (`successor`). So a program relinked and then deleted elsewhere keeps its name, as 5.1.3 requires, while a context still draws with an old executable. Its name goes when that context lets go.
+
+**Every superseded struct's successor is the newest struct.** Each relink moves the references of the structs the old one had replaced to the new one (`publishRelink`, through `Program.replaced`), so a struct in between goes as soon as no context draws with it. Before, each held only its immediate successor, so a context that never flushed, swapped or bound again kept every executable since its own alive: 300 relinks cost about 39 MB (the review). Now it keeps two, whatever the count (test: `relinks_while_another_context_never_moves_keep_two_executables_alive`, 25.3 MB over 200 relinks before).
+
+**The order of a reference move.** Every holder that moves from one struct to another takes the new reference before letting go of the old one (`moveProgramRef`, stated once in program.c). Letting go can free the old struct, and with it the successor reference it held. glUseProgram did it the other way round. A program relinked and then deleted in another context and bound again by name in a context still holding the old struct was freed and then made current (the review's use-after-free; test `a_program_relinked_and_deleted_elsewhere_can_be_bound_again`, in a child under Guard Malloc, signal 11 before).
+
+**A draw with no program draws nothing.** With no current program and no pipeline object, GL leaves a draw's results undefined, but it is not an error (GL 4.6 7.3). The renderer drew it with the last program's Metal pipeline and the buffers mapped for that program, which include the program's own uniform storage. Unbinding does not remap (there is nothing to map for), so after the last program was freed the next draw with none bound freed buffers.
+- With one context this was the application deleting the program and then unbinding it, since before this series (test `a_draw_with_no_program_after_the_last_was_deleted_draws_nothing`, test_draw.c).
+- With two, another context's relink is enough: the old struct goes when this context lets go of it (test `a_draw_with_no_program_after_letting_go_of_one_relinked_elsewhere_draws_nothing`).
+- Both died of signal 11 under Guard Malloc before.
+
+Such a draw now returns before the renderer (`mglNoProgramToDrawWith`, in the per-draw skip every draw entry already calls, and in glDrawTransformFeedback). Render encoders open only for draws, and for clears, which bind nothing from the maps, so the stale entries are never read; the next program bound remaps them. Emptying the maps at unbind instead would leave the cached pipeline drawing with no buffers, and a program bound again in the same pass skips the remap (the renderer's rebind shortcut), so it would draw with empty maps. The compatibility profile's draws put the fixed-function program in place first, and mesh draws already refuse to run without a mesh program.
 
 **A context with an old executable moves to the new one:**
 - at glUseProgram of the name (a same-name call compares structs, not names);
 - at glUseProgramStages;
-- at glBindProgramPipeline of the same pipeline (`followPipelineRelinks`);
+- at any glUseProgram or glBindProgramPipeline, all of its holders at once: its current program and its bound pipeline's stages and active program (`mglFollowRelinks`). Rule 4 makes a re-attachment at one binding point the guarantee for the current context, so binding anything moves everything (test: `binding_a_pipeline_moves_the_current_program_to_a_relink_too`);
 - and, MooGL's choice, at its own glFlush, glFinish or swap (`mglFollowRelinks`, called from `mglFlush`, `mglFinish` and `MGLswapBuffers`).
 
 The last one is so that an application that sets its program once while a loader context hot-reloads it is not kept on the old shader for ever. Rule 3 allows either executable before a rebind.
 
-Not done while transform feedback is recording, which glUseProgram would refuse. A uniform set on the old struct between the relink and the flush is not carried over; a relink resets uniforms anyway.
+Not done while transform feedback is active, paused or not: a paused recording resumes with the executable it began with. Before, a flush while paused moved the context and the resumed recording used the new executable (`1 1 1 | 2 2 2`; test `paused_feedback_keeps_its_program_through_a_flush_after_a_relink_elsewhere`). GL 4.6 13.3.2 makes the relink itself an error, which the next commit raises. A uniform set on the old struct between the relink and the flush is not carried over; a relink resets uniforms anyway.
 
 **Reference counts.** `refcount` and `pipeline_refs` change, and the free at zero happens, under the program table's lock:
 - `programsLock` in `mglUseProgram`, `mglDeleteProgram`, `setPipelineStage`, `setPipelineActive` and `mglFollowRelinks`;
-- the lock exists from the group's second context on, and glUseProgram's lookup already took it;
+- the lock exists from the group's second context on, and glUseProgram's lookup already took it. Each call reads the lock pointer once and unlocks the lock it took, so a call that began while the context was alone does not unlock the lock a joining context set;
 - a lone context takes nothing new.
 
 Before, these were changed unlocked from several threads.
@@ -167,7 +178,7 @@ Every field of `Program` (include/glm_context.h) carries a mark. `shared_context
 | labels (KHR_debug) | keyed by name | follow the name |
 | compatibility built-ins (`mglCompatWriteBuiltins`) | wrote by the program's **name** at draw time | a context drawing an old executable wrote its matrices into the new struct, at the old link's locations, and drew with stale ones; fixed: written through the struct the context draws with (`mglWriteProgramUniformFloats`). Test: `a_context_drawing_an_old_executable_writes_its_matrices_into_it`, failing before the fix. The by-name writes left are to MGL's own fixed-function programs, which are per context and never twinned |
 
-Anything that reaches a program by its name at draw time reaches the struct that replaced it, not the one the context draws with: a draw-time write must go through the struct. An old struct's address is not reused while anything keys on it as a live object, because it is not freed while any reference remains. Caches keyed by pointer are also keyed by `link_serial` or retain what they key on. This is why the coverage lane's retain of the plain function (`Spirv.mtl_coverage` tagged by `plain`) and its compare-and-swap become unnecessary for relinks (see below).
+Anything that reaches a program by its name at draw time reaches the struct that replaced it, not the one the context draws with: a draw-time write must go through the struct. The review found one more: the subroutine selectors (`mglWriteSubroutineSelectors`, from glUniformSubroutinesuiv, glUseProgram, the pipeline binds and the follow) looked their location up by name, so a context drawing an old executable had its choice dropped, or written at the new link's location (test `a_subroutine_choice_on_an_old_executable_reaches_it`). They, and the link-time uniform initializers, now look up through the struct (`mglUniformLocationOf`). `no_internal_call_finds_a_program_by_a_structs_name` reads the sources and fails on any internal call of a by-name uniform or resource entry point with a struct's `->name`, outside an allow-list of the driver's own programs (fixed-function, a pipeline's merged program). An old struct's address is not reused while anything keys on it as a live object, because it is not freed while any reference remains. Caches keyed by pointer are also keyed by `link_serial` or retain what they key on. This is why the coverage lane's retain of the plain function (`Spirv.mtl_coverage` tagged by `plain`) and its compare-and-swap become unnecessary for relinks (see below).
 
 ## Also fixed: attaching, detaching or rebinding a block rebuilt the Metal functions
 
@@ -215,6 +226,8 @@ The surveyed tips: `wip/sparse-guards` 6c52153, `wt/gpu-texparams` 949652e, `wt/
 - Its atomic loads and stores stay. Two contexts drawing one struct can still work it out at once.
 - Their function variants hang on the plain `MTLFunction` as associated objects (`MGLFnVariants`, `_fnVariantKey`), owned per context. That needs nothing for relinks now: the plain function lives as long as the struct whose `Spirv` holds it, and that struct lives until the last context drawing with it lets go.
 - In the "Lifetime" paragraph of `functionFor:macros:`, "a relink or deletion releases the Spirv's reference" now happens when the last context lets go of the old struct, not under a drawing context.
+
+Done on rebasing onto main (da0a6ff): `fn_stages` is marked `@link`, the "Lifetime" paragraph of `functionFor:macros:` says when the Spirv now goes, and `a_variant_of_an_old_executable_compiles_after_a_relink_and_delete_elsewhere` compiles an old struct's first variant (the zero-to-one clip depth) after another context relinked and deleted the program, under Guard Malloc. A guard: the drawing context's reference keeps the struct, and nothing lets go of it inside a draw (the debug callback a failed compile reports through may not call GL, GL 4.6 20.2).
 
 **Coverage** keeps its variant in `Spirv.mtl_coverage` (@link, inside `spirv[]`), stored by compare-and-swap and tagged with the plain function (`plain`, CFRetain'd).
 - Two comments are now out of date: "another context of the share group may relink the program while this compiles, which frees the Spirv's strings", and "adoptLink swaps the Program's contents without atomics". A relink in a share group no longer touches the struct a context draws with.

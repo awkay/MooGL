@@ -15,6 +15,7 @@ Buffer *findBuffer(GLMContext ctx, GLuint buffer);
 Program *findProgram(GLMContext ctx, GLuint program);
 bool validate_vao(GLMContext ctx, bool uses_elements);
 bool validate_program(GLMContext ctx, GLenum mode);
+bool mglNoProgramToDrawWith(GLMContext ctx);
 #include "buffers.h"
 #include "programs.h"
 
@@ -307,7 +308,7 @@ static void drawTransformFeedbackCommon(GLMContext ctx, GLenum mode, GLuint id, 
     if (count == 0 || instancecount == 0)
         return;
 
-    if (mglConditionalRenderSkips(ctx))
+    if (mglConditionalRenderSkips(ctx) || mglNoProgramToDrawWith(ctx))
         return;
 
     ctx->state.draw_indexed = GL_FALSE;

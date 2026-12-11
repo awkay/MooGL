@@ -15,6 +15,8 @@
 #include "MGLContext.h"
 #include "mgl_compat.h"
 #include "legacy_gl.h"
+#include <dirent.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +31,18 @@
 #define H 16
 
 extern void *CppCreateMGLRendererHeadless(void *glm_ctx);
+
+// the process's physical footprint, as the memory tests read it
+static size_t footprintBytes(void)
+{
+    task_vm_info_data_t info;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &n) != KERN_SUCCESS)
+        return 0;
+
+    return (size_t)info.phys_footprint;
+}
 
 static GLMContext newContext(GLMContext share)
 {
@@ -3591,6 +3605,676 @@ GPU_TEST(shared_contexts, a_failed_relink_elsewhere_leaves_a_context_drawing_and
     glDeleteShader(fs);
     destroyGLMContext(b);
     MGLsetCurrentContext(a);
+}
+
+// a has the program current; b relinks it, then deletes it; a binds the name
+// again before it flushes. glUseProgram let go of the old struct first, whose
+// last reference held the new one (its successor), and then made the freed
+// struct current (an abort plainly, a fault under Guard Malloc). The new
+// reference is now taken first (moveProgramRef, program.c).
+GPU_TEST(shared_contexts, a_program_relinked_and_deleted_elsewhere_can_be_bound_again)
+{
+    static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };
+    GLMContext a = MGLgetCurrentContext(), b;
+    GLuint vs, fs, prog;
+    RelinkKit ka;
+    unsigned char c[4];
+
+    if (!mgl_run_in_child("shared_contexts.a_program_relinked_and_deleted_elsewhere_can_be_bound_again", guard))
+        return;
+
+    b = newContext(a);
+    CHECK(b != NULL);
+    if (!b)
+        return;
+
+    vs = compiled(GL_VERTEX_SHADER, VS);
+    prog = relinkable(vs, FS_RELINK_RED, &fs, false);
+    CHECK(prog != 0);
+    if (!prog)
+        return;
+
+    relinkKit(&ka);
+    glUseProgram(prog);
+    relinkDraw(&ka, c);
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    CHECK(relinkTo(prog, &fs, FS_RELINK_GREEN));
+    glDeleteProgram(prog);
+    glFinish();
+
+    MGLsetCurrentContext(a);
+    // flagged, and current in a: still a program (GL 4.6 7.3)
+    CHECK(glIsProgram(prog));
+    glUseProgram(prog);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    relinkDraw(&ka, c);
+    CHECK_MSG(isColour(c, 0, 255, 0), "a drew %d,%d,%d after binding the relinked program, want green", c[0], c[1], c[2]);
+    glUseProgram(0);
+    CHECK(!glIsProgram(prog));
+
+    relinkKitFree(&ka);
+    glFinish();
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// GL 4.6 5.3.3 rule 1: the context that relinks draws with the new
+// executable at once, while another context still has the old one current.
+GPU_TEST(shared_contexts, the_relinking_context_draws_with_the_new_executable_at_once)
+{
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    GLuint vs, fs, prog;
+    RelinkKit ka, kb;
+    unsigned char c[4];
+
+    CHECK(b != NULL);
+    if (!b)
+        return;
+
+    vs = compiled(GL_VERTEX_SHADER, VS);
+    prog = relinkable(vs, FS_RELINK_RED, &fs, false);
+    CHECK(prog != 0);
+    if (!prog)
+        return;
+
+    relinkKit(&ka);
+    glUseProgram(prog);
+    relinkDraw(&ka, c);
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    relinkKit(&kb);
+    glUseProgram(prog);
+    relinkDraw(&kb, c);
+    CHECK_MSG(isColour(c, 255, 0, 0), "b drew %d,%d,%d before the relink, want red", c[0], c[1], c[2]);
+    CHECK(relinkTo(prog, &fs, FS_RELINK_GREEN));
+    relinkDraw(&kb, c);
+    CHECK_MSG(isColour(c, 0, 255, 0), "b drew %d,%d,%d right after its own relink, want green", c[0], c[1], c[2]);
+    glUseProgram(0);
+    relinkKitFree(&kb);
+    glFinish();
+
+    MGLsetCurrentContext(a);
+    glUseProgram(0);
+    relinkKitFree(&ka);
+    glFinish();
+    glDeleteProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// a draws with the program; b relinks it; a lets go of it (glUseProgram(0)),
+// which frees the old struct, b's twin having replaced it; a draws with no
+// program. GL leaves that draw's results undefined (7.3), but it bound the
+// buffers mapped for the freed struct with its Metal pipeline (a fault under
+// Guard Malloc). Before the series only the application's own delete could
+// free them; now another context's relink does. It draws nothing now.
+GPU_TEST(shared_contexts, a_draw_with_no_program_after_letting_go_of_one_relinked_elsewhere_draws_nothing)
+{
+    static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };
+    GLMContext a = MGLgetCurrentContext(), b;
+    GLuint vs, fs, prog;
+    RelinkKit ka;
+    unsigned char c[4];
+
+    if (!mgl_run_in_child("shared_contexts.a_draw_with_no_program_after_letting_go_of_one_relinked_elsewhere_draws_nothing",
+                          guard))
+        return;
+
+    b = newContext(a);
+    CHECK(b != NULL);
+    if (!b)
+        return;
+
+    vs = compiled(GL_VERTEX_SHADER, VS);
+    prog = relinkable(vs, FS_RELINK_RED, &fs, false);
+    CHECK(prog != 0);
+    if (!prog)
+        return;
+
+    relinkKit(&ka);
+    glUseProgram(prog);
+    relinkDraw(&ka, c);
+    CHECK_MSG(isColour(c, 255, 0, 0), "a drew %d,%d,%d, want red", c[0], c[1], c[2]);
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    CHECK(relinkTo(prog, &fs, FS_RELINK_GREEN));
+    glFinish();
+
+    MGLsetCurrentContext(a);
+    glUseProgram(0);
+    glFlush();
+    // relinkDraw clears to black first
+    relinkDraw(&ka, c);
+    CHECK_MSG(isColour(c, 0, 0, 0), "a drew %d,%d,%d with no program, want the clear", c[0], c[1], c[2]);
+
+    // and binding the name again draws b's link
+    glUseProgram(prog);
+    relinkDraw(&ka, c);
+    CHECK_MSG(isColour(c, 0, 255, 0), "a drew %d,%d,%d after binding again, want green", c[0], c[1], c[2]);
+    glUseProgram(0);
+    relinkKitFree(&ka);
+    glFinish();
+    glDeleteProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// functionFor:macros: (MGLRenderer.m) compiles a function variant from the
+// MSL and entry point of the Spirv it is given, read without copying. The
+// Spirv is the drawing context's struct's, and a relink and deletion in
+// another context leave that struct whole until this context lets go of it,
+// which only its own thread does, never inside a draw (the debug callback a
+// failed compile reports through may not call GL, 20.2). Here the old
+// struct's first variant (the zero-to-one clip depth) is compiled only after
+// b relinked and deleted the program. A guard: it passed when written; it
+// fails (under Guard Malloc) if a relink or delete elsewhere frees what a
+// context still draws with.
+static const char *VS_OWN_VARIANT =
+    "#version 460 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "void main() { gl_Position = vec4(pos, 0.375, 1.0); }\n";
+
+GPU_TEST(shared_contexts, a_variant_of_an_old_executable_compiles_after_a_relink_and_delete_elsewhere)
+{
+    static const char *const guard[] = { "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL };
+    GLMContext a = MGLgetCurrentContext(), b;
+    GLuint vs, fs, prog, before = 0, after = 0;
+    RelinkKit ka;
+    unsigned char c[4];
+
+    if (!mgl_run_in_child("shared_contexts.a_variant_of_an_old_executable_compiles_after_a_relink_and_delete_elsewhere",
+                          guard))
+        return;
+
+    b = newContext(a);
+    CHECK(b != NULL);
+    if (!b)
+        return;
+
+    vs = compiled(GL_VERTEX_SHADER, VS_OWN_VARIANT);
+    prog = relinkable(vs, FS_RELINK_RED, &fs, false);
+    CHECK(prog != 0);
+    if (!prog)
+        return;
+
+    relinkKit(&ka);
+    glUseProgram(prog);
+    relinkDraw(&ka, c);
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    CHECK(relinkTo(prog, &fs, FS_RELINK_GREEN));
+    glDeleteProgram(prog);
+    glFinish();
+
+    MGLsetCurrentContext(a);
+    MGLget(NULL, MGL_STAT_FN_VARIANT_COMPILES, &before);
+    glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+    relinkDraw(&ka, c);
+    MGLget(NULL, MGL_STAT_FN_VARIANT_COMPILES, &after);
+    CHECK_MSG(after - before >= 1, "%u variant compiles on the old executable, want one at least", after - before);
+    CHECK_MSG(isColour(c, 255, 0, 0), "a drew %d,%d,%d with its old executable's variant, want red", c[0], c[1], c[2]);
+    glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+
+    glUseProgram(0);
+    relinkKitFree(&ka);
+    glFinish();
+    CHECK(!glIsProgram(prog));
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// GL 4.6 7.3: a program that is a pipeline's active program
+// (glActiveShaderProgram) is only flagged when deleted, and goes when it is
+// that no longer; and a context going away lets go of what its pipelines
+// held (mglReleasePipelineStages), so a deletion then is immediate.
+GPU_TEST(shared_contexts, a_pipelines_active_program_and_stages_hold_the_program_until_let_go)
+{
+    GLMContext a = MGLgetCurrentContext(), b;
+    GLuint vs, fs, prog, pp;
+    GLint deleted = 0;
+
+    vs = compiled(GL_VERTEX_SHADER, VS);
+    prog = relinkable(vs, FS_RELINK_RED, &fs, true);
+    CHECK(prog != 0);
+    if (!prog)
+        return;
+
+    glGenProgramPipelines(1, &pp);
+    glActiveShaderProgram(pp, prog);
+    glDeleteProgram(prog);
+    CHECK_MSG(glIsProgram(prog), "the active program of a pipeline went at glDeleteProgram");
+    glGetProgramiv(prog, GL_DELETE_STATUS, &deleted);
+    CHECK(deleted == GL_TRUE);
+    glActiveShaderProgram(pp, 0);
+    CHECK_MSG(!glIsProgram(prog), "the deleted program outlived being the pipeline's active program");
+    glDeleteProgramPipelines(1, &pp);
+    glDeleteShader(fs);
+
+    // a pipeline in a context that goes away, holding a stage and its active program
+    prog = relinkable(vs, FS_RELINK_RED, &fs, true);
+    CHECK(prog != 0);
+    if (!prog)
+        return;
+    b = newContext(a);
+    CHECK(b != NULL);
+    if (!b)
+        return;
+    MGLsetCurrentContext(b);
+    glGenProgramPipelines(1, &pp);
+    glUseProgramStages(pp, GL_FRAGMENT_SHADER_BIT, prog);
+    glActiveShaderProgram(pp, prog);
+    glFinish();
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+    glDeleteProgram(prog);
+    CHECK_MSG(!glIsProgram(prog), "a program a destroyed context's pipeline held outlived its deletion");
+
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+// a has the program current and never flushes, swaps or binds again while b
+// relinks it again and again. Each struct a relink replaced held the next,
+// so every executable stayed alive until a moved (about 0.13 MB each). Now
+// each needs only the newest (publishRelink), and what a still holds is
+// two structs, whatever the count.
+GPU_TEST(shared_contexts, relinks_while_another_context_never_moves_keep_two_executables_alive)
+{
+    enum { RELINKS = 200 };
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    GLuint vs, fs, prog;
+    RelinkKit ka;
+    unsigned char c[4];
+    double before, after;
+
+    CHECK(b != NULL);
+    if (!b)
+        return;
+
+    vs = compiled(GL_VERTEX_SHADER, VS);
+    prog = relinkable(vs, FS_RELINK_RED, &fs, false);
+    CHECK(prog != 0);
+    if (!prog)
+        return;
+
+    relinkKit(&ka);
+    glUseProgram(prog);
+    relinkDraw(&ka, c);
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    glUseProgram(prog);
+    // warm the allocator and the shader cache with the two sources
+    for (int i = 0; i < 20; i++)
+        relinkTo(prog, &fs, (i & 1) ? FS_RELINK_RED : FS_RELINK_GREEN);
+    glFinish();
+    before = (double)footprintBytes();
+    for (int i = 0; i < RELINKS; i++)
+        relinkTo(prog, &fs, (i & 1) ? FS_RELINK_RED : FS_RELINK_GREEN);
+    glFinish();
+    after = (double)footprintBytes();
+    CHECK_MSG(after - before < 8.0 * 1048576.0,
+              "%d relinks while a held the program grew the footprint by %.1f MB (each executable kept alive?)",
+              RELINKS, (after - before) / 1048576.0);
+    glUseProgram(0);
+    glFinish();
+
+    MGLsetCurrentContext(a);
+    relinkDraw(&ka, c);
+    CHECK_MSG(isColour(c, 255, 0, 0) || isColour(c, 0, 255, 0), "a drew %d,%d,%d", c[0], c[1], c[2]);
+    glUseProgram(0);
+    relinkKitFree(&ka);
+    glFinish();
+    glDeleteProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// a, drawing the old executable after b relinked the program, chooses a
+// subroutine of its own link. The choice was written by the program's name,
+// which finds b's link: dropped there (no such selector), so a went on drawing
+// its first choice with no error. It is written into the struct a draws
+// with (mglWriteSubroutineSelectors).
+static const char *FS_SUBROUTINE_RED_BLUE =
+    "#version 460 core\n"
+    "subroutine vec4 colourFn();\n"
+    "subroutine uniform colourFn pick;\n"
+    "subroutine(colourFn) vec4 red() { return vec4(1, 0, 0, 1); }\n"
+    "subroutine(colourFn) vec4 blue() { return vec4(0, 0, 1, 1); }\n"
+    "layout(location = 0) out vec4 frag;\n"
+    "void main() { frag = pick(); }\n";
+
+GPU_TEST(shared_contexts, a_subroutine_choice_on_an_old_executable_reaches_it)
+{
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    GLuint vs, fs, prog, red, blue;
+    RelinkKit ka;
+    unsigned char c[4];
+
+    CHECK(b != NULL);
+    if (!b)
+        return;
+
+    vs = compiled(GL_VERTEX_SHADER, VS);
+    prog = relinkable(vs, FS_SUBROUTINE_RED_BLUE, &fs, false);
+    CHECK(prog != 0);
+    if (!prog)
+        return;
+
+    relinkKit(&ka);
+    glUseProgram(prog);
+    red = glGetSubroutineIndex(prog, GL_FRAGMENT_SHADER, "red");
+    blue = glGetSubroutineIndex(prog, GL_FRAGMENT_SHADER, "blue");
+    glUniformSubroutinesuiv(GL_FRAGMENT_SHADER, 1, &red);
+    relinkDraw(&ka, c);
+    CHECK_MSG(isColour(c, 255, 0, 0), "a drew %d,%d,%d with red chosen", c[0], c[1], c[2]);
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    CHECK(relinkTo(prog, &fs, FS_RELINK_GREEN));
+    glFinish();
+
+    MGLsetCurrentContext(a);
+    glUniformSubroutinesuiv(GL_FRAGMENT_SHADER, 1, &blue);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    relinkDraw(&ka, c);
+    // the old executable with a's choice, or the new one (5.3.3 rule 3)
+    CHECK_MSG(isColour(c, 0, 0, 255) || isColour(c, 0, 255, 0),
+              "a drew %d,%d,%d after choosing blue, want blue (its executable) or green (the new one)",
+              c[0], c[1], c[2]);
+
+    glUseProgram(0);
+    relinkKitFree(&ka);
+    glFinish();
+    glDeleteProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// GL 4.6 5.3.3 rule 4: binding at one point re-attaches at all of a
+// context's: a with the program current binds a pipeline (unrelated), and
+// draws with the new executable b's relink made, before any flush.
+GPU_TEST(shared_contexts, binding_a_pipeline_moves_the_current_program_to_a_relink_too)
+{
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    GLuint vs, fs, prog, pp;
+    RelinkKit ka;
+    unsigned char c[4];
+
+    CHECK(b != NULL);
+    if (!b)
+        return;
+
+    vs = compiled(GL_VERTEX_SHADER, VS);
+    prog = relinkable(vs, FS_RELINK_RED, &fs, false);
+    CHECK(prog != 0);
+    if (!prog)
+        return;
+
+    relinkKit(&ka);
+    glGenProgramPipelines(1, &pp);
+    glUseProgram(prog);
+    relinkDraw(&ka, c);
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    CHECK(relinkTo(prog, &fs, FS_RELINK_GREEN));
+    glFinish();
+
+    MGLsetCurrentContext(a);
+    relinkDraw(&ka, c);
+    CHECK_MSG(isColour(c, 255, 0, 0), "a drew %d,%d,%d before binding anything, want red (its executable)",
+              c[0], c[1], c[2]);
+    glBindProgramPipeline(pp);
+    relinkDraw(&ka, c);
+    CHECK_MSG(isColour(c, 0, 255, 0), "a drew %d,%d,%d after binding a pipeline, want green", c[0], c[1], c[2]);
+
+    glBindProgramPipeline(0);
+    glDeleteProgramPipelines(1, &pp);
+    glUseProgram(0);
+    relinkKitFree(&ka);
+    glFinish();
+    glDeleteProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// The other way round: a draws through a pipeline whose stages are a
+// separable program b relinks; binding an unrelated program and then none
+// with glUseProgram re-attaches the pipeline's stages too, so a draws with
+// the new executable before any flush.
+GPU_TEST(shared_contexts, binding_a_program_moves_a_bound_pipelines_stages_to_a_relink_too)
+{
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    GLuint vs, fs, fs_other, prog, other, pp;
+    RelinkKit ka;
+    unsigned char c[4];
+
+    CHECK(b != NULL);
+    if (!b)
+        return;
+
+    vs = compiled(GL_VERTEX_SHADER, VS);
+    prog = relinkable(vs, FS_RELINK_RED, &fs, true);
+    other = relinkable(vs, FS_RELINK_RED, &fs_other, false);
+    CHECK(prog != 0 && other != 0);
+    if (!prog || !other)
+        return;
+
+    relinkKit(&ka);
+    glGenProgramPipelines(1, &pp);
+    glUseProgramStages(pp, GL_VERTEX_SHADER_BIT | GL_FRAGMENT_SHADER_BIT, prog);
+    glBindProgramPipeline(pp);
+    relinkDraw(&ka, c);
+    CHECK_MSG(isColour(c, 255, 0, 0), "a drew %d,%d,%d through the pipeline, want red", c[0], c[1], c[2]);
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    CHECK(relinkTo(prog, &fs, FS_RELINK_GREEN));
+    glFinish();
+
+    MGLsetCurrentContext(a);
+    relinkDraw(&ka, c);
+    CHECK_MSG(isColour(c, 255, 0, 0), "a drew %d,%d,%d before binding anything, want red (its executable)",
+              c[0], c[1], c[2]);
+    glUseProgram(other);
+    glUseProgram(0);
+    relinkDraw(&ka, c);
+    CHECK_MSG(isColour(c, 0, 255, 0), "a drew %d,%d,%d through the pipeline after binding a program, want green",
+              c[0], c[1], c[2]);
+
+    glBindProgramPipeline(0);
+    glDeleteProgramPipelines(1, &pp);
+    relinkKitFree(&ka);
+    glFinish();
+    glDeleteProgram(prog);
+    glDeleteProgram(other);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    glDeleteShader(fs_other);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// a records with feedback, pauses, and b relinks the program with a vertex
+// shader that records 2 rather than 1. A flush while paused moved a to the
+// new executable, so the resumed recording was 1 1 1 | 2 2 2. Feedback that
+// is active, paused or not, keeps its program (mglFollowRelinks); the
+// relink itself is GL's error (13.3.2), which the link does not raise yet.
+static const char *VS_RECORDS_ONE =
+    "#version 460 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "out float rec;\n"
+    "void main() { rec = 1.0; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+static const char *VS_RECORDS_TWO =
+    "#version 460 core\n"
+    "layout(location = 0) in vec2 pos;\n"
+    "out float rec;\n"
+    "void main() { rec = 2.0; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+
+GPU_TEST(shared_contexts, paused_feedback_keeps_its_program_through_a_flush_after_a_relink_elsewhere)
+{
+    GLMContext a = MGLgetCurrentContext(), b = newContext(a);
+    const char *rec = "rec";
+    GLuint vs, prog, tbo, vao, vbo;
+    float out[6] = { 0 };
+    GLint ok = 0;
+
+    CHECK(b != NULL);
+    if (!b)
+        return;
+
+    vs = compiled(GL_VERTEX_SHADER, VS_RECORDS_ONE);
+    prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glTransformFeedbackVaryings(prog, 1, &rec, GL_INTERLEAVED_ATTRIBS);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    CHECK(ok);
+    if (!ok)
+        return;
+    vao = mgl_fullscreen_quad(&vbo);
+    glGenBuffers(1, &tbo);
+    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, tbo);
+    glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof out, NULL, GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, tbo);
+    glUseProgram(prog);
+    glEnable(GL_RASTERIZER_DISCARD);
+    glBindVertexArray(vao);
+    glBeginTransformFeedback(GL_TRIANGLES);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glPauseTransformFeedback();
+    glFinish();
+
+    MGLsetCurrentContext(b);
+    glDetachShader(prog, vs);
+    glDeleteShader(vs);
+    vs = compiled(GL_VERTEX_SHADER, VS_RECORDS_TWO);
+    glAttachShader(prog, vs);
+    glLinkProgram(prog);
+    mgl_drain_errors();
+    glFinish();
+
+    MGLsetCurrentContext(a);
+    glFlush();
+    glResumeTransformFeedback();
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glEndTransformFeedback();
+    glDisable(GL_RASTERIZER_DISCARD);
+    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, tbo);
+    glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof out, out);
+    for (int i = 0; i < 6; i++)
+        CHECK_MSG(out[i] == 1.0f, "recorded %g %g %g | %g %g %g, want 1 throughout (the program feedback began with)",
+                  out[0], out[1], out[2], out[3], out[4], out[5]);
+
+    glUseProgram(0);
+    glDeleteBuffers(1, &tbo);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    glDeleteShader(vs);
+    mgl_drain_errors();
+    destroyGLMContext(b);
+    MGLsetCurrentContext(a);
+}
+
+// The class of bug f2b7803 and the subroutine selectors had: MGL calling a
+// GL entry point that finds a program by name, with the name of a struct it
+// holds, which after a relink in another context names the struct that
+// replaced it. Internal code reaches a struct's uniforms and resources
+// through the struct (mglUniformLocationOf, programUniformWrite, ...). The
+// allowed callers pass programs no relink can replace: the driver's own
+// fixed-function and pipeline programs.
+GPU_TEST(shared_contexts, no_internal_call_finds_a_program_by_a_structs_name)
+{
+    static const char *const by_name[] = {
+        "Uniform", "ProgramResource", "BlockBinding", "BlockIndex", "Subroutine", "ProgramInterface",
+    };
+    static const char *const allowed[] = {
+        "compat_ff.c: ff->name",        // the fixed-function programs, the driver's own
+        "pipeline_draw.c: merged->name", // a pipeline's merged program, the driver's own
+    };
+    char dir[1024];
+    const char *me = __FILE__, *cut = strstr(me, "tests/gpu/");
+    DIR *d;
+    struct dirent *e;
+    int files = 0;
+
+    snprintf(dir, sizeof dir, "%.*ssrc", cut ? (int)(cut - me) : 0, me);
+    d = opendir(dir);
+    CHECK_MSG(d != NULL, "cannot read %s (run the suite from the repository)", dir);
+    if (!d)
+        return;
+
+    while ((e = readdir(d)) != NULL)
+    {
+        size_t n = strlen(e->d_name);
+        char path[1200], line[2048];
+        FILE *f;
+        int at = 0;
+
+        if (n < 3 || (strcmp(e->d_name + n - 2, ".c") && strcmp(e->d_name + n - 2, ".m")))
+            continue;
+        snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+        if ((f = fopen(path, "r")) == NULL)
+            continue;
+        files++;
+
+        while (fgets(line, sizeof line, f))
+        {
+            at++;
+            // mglXxx(ctx, something->name, ...
+            for (char *p = strstr(line, "mgl"); p; p = strstr(p + 3, "mgl"))
+            {
+                char fn[128], arg[128], key[300];
+                bool named = false, ok = false;
+
+                if (sscanf(p, "%127[A-Za-z0-9_](ctx, %127[A-Za-z0-9_>.-]", fn, arg) != 2)
+                    continue;
+                n = strlen(arg);
+                if (n < 6 || strcmp(arg + n - 6, "->name"))
+                    continue;
+                for (size_t k = 0; k < sizeof by_name / sizeof by_name[0]; k++)
+                    named = named || strstr(fn, by_name[k]) != NULL;
+                if (!named)
+                    continue;
+                snprintf(key, sizeof key, "%s: %s", e->d_name, arg);
+                for (size_t k = 0; k < sizeof allowed / sizeof allowed[0]; k++)
+                    ok = ok || !strcmp(allowed[k], key);
+                CHECK_MSG(ok, "%s:%d finds a program by a struct's name: %s(ctx, %s, ...)", e->d_name, at, fn, arg);
+            }
+        }
+        fclose(f);
+    }
+    closedir(d);
+    CHECK_MSG(files > 20, "read only %d sources in %s", files, dir);
 }
 
 #ifdef MGL_COMPAT_PROFILE

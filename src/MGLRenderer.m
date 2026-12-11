@@ -16570,7 +16570,10 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
 // a reused address is a new object with no associations. A context that goes
 // away leaves its variants on functions that outlive it, until those go.
 //
-// When that is: a relink or deletion releases the Spirv's reference, but the
+// When that is: the Spirv's reference goes with its program struct, which a
+// relink or deletion in any context leaves whole until the last context
+// drawing with it lets go (p1-relink-across-contexts.md); so sp, its MSL and
+// its entry point, read here without copying, outlive every call. The
 // plain function lives on while the context's library cache holds its library
 // (compileShader: until it passes 512 sources; Metal hands back the same
 // function for the same library) and while a pipeline cache entry or the last

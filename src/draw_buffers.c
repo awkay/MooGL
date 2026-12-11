@@ -506,13 +506,28 @@ GLsizei getTypeSize(GLenum type)
     return 0;
 }
 
-// Metal culls one face or none, so GL_FRONT_AND_BACK skips polygon draws here
+// GL 4.6 7.3: with no current program and no pipeline object, the results of
+// a draw are undefined, but it is not an error. It draws nothing: the Metal
+// pipeline and the buffers the renderer holds are the last program's, which
+// may have been freed since (deleted and unbound, or replaced by another
+// context's relink and let go of). The compatibility profile's draws put the
+// fixed-function program in place before they get here.
+bool mglNoProgramToDrawWith(GLMContext ctx)
+{
+    return ctx->state.program == NULL && ctx->state.program_pipeline == NULL;
+}
+
+// Metal culls one face or none, so GL_FRONT_AND_BACK skips polygon draws here;
+// and a draw with no program draws nothing (mglNoProgramToDrawWith)
 static bool cullsEverything(GLMContext ctx, GLenum mode)
 {
     Program *p = ctx->state.program;
     TransformFeedback *xfb = ctx->state.transform_feedback;
 
-    if (!ctx->state.caps.cull_face || ctx->state.var.cull_face_mode != GL_FRONT_AND_BACK || p == NULL ||
+    if (__builtin_expect(p == NULL, 0))
+        return ctx->state.program_pipeline == NULL;
+
+    if (!ctx->state.caps.cull_face || ctx->state.var.cull_face_mode != GL_FRONT_AND_BACK ||
         mglProgramHasGeometry(p) || p->tess.active || (xfb && xfb->active && !xfb->paused))
         return false;
 

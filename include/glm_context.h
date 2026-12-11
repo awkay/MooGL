@@ -1586,6 +1586,11 @@ typedef struct Program_t {
     // in use while any of its executables is (GL 4.6 5.1.3), so deleting it
     // leaves its name until the last context drawing with an old one lets go
     struct Program_t *successor;  // @struct
+    // the structs whose successor this is, linked by replaced_next: the next
+    // relink moves them all to the struct that replaces this one
+    // (publishRelink), so none waits on another in between
+    struct Program_t *replaced;  // @struct
+    struct Program_t *replaced_next;  // @struct
 } Program;
 
 // the storage buffer binding a wireframe's edge masks are read from, the last
