@@ -194,11 +194,22 @@ int mgl_run_in_child(const char *test, const char *const *env)
     if (fd < 0)
         return 0;
 
-    for (char **e = environ; *e && n < 500; e++)
-        envp[n++] = *e;
-    for (int i = 0; env && env[i] && n < 510; i++)
-        envp[n++] = (char *)env[i];
+    // the caller's variables, then the inherited ones it does not set: getenv
+    // returns the first match, and an inherited value must not win over the
+    // one the test asked for
     envp[n++] = "MGL_IN_CHILD=1";
+    for (int i = 0; env && env[i] && n < 500; i++)
+        envp[n++] = (char *)env[i];
+    for (char **e = environ; *e && n < 510; e++)
+    {
+        size_t name = strcspn(*e, "=");
+        int set = !strncmp(*e, "MGL_IN_CHILD=", 13);
+
+        for (int i = 0; env && env[i] && !set; i++)
+            set = !strncmp(env[i], *e, name) && env[i][name] == '=';
+        if (!set)
+            envp[n++] = *e;
+    }
     envp[n] = NULL;
 
     posix_spawn_file_actions_init(&fa);

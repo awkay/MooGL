@@ -19,6 +19,7 @@
  */
 
 #include <os/lock.h>
+#include <dlfcn.h>
 #include <stdatomic.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -507,10 +508,9 @@ static bool bufferShadowable(Program *p)
     int _handlersInFlight;
 
     // GPU time of the command buffers this renderer committed
-    // (MGL_STAT_GPU_NS, MGL_STAT_GPU_UNION_NS): written by completed handlers
-    // on Metal's thread under _gpuTimeLock; see addGPUTimeOf: and gpuTime:
+    // (MGL_STAT_GPU_UNION_NS): written by completed handlers on Metal's
+    // thread under _gpuTimeLock; see addGPUTimeOf: and gpuTime
     os_unfair_lock _gpuTimeLock;
-    uint64_t _gpuBusyNs;            // sum of GPUEndTime - GPUStartTime
     uint64_t _gpuUnionNs;           // length of the union of those intervals
     CFTimeInterval _gpuUnionEnd;    // latest end in the union so far
     int _gpuTimesOwed;              // committed buffers whose time is not added yet
@@ -574,6 +574,10 @@ static bool bufferShadowable(Program *p)
 
     id<MTLRenderCommandEncoder> _currentRenderEncoder;
     Framebuffer *_encoderFramebuffer;   // which framebuffer _currentRenderEncoder writes to
+    uint32_t _passDraws;                // draws prepared on _currentRenderEncoder, for its label
+    GLuint _passFboName;                // its framebuffer's name, 0 for the window's, taken when it
+                                        // began: the framebuffer may be deleted before it ends
+    long _swapsSeen;                    // this context's swaps, for the MGL_DEBUG_PASSES markers
     // the window colour buffer the last default-framebuffer pass or blit drew
     // into: the size a GL_NONE pass or a depth read takes, and what a
     // single-buffered window shows when it has no FRONT yet
@@ -1329,6 +1333,438 @@ static inline int mglDebugCompute(void)
     static int on = -1;
     if (on < 0) on = getenv("MGL_DEBUG_COMPUTE") ? 1 : 0;
     return on;
+}
+
+// Encoder labels and the per-pass log, for Instruments, GPU captures and the
+// Metal HUD's toplabeledencoders (docs/ai/design/g1-pass-labels.md).
+//   MGL_LABEL_ENCODERS=1  label every encoder; off by default, because it
+//                         cost about 2 us a pass (game_frame +5%)
+//   MGL_DEBUG_PASSES=1    one line per GL render pass to stderr as it ends,
+//                         and "MGL frame N presented ctx P" after each swap; any
+//                         other value is a file to append the lines to
+static inline int mglLabelEncoders(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+    {
+        const char *v = getenv("MGL_LABEL_ENCODERS");
+
+        on = v && v[0] && strcmp(v, "0");
+    }
+    return on;
+}
+
+// Unbounded: about 240 lines a frame for a game like Project Zomboid, and a
+// flush per line; meant for a short run. MGL's own passes (resolves, the
+// present copy, uploads) are not logged.
+static FILE *mglPassLog(void)
+{
+    static dispatch_once_t once;
+    static FILE *log;
+
+    dispatch_once(&once, ^{
+        const char *v = getenv("MGL_DEBUG_PASSES");
+
+        if (v && v[0] && strcmp(v, "0"))
+        {
+            log = strcmp(v, "1") ? fopen(v, "a") : stderr;
+            if (log == NULL)
+                fprintf(stderr, "MGL: MGL_DEBUG_PASSES: cannot open %s\n", v);
+        }
+    });
+    return log;
+}
+
+// MGL_DEBUG_PASSES: a line after each swap, numbered per context and naming
+// it, so one frame's passes are the lines between two of these (with several
+// contexts, each one's passes are interleaved with the others')
+static void mglPassLogFrame(const void *glm_ctx, long frame)
+{
+    FILE *log = mglPassLog();
+
+    if (log)
+    {
+        fprintf(log, "MGL frame %ld presented ctx %p\n", frame, glm_ctx);
+        if (log != stderr)
+            fflush(log);
+    }
+}
+
+static char mglLoadLetter(MTLLoadAction a)
+{
+    switch (a)
+    {
+        case MTLLoadActionLoad: return 'L';
+        case MTLLoadActionClear: return 'C';
+        default: return 'D';
+    }
+}
+
+static char mglStoreLetter(MTLStoreAction a)
+{
+    switch (a)
+    {
+        case MTLStoreActionStore: return 'S';
+        case MTLStoreActionMultisampleResolve: return 'R';
+        case MTLStoreActionStoreAndMultisampleResolve: return 'B';
+        case MTLStoreActionUnknown: return 'U';
+        case MTLStoreActionCustomSampleDepthStore: return 'S';
+        default: return 'D';
+    }
+}
+
+static const char *mglFormatName(MTLPixelFormat f)
+{
+    switch (f)
+    {
+        case MTLPixelFormatR8Unorm: return "R8";
+        case MTLPixelFormatRG8Unorm: return "RG8";
+        case MTLPixelFormatRGBA8Unorm: return "RGBA8";
+        case MTLPixelFormatRGBA8Unorm_sRGB: return "SRGBA8";
+        case MTLPixelFormatBGRA8Unorm: return "BGRA8";
+        case MTLPixelFormatBGRA8Unorm_sRGB: return "SBGRA8";
+        case MTLPixelFormatRGB10A2Unorm: return "RGB10A2";
+        case MTLPixelFormatRG11B10Float: return "R11G11B10F";
+        case MTLPixelFormatR16Float: return "R16F";
+        case MTLPixelFormatRG16Float: return "RG16F";
+        case MTLPixelFormatRGBA16Float: return "RGBA16F";
+        case MTLPixelFormatR16Unorm: return "R16";
+        case MTLPixelFormatRG16Unorm: return "RG16";
+        case MTLPixelFormatRGBA16Unorm: return "RGBA16";
+        case MTLPixelFormatR32Float: return "R32F";
+        case MTLPixelFormatRG32Float: return "RG32F";
+        case MTLPixelFormatRGBA32Float: return "RGBA32F";
+        case MTLPixelFormatR32Uint: return "R32UI";
+        case MTLPixelFormatRGBA8Uint: return "RGBA8UI";
+        case MTLPixelFormatDepth16Unorm: return "D16";
+        case MTLPixelFormatDepth32Float: return "D32F";
+        case MTLPixelFormatDepth32Float_Stencil8: return "D32FS8";
+        case MTLPixelFormatStencil8: return "S8";
+        default: return NULL;
+    }
+}
+
+static inline void mglLabel(id<MTLCommandEncoder> enc, NSString *label)
+{
+    if (enc && mglLabelEncoders())
+        enc.label = label;
+}
+
+// What a blit or compute encoder of MGL's own is for: the name of the method
+// that asked for it, found once per call site through the symbol table
+// (MGLRenderer's methods are local symbols, which dladdr reports) and kept.
+// Callers are the few dozen sites that make such encoders, all on the GL
+// thread of one context or another, so the table is small and locked.
+static NSString *mglEncoderLabel(const void *caller, const char *kind)
+{
+    enum { N = 128 };
+    static const void *where[N];
+    static NSString *names[N];
+    static int count;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    NSString *name = nil;
+    Dl_info info;
+
+    os_unfair_lock_lock(&lock);
+    for (int i = 0; i < count; i++)
+        if (where[i] == caller)
+        {
+            name = names[i];
+            break;
+        }
+    os_unfair_lock_unlock(&lock);
+    if (name)
+        return name;
+
+    if (dladdr(caller, &info) && info.dli_sname)
+        name = [NSString stringWithFormat: @"MGL %s %s", kind, info.dli_sname];
+    else
+        name = [NSString stringWithFormat: @"MGL %s %p", kind, caller];
+
+    os_unfair_lock_lock(&lock);
+    if (count < N)
+    {
+        where[count] = caller;
+        names[count] = name;
+        count++;
+    }
+    os_unfair_lock_unlock(&lock);
+    return name;
+}
+
+// MGL_GPU_TIME_REPORT=<file>: one line appended to <file> when the process
+// exits (atexit, so a normal exit or a return from main; not _exit or a fatal
+// signal), with 64-bit totals for the whole process, for harnesses that run a
+// program unchanged and cannot read the 32-bit MGL_STAT_GPU_UNION_NS without
+// draining the GPU before it wraps.
+//
+// Everything is over one window: from the first counted present (the first
+// present, or the reset below) to the last present, all contexts together.
+//   presents         presents after the one that opened the window
+//   contexts         contexts that presented in it
+//   window_ns        the window's length
+//   gpu_union_ns     the union of the command buffers' GPU intervals, cut to
+//                    the window, so it can never exceed window_ns
+//   gpu_after_window_ns  GPU time after the last present (work drawn after
+//                    it, or still running when it came), left out of the union
+//   command_buffers  buffers whose GPU interval ends after the window opened
+// With one context the line also has frames (= presents), wall_ns (= the
+// window), gpu_ms_per_frame and fps; with several, per-frame figures would mix
+// the contexts' frames, so they are left out.
+// MGL_GPU_TIME_REPORT_AFTER=<seconds> opens the window again at the first
+// present at least that long after the first one, to leave out start-up
+// (shader compiles, loading). Off unless set; nothing is added per draw.
+//
+// The union: intervals arrive in completion order, mostly but not always in
+// start order (several contexts, the present copy), and the last present is
+// not known until the end, so recent intervals are kept as a sorted set of
+// disjoint spans. A span that ended before the latest present, more than
+// half a second before the latest end seen, is folded into settled_ns. When
+// the set is full (1,024 spans since the latest present: a loading phase, or
+// a lot of work after the last present) the oldest is folded early: its part
+// before the latest present into settled_ns, the rest into pending_ns. A
+// folded buffer has completed, so any later present comes after all of it
+// and moves pending_ns into the window; with none, it is after the window.
+// (Only a present whose clock was read before such a buffer ended but which
+// took the lock after the fold splits pending_ns by an estimate.)
+enum { MGL_GPU_REPORT_SPANS = 1024, MGL_GPU_REPORT_CONTEXTS = 16 };
+static struct
+{
+    int on;                     // -1 not read yet, 0 off, 1 on
+    char path[1024];
+    double after;               // MGL_GPU_TIME_REPORT_AFTER, seconds; 0 for none
+    os_unfair_lock lock;
+    int owed;                   // committed buffers whose time is not added yet
+    int reset;                  // the AFTER reset has happened
+    uint64_t presents, buffers;
+    uint64_t first_ns, last_ns; // CLOCK_UPTIME_RAW of the window's first and last presents
+    // GPUStartTime and GPUEndTime are host time in seconds: CLOCK_UPTIME_RAW's clock
+    CFTimeInterval from, upto;  // the window, in that clock
+    CFTimeInterval latest_end;
+    uint64_t settled_ns;        // union of the spans folded so far, all inside the window
+    CFTimeInterval settled_end; // nothing before this is added again
+    uint64_t pending_ns;        // folded early, after the latest present
+    CFTimeInterval pending_end; // the latest end in pending_ns
+    int nspans;
+    CFTimeInterval span_s[MGL_GPU_REPORT_SPANS], span_e[MGL_GPU_REPORT_SPANS];
+    int ncontexts;
+    const void *contexts[MGL_GPU_REPORT_CONTEXTS];
+} gGPUReport = { .on = -1, .lock = OS_UNFAIR_LOCK_INIT };
+
+// the first span, folded: its part before the latest present into the
+// settled union, the part after into pending_ns
+static void mglGPUReportFoldFirst(void)
+{
+    CFTimeInterval s = gGPUReport.span_s[0], e = gGPUReport.span_e[0], u = gGPUReport.upto;
+
+    if (s < u)
+        gGPUReport.settled_ns += (uint64_t) llround(((e < u ? e : u) - s) * 1e9);
+    if (e > u)
+    {
+        gGPUReport.pending_ns += (uint64_t) llround((e - (s > u ? s : u)) * 1e9);
+        if (e > gGPUReport.pending_end)
+            gGPUReport.pending_end = e;
+    }
+    if (e > gGPUReport.settled_end)
+        gGPUReport.settled_end = e;
+    gGPUReport.nspans--;
+    memmove(gGPUReport.span_s, gGPUReport.span_s + 1, gGPUReport.nspans * sizeof gGPUReport.span_s[0]);
+    memmove(gGPUReport.span_e, gGPUReport.span_e + 1, gGPUReport.nspans * sizeof gGPUReport.span_e[0]);
+}
+
+static void mglGPUReportWrite(void)
+{
+    uint64_t give_up = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 2000000000ull;
+    uint64_t presents, buffers, uni, after = 0, window;
+    int contexts;
+    FILE *f;
+
+    // the buffers committed last may not have run their handlers yet
+    while (__atomic_load_n(&gGPUReport.owed, __ATOMIC_ACQUIRE) > 0 &&
+           clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < give_up)
+        usleep(100);
+
+    os_unfair_lock_lock(&gGPUReport.lock);
+    presents = gGPUReport.presents;
+    buffers = gGPUReport.buffers;
+    contexts = gGPUReport.ncontexts;
+    window = gGPUReport.last_ns - gGPUReport.first_ns;
+    uni = gGPUReport.settled_ns;
+    after = gGPUReport.pending_ns;
+    for (int i = 0; i < gGPUReport.nspans; i++)
+    {
+        CFTimeInterval s = gGPUReport.span_s[i], e = gGPUReport.span_e[i], cut = gGPUReport.upto;
+
+        if (s < cut)
+            uni += (uint64_t) llround(((e < cut ? e : cut) - s) * 1e9);
+        if (e > cut)
+            after += (uint64_t) llround((e - (s > cut ? s : cut)) * 1e9);
+    }
+    os_unfair_lock_unlock(&gGPUReport.lock);
+    // the union is inside the window by construction, up to the rounding of
+    // its parts to whole ns; anything more is a fault, and written as it is
+    if (uni > window && uni - window <= 1000)
+        uni = window;
+
+    f = fopen(gGPUReport.path, "a");
+    if (f == NULL)
+    {
+        fprintf(stderr, "MGL: MGL_GPU_TIME_REPORT: cannot open %s\n", gGPUReport.path);
+        return;
+    }
+    fprintf(f, "moogl-gpu-time program=%s pid=%d presents=%llu contexts=%d window_ns=%llu gpu_union_ns=%llu "
+               "gpu_after_window_ns=%llu command_buffers=%llu after_s=%g owed=%d",
+            getprogname(), (int) getpid(), (unsigned long long) presents, contexts,
+            (unsigned long long) window, (unsigned long long) uni, (unsigned long long) after,
+            (unsigned long long) buffers, gGPUReport.after, __atomic_load_n(&gGPUReport.owed, __ATOMIC_ACQUIRE));
+    if (contexts == 1)
+        fprintf(f, " frames=%llu wall_ns=%llu gpu_ms_per_frame=%.4f fps=%.2f gpu_busy=%.3f",
+                (unsigned long long) presents, (unsigned long long) window,
+                presents ? uni * 1e-6 / presents : 0.0, window ? presents * 1e9 / window : 0.0,
+                window ? (double) uni / window : 0.0);
+    fprintf(f, "\n");
+    fclose(f);
+}
+
+static inline bool mglGPUReportOn(void)
+{
+    if (__builtin_expect(gGPUReport.on < 0, 0))
+    {
+        const char *v = getenv("MGL_GPU_TIME_REPORT");
+        const char *a = getenv("MGL_GPU_TIME_REPORT_AFTER");
+
+        os_unfair_lock_lock(&gGPUReport.lock);
+        if (gGPUReport.on < 0)
+        {
+            if (v && *v)
+            {
+                snprintf(gGPUReport.path, sizeof gGPUReport.path, "%s", v);
+                gGPUReport.after = a && *a ? atof(a) : 0.0;
+                atexit(mglGPUReportWrite);
+            }
+            __atomic_store_n(&gGPUReport.on, v && *v ? 1 : 0, __ATOMIC_RELEASE);
+        }
+        os_unfair_lock_unlock(&gGPUReport.lock);
+    }
+    return gGPUReport.on > 0;
+}
+
+// a buffer is about to be committed (n 1), or one counted will never complete (n -1)
+static inline void mglGPUReportOwe(int n)
+{
+    if (mglGPUReportOn())
+        __atomic_add_fetch(&gGPUReport.owed, n, __ATOMIC_RELEASE);
+}
+
+// from a completed handler, with the buffer's GPU interval (zeros if none)
+static void mglGPUReportAdd(CFTimeInterval start, CFTimeInterval end, bool owed)
+{
+    if (!mglGPUReportOn())
+        return;
+    if (start > 0 && end > start)
+    {
+        os_unfair_lock_lock(&gGPUReport.lock);
+        if (gGPUReport.first_ns && end > gGPUReport.from)
+        {
+            CFTimeInterval s = start;
+            int i, j, n = gGPUReport.nspans;
+
+            gGPUReport.buffers++;
+            if (end > gGPUReport.latest_end)
+                gGPUReport.latest_end = end;
+            if (s < gGPUReport.from)
+                s = gGPUReport.from;
+            if (s < gGPUReport.settled_end)
+                s = gGPUReport.settled_end;
+            if (end > s)
+            {
+                // the spans overlapping or touching [s, end] are i..j-1; mostly
+                // the new one comes last, so search from the end
+                for (i = n; i > 0 && gGPUReport.span_e[i - 1] >= s; i--)
+                    ;
+                for (j = i; j < n && gGPUReport.span_s[j] <= end; j++)
+                    ;
+                if (j > i)
+                {
+                    if (gGPUReport.span_s[i] < s)
+                        s = gGPUReport.span_s[i];
+                    if (gGPUReport.span_e[j - 1] > end)
+                        end = gGPUReport.span_e[j - 1];
+                }
+                else if (n == MGL_GPU_REPORT_SPANS)
+                {
+                    // full: settle the oldest (cut to the window as it is now)
+                    mglGPUReportFoldFirst();
+                    i--, n--;
+                    if (i < 0)
+                        i = 0;
+                    j = i;
+                }
+                memmove(gGPUReport.span_s + i + 1, gGPUReport.span_s + j, (n - j) * sizeof gGPUReport.span_s[0]);
+                memmove(gGPUReport.span_e + i + 1, gGPUReport.span_e + j, (n - j) * sizeof gGPUReport.span_e[0]);
+                gGPUReport.span_s[i] = s;
+                gGPUReport.span_e[i] = end;
+                gGPUReport.nspans = n - (j - i) + 1;
+            }
+            // spans wholly before the latest present and well behind the
+            // newest work will not be joined by anything else
+            while (gGPUReport.nspans > 0 && gGPUReport.span_e[0] <= gGPUReport.upto &&
+                   gGPUReport.span_e[0] < gGPUReport.latest_end - 0.5)
+                mglGPUReportFoldFirst();
+        }
+        os_unfair_lock_unlock(&gGPUReport.lock);
+    }
+    if (owed)
+        __atomic_sub_fetch(&gGPUReport.owed, 1, __ATOMIC_RELEASE);
+}
+
+// after each swap of any context
+static void mglGPUReportPresent(const void *ctx)
+{
+    uint64_t now;
+    int seen = 0;
+
+    if (!mglGPUReportOn())
+        return;
+    now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&gGPUReport.lock);
+    if (gGPUReport.first_ns == 0 ||
+        (gGPUReport.after > 0 && !gGPUReport.reset && now - gGPUReport.first_ns >= gGPUReport.after * 1e9))
+    {
+        if (gGPUReport.first_ns)
+            gGPUReport.reset = 1;
+        gGPUReport.from = gGPUReport.upto = gGPUReport.settled_end = gGPUReport.latest_end = now * 1e-9;
+        gGPUReport.first_ns = gGPUReport.last_ns = now;
+        gGPUReport.presents = gGPUReport.buffers = gGPUReport.settled_ns = gGPUReport.pending_ns = 0;
+        gGPUReport.pending_end = 0;
+        gGPUReport.nspans = 0;
+        gGPUReport.ncontexts = 0;
+    }
+    else
+    {
+        CFTimeInterval was = gGPUReport.upto;
+
+        gGPUReport.presents++;
+        gGPUReport.last_ns = now;
+        gGPUReport.upto = now * 1e-9;
+        if (gGPUReport.pending_ns)
+        {
+            // all of it, unless this present's clock was read before the
+            // last of it ended: then at most the time since the last present
+            uint64_t part = gGPUReport.pending_ns;
+
+            if (gGPUReport.upto < gGPUReport.pending_end && part > (uint64_t) llround((gGPUReport.upto - was) * 1e9))
+                part = (uint64_t) llround((gGPUReport.upto - was) * 1e9);
+            gGPUReport.settled_ns += part;
+            gGPUReport.pending_ns -= part;
+        }
+    }
+    for (int i = 0; i < gGPUReport.ncontexts; i++)
+        seen |= gGPUReport.contexts[i] == ctx;
+    if (!seen && gGPUReport.ncontexts < MGL_GPU_REPORT_CONTEXTS)
+        gGPUReport.contexts[gGPUReport.ncontexts++] = ctx;
+    os_unfair_lock_unlock(&gGPUReport.lock);
 }
 
 // assert() aborts the process. A driver that aborts cannot be run against a
@@ -4283,6 +4719,7 @@ static bool levelFitsMetal(id<MTLTexture> texture, const Texture *tex, NSUIntege
                             id<MTLCommandBuffer> emergencyCommandBuffer = [_commandQueue commandBuffer];
                             if (emergencyCommandBuffer) {
                                 id<MTLBlitCommandEncoder> blitEncoder = [emergencyCommandBuffer blitCommandEncoder];
+                                mglLabel(blitEncoder, @"MGL emergency texture fill");
                                 if (blitEncoder) {
                                     [blitEncoder copyFromBuffer:emergencyBuffer
                                                   sourceOffset:0
@@ -4297,8 +4734,7 @@ static bool levelFitsMetal(id<MTLTexture> texture, const Texture *tex, NSUIntege
 
                                     // Commit and wait for the dedicated emergency command buffer
                                     ctx->stats.commits++;
-                                    [self timeOnGPU: emergencyCommandBuffer];
-                                    [emergencyCommandBuffer commit];
+                                    [self commitTimed: emergencyCommandBuffer];
                                     _lastCommitted = emergencyCommandBuffer;
                                     if (emergencyCommandBuffer.status < MTLCommandBufferStatusCompleted)
                                         ctx->stats.gpu_waits++;
@@ -5335,6 +5771,7 @@ static bool textureReadyForCast(id<MTLTexture> t, MTLPixelFormat atomic)
 
     id<MTLCommandBuffer> cmd = [_commandQueue commandBuffer];
     id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    mglLabel(blit, @"MGL texture remake");
 
     if (!integer_storage)
         [blit copyFromTexture: old toTexture: remade];
@@ -5365,8 +5802,7 @@ static bool textureReadyForCast(id<MTLTexture> t, MTLPixelFormat atomic)
 
     [blit endEncoding];
     ctx->stats.commits++;
-    [self timeOnGPU: cmd];
-    [cmd commit];
+    [self commitTimed: cmd];
     _lastCommitted = cmd;
     if (cmd.status < MTLCommandBufferStatusCompleted)
         ctx->stats.gpu_waits++;
@@ -6131,6 +6567,7 @@ static bool mtlFormatIsStencil(MTLPixelFormat f)
         id<MTLBuffer> zeros = [_device newBufferWithLength: MAX(band_bytes, row_bytes)
                                                    options: MTLResourceStorageModePrivate];
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        mglLabel(blit, @"MGL zero fill");
 
         [blit fillBuffer: zeros range: NSMakeRange(0, zeros.length) value: 0];
 
@@ -6164,8 +6601,7 @@ static bool mtlFormatIsStencil(MTLPixelFormat f)
         return;
 
     ctx->stats.commits++;
-    [self timeOnGPU: cb];
-    [cb commit];
+    [self commitTimed: cb];
     _lastCommitted = cb;
 }
 
@@ -7278,6 +7714,7 @@ static void splitDepthStencilRow(const uint8_t *in, NSUInteger bpp, bool to_floa
 
     id<MTLCommandBuffer> cmd = [_commandQueue commandBuffer];
     id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    mglLabel(blit, @"MGL upload");
 
     if (cmd == nil || blit == nil)
         return false;
@@ -7293,8 +7730,7 @@ static void splitDepthStencilRow(const uint8_t *in, NSUInteger bpp, bool to_floa
     [blit endEncoding];
 
     ctx->stats.commits++;
-    [self timeOnGPU: cmd];
-    [cmd commit];
+    [self commitTimed: cmd];
     _lastCommitted = cmd;
     if (cmd.status < MTLCommandBufferStatusCompleted)
         ctx->stats.gpu_waits++;
@@ -7501,6 +7937,7 @@ static const char *uploadMSL =
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
 
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor: rp];
+        mglLabel(enc, @"MGL upload draw");
 
         [enc setRenderPipelineState: pipeline];
         [enc setFragmentTexture: sources[z] atIndex: 0];
@@ -7514,8 +7951,6 @@ static const char *uploadMSL =
 // Later work on this queue runs after it, so nothing waits for it here
 - (void) commitUpload: (id<MTLCommandBuffer>) cmd
 {
-    if (cmd)
-        __atomic_add_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELAXED);
     [cmd addCompletedHandler: ^(id<MTLCommandBuffer> done) {
         if (done.error)
             MGL_NSERR(@"MGL Error: texture upload failed: %@", done.error);
@@ -7523,6 +7958,8 @@ static const char *uploadMSL =
     }];
     ctx->stats.commits++;
     [cmd commit];
+    if (cmd)
+        [self oweGPUTime];
     _lastCommitted = cmd;
     noteUpload(_commandQueue, cmd);
 }
@@ -7612,6 +8049,7 @@ static const char *uploadMSL =
     }
 
     id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    mglLabel(blit, @"MGL upload");
     if (blit == nil)
     {
         MGL_NSERR(@"MGL Error: no blit encoder for texture upload");
@@ -9490,6 +9928,7 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
         if (_encoderSamplers.count)
             [_encoderSamplers removeAllObjects];
         _encoderFramebuffer = ctx->state.framebuffer;
+        _passFboName = _encoderFramebuffer ? _encoderFramebuffer->name : 0;
         ctx->stats.render_passes++;
         if (!_currentRenderEncoder) {
             MGL_NSERR(@"MGL ERROR: Failed to create render encoder - invalid render pass descriptor or command buffer");
@@ -9506,7 +9945,8 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
         _currentRenderEncoder = NULL;
         return false;
     }
-    _currentRenderEncoder.label = @"GL Render Encoder";
+    // labelled as it ends (describePassEnding), when its draws are known
+    _passDraws = 0;
     [self forgetRenderStateShadow];
     [self recordPassSignature];
 
@@ -10267,8 +10707,7 @@ static char clearColorKind(MTLPixelFormat f)
 
         [s encodeSignalEvent: _currentEvent value: _pendingSignalValue];
         ctx->stats.commits++;
-        [self timeOnGPU: s];
-        [s commit];
+        [self commitTimed: s];
         _lastCommitted = s;
         _pendingSignalValue = 0;
     }
@@ -10625,8 +11064,7 @@ static int blitIntegerKind(MTLPixelFormat f)
             if (mtl_type == MTLTextureType2DMultisampleArray)
                 pass.renderTargetArrayLength = 1;
             [[cb renderCommandEncoderWithDescriptor: pass] endEncoding];
-            [self timeOnGPU: cb];
-            [cb commit];
+            [self commitTimed: cb];
             _lastCommitted = cb;
         }
         else if (tex && depth)
@@ -10635,6 +11073,7 @@ static int blitIntegerKind(MTLPixelFormat f)
             id<MTLBuffer> zero = [_device newBufferWithLength: 4 options: MTLResourceStorageModeShared];
             id<MTLCommandBuffer> cb = [_commandQueue commandBuffer];
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            mglLabel(blit, @"MGL zero fill");
 
             memset(zero.contents, 0, 4);
             for (NSUInteger f = 0; f < slices; f++)
@@ -10642,8 +11081,7 @@ static int blitIntegerKind(MTLPixelFormat f)
                           sourceSize: MTLSizeMake(1, 1, 1) toTexture: tex destinationSlice: f
                     destinationLevel: 0 destinationOrigin: MTLOriginMake(0, 0, 0)];
             [blit endEncoding];
-            [self timeOnGPU: cb];
-            [cb commit];
+            [self commitTimed: cb];
         }
         else if (tex)
         {
@@ -14572,19 +15010,30 @@ static MTLTextureType sparseTextureType(GLenum target)
     return [self liveCommandBuffer];
 }
 
+// The encoders below are labelled with the method that asked for them
+// (mglEncoderLabel), unless MGL_LABEL_ENCODERS=0.
+- (id<MTLBlitCommandEncoder>) blitEncoderFor: (const void *) caller
+{
+    id<MTLBlitCommandEncoder> enc;
+
+    _invalidFbo = NULL;
+    enc = [[self idleCommandBuffer] blitCommandEncoder];
+    if (enc && mglLabelEncoders())
+        enc.label = mglEncoderLabel(caller, "blit");
+    return enc;
+}
+
 - (id<MTLBlitCommandEncoder>) newBlitEncoder
 {
     [self applyPendingClears];
-    return [self newBlitEncoderLeavingClears];
+    return [self blitEncoderFor: __builtin_return_address(0)];
 }
 
 // For a blit that touches no image a waiting clear is for: it can go ahead of
 // the clear, which still loads with the next pass on its framebuffer
 - (id<MTLBlitCommandEncoder>) newBlitEncoderLeavingClears
 {
-    _invalidFbo = NULL;
-
-    return [[self idleCommandBuffer] blitCommandEncoder];
+    return [self blitEncoderFor: __builtin_return_address(0)];
 }
 
 // A render pass of MGL's own -- a copy, a resolve, a conversion drawn across --
@@ -14592,14 +15041,22 @@ static MTLTextureType sparseTextureType(GLenum target)
 // newBlitEncoderLeavingClears; the caller applies them if the pass needs them.
 - (id<MTLRenderCommandEncoder>) newPassEncoder: (MTLRenderPassDescriptor *) pass
 {
-    return [[self idleCommandBuffer] renderCommandEncoderWithDescriptor: pass];
+    id<MTLRenderCommandEncoder> enc = [[self idleCommandBuffer] renderCommandEncoderWithDescriptor: pass];
+
+    if (enc && mglLabelEncoders())
+        enc.label = mglEncoderLabel(__builtin_return_address(0), "pass");
+    return enc;
 }
 
 // A compute encoder of MGL's own, ended by the caller, unlike the one
 // liveComputeEncoder keeps open for dispatches. Waiting clears stay waiting.
 - (id<MTLComputeCommandEncoder>) newComputeEncoderLeavingClears
 {
-    return [[self idleCommandBuffer] computeCommandEncoder];
+    id<MTLComputeCommandEncoder> enc = [[self idleCommandBuffer] computeCommandEncoder];
+
+    if (enc && mglLabelEncoders())
+        enc.label = mglEncoderLabel(__builtin_return_address(0), "compute");
+    return enc;
 }
 
 static Texture *storageOf(Texture *t)
@@ -15096,7 +15553,10 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
             id<MTLTexture> shadow = s[@"shadow"];
 
             if (blit == nil)
+            {
                 blit = [[self idleCommandBuffer] blitCommandEncoder];
+                mglLabel(blit, @"MGL image shadow copy-back");
+            }
 
             [self copyWholeTexture: shadow to: s[@"base"] blit: blit];
             s[@"pending"] = @NO;
@@ -15114,7 +15574,10 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         }
 
         if (blit == nil)
+        {
             blit = [[self idleCommandBuffer] blitCommandEncoder];
+            mglLabel(blit, @"MGL image shadow copy-back");
+        }
 
         id<MTLTexture> shadow = s[@"shadow"];
 
@@ -15151,6 +15614,8 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
 
     _invalidFbo = NULL;
     _currentComputeEncoder = [[self idleCommandBuffer] computeCommandEncoder];
+    if (_currentComputeEncoder && mglLabelEncoders())
+        _currentComputeEncoder.label = @"GL dispatches";
     _computeWaited = [self waitForBarrier: _currentComputeEncoder render: nil];
 
     if (mglDebugCompute())
@@ -15201,12 +15666,138 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
     texShadowForget(_texShadow);
 }
 
+// The label of the render pass now ending, and its MGL_DEBUG_PASSES line:
+//   fbo77 2560x1600 c[CCCC/SSSS] z[C/S] s[C/S] n301
+// framebuffer ("win" for the window's), size, then per attachment its load
+// (L load, C clear, D don't care) and store (S store, D don't care, R resolve,
+// B store and resolve, U not yet decided) actions as the pass descriptor has
+// them now, colour attachments by index ('-' for none), z depth, s stencil
+// (z~ for MGL's scratch depth), and n the draws in the pass (counted at the
+// end of processGLState, once the draw's encoder is settled: the draw that
+// opens a pass has already started when the pass is made). Built once per
+// pass with snprintf; a label can be set until endEncoding.
+- (void) describePassEnding
+{
+    FILE *log = mglPassLog();
+    bool label = mglLabelEncoders();
+    MTLRenderPassDescriptor *d = _renderPassDescriptor;
+    id<MTLTexture> col[MAX_COLOR_ATTACHMENTS], depth, stencil, any = nil;
+    MTLLoadAction cl[MAX_COLOR_ATTACHMENTS];
+    MTLStoreAction cs[MAX_COLOR_ATTACHMENTS];
+    char buf[256], line[768];
+    int n, last = -1;
+    uint32_t draws = _passDraws;
+    unsigned w = 0, h = 0;
+
+    if (!label && !log)
+    {
+        _currentRenderEncoder.label = @"GL Render Encoder";
+        return;
+    }
+
+    for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+    {
+        MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[i];
+
+        col[i] = a.texture;
+        if (col[i])
+        {
+            cl[i] = a.loadAction;
+            cs[i] = a.storeAction;
+            last = i;
+            if (any == nil)
+            {
+                any = col[i];
+                w = (unsigned) MAX(col[i].width >> a.level, 1u);
+                h = (unsigned) MAX(col[i].height >> a.level, 1u);
+            }
+        }
+    }
+    depth = d.depthAttachment.texture;
+    stencil = d.stencilAttachment.texture;
+    if (any == nil && (depth || stencil))
+    {
+        id<MTLTexture> t = depth ? depth : stencil;
+        NSUInteger lvl = depth ? d.depthAttachment.level : d.stencilAttachment.level;
+
+        w = (unsigned) MAX(t.width >> lvl, 1u);
+        h = (unsigned) MAX(t.height >> lvl, 1u);
+    }
+    if (any == nil && depth == nil && stencil == nil)
+    {
+        w = (unsigned) d.renderTargetWidth;
+        h = (unsigned) d.renderTargetHeight;
+    }
+
+    // nothing here reads a GL object: glDeleteFramebuffers frees a framebuffer
+    // without ending its pass, so the pass can end after it is gone. The
+    // attachments are the descriptor's textures, which it holds.
+    if (_passFboName)
+        n = snprintf(buf, sizeof buf, "fbo%u %ux%u", _passFboName, w, h);
+    else
+        n = snprintf(buf, sizeof buf, "win %ux%u", w, h);
+    if (last >= 0 && n < (int) sizeof buf - 32)
+    {
+        buf[n++] = ' ';
+        buf[n++] = 'c';
+        buf[n++] = '[';
+        for (int i = 0; i <= last; i++)
+            buf[n++] = col[i] ? mglLoadLetter(cl[i]) : '-';
+        buf[n++] = '/';
+        for (int i = 0; i <= last; i++)
+            buf[n++] = col[i] ? mglStoreLetter(cs[i]) : '-';
+        buf[n++] = ']';
+        buf[n] = 0;
+    }
+    if (depth && n < (int) sizeof buf - 16)
+        n += snprintf(buf + n, sizeof buf - n, " z%s[%c/%c]", _encoderScratchDepth ? "~" : "",
+                      mglLoadLetter(d.depthAttachment.loadAction), mglStoreLetter(d.depthAttachment.storeAction));
+    if (stencil && n < (int) sizeof buf - 16)
+        n += snprintf(buf + n, sizeof buf - n, " s[%c/%c]",
+                      mglLoadLetter(d.stencilAttachment.loadAction), mglStoreLetter(d.stencilAttachment.storeAction));
+    if (n < (int) sizeof buf - 16)
+        snprintf(buf + n, sizeof buf - n, " n%u", draws);
+
+    if (label)
+        _currentRenderEncoder.label = [NSString stringWithUTF8String: buf];
+
+    if (log)
+    {
+        int m = snprintf(line, sizeof line, "MGL pass %s |", buf);
+
+        for (int i = 0; i <= last && m < (int) sizeof line - 48; i++)
+            if (col[i])
+            {
+                const char *f = mglFormatName(col[i].pixelFormat);
+
+                m += f ? snprintf(line + m, sizeof line - m, " c%d=%s", i, f)
+                       : snprintf(line + m, sizeof line - m, " c%d=fmt%lu", i, (unsigned long) col[i].pixelFormat);
+                if (col[i].sampleCount > 1)
+                    m += snprintf(line + m, sizeof line - m, "x%lu", (unsigned long) col[i].sampleCount);
+            }
+        if (depth && m < (int) sizeof line - 48)
+        {
+            const char *f = mglFormatName(depth.pixelFormat);
+
+            m += f ? snprintf(line + m, sizeof line - m, " z=%s", f)
+                   : snprintf(line + m, sizeof line - m, " z=fmt%lu", (unsigned long) depth.pixelFormat);
+        }
+        if (stencil && m < (int) sizeof line - 48)
+            m += snprintf(line + m, sizeof line - m, stencil == depth ? " s=same" : " s=%s",
+                          mglFormatName(stencil.pixelFormat) ? mglFormatName(stencil.pixelFormat) : "?");
+        fprintf(log, "%s\n", line);
+        if (log != stderr)
+            fflush(log);
+    }
+}
+
 - (void) endRenderEncoding
 {
     if (_currentRenderEncoder)
     {
         @try {
             MGL_NSDEBUG(@"MGL DEBUG: Ending render encoder");
+            [self describePassEnding];
             [_currentRenderEncoder endEncoding];
             _currentRenderEncoder = NULL;
             [self forgetBufferShadow];
@@ -16242,6 +16833,7 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         Program *p = ctx->state.program;
 
         _seenEncoder = _currentRenderEncoder;
+        _passDraws++;
         _seenVAO = ctx->state.vao;
         _seenProgram = p;
         _seenVS = p ? (__bridge id)p->spirv[_VERTEX_SHADER].mtl_function : nil;
@@ -17181,12 +17773,12 @@ void mtlContextGone(void *obj)
     }
 }
 
-// MGLget's MGL_STAT_GPU_NS and MGL_STAT_GPU_UNION_NS: waits for the time of
-// every buffer committed so far (see gpuTime:union:)
-void mtlGPUTime(void *obj, uint64_t *busy, uint64_t *uni)
+// MGLget's MGL_STAT_GPU_UNION_NS: waits for the time of every buffer
+// committed so far (see gpuTime)
+uint64_t mtlGPUTime(void *obj, bool *waited)
 {
     @autoreleasepool {
-        [(__bridge MGLRenderer *)obj gpuTime: busy union: uni];
+        return [(__bridge MGLRenderer *)obj gpuTimeWaited: waited];
     }
 }
 
@@ -18189,6 +18781,7 @@ static const char *presentMSL =
             rp.colorAttachments[0].storeAction = MTLStoreActionStore;
 
             id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor: rp];
+            mglLabel(enc, @"MGL present copy");
             // an MSL float3 takes 16 bytes; the fourth float is its padding
             float dst[4] = { (float)d.texture.width, (float)d.texture.height, flip ? 1.0f : 0.0f, 0.0f };
 
@@ -18198,7 +18791,6 @@ static const char *presentMSL =
             [enc drawPrimitives: MTLPrimitiveTypeTriangle vertexStart: 0 vertexCount: 3];
             [enc endEncoding];
             [cb presentDrawable: d];
-            __atomic_add_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELAXED);
             [cb addCompletedHandler: ^(id<MTLCommandBuffer> done) {
                 os_unfair_lock_lock(&self->_presentLock);
                 addSpare(pool, t);
@@ -18206,6 +18798,7 @@ static const char *presentMSL =
                 [self addGPUTimeOf: done owed: true];
             }];
             [cb commit];
+            [self oweGPUTime];
         }
     }
 }
@@ -18437,6 +19030,12 @@ void mtlSwapBuffers (GLMContext glm_ctx)
         @autoreleasepool {
             @try {
                 [(__bridge id) glm_ctx->mtl_funcs.mtlObj mtlSwapBuffers: glm_ctx];
+                MGLRenderer *r = (__bridge MGLRenderer *) glm_ctx->mtl_funcs.mtlObj;
+
+                [r captureAroundSwap];
+                mglGPUReportPresent(glm_ctx);
+                if (mglPassLog())
+                    mglPassLogFrame(glm_ctx, [r countSwap]);
             } @catch (NSException *exception) {
                 MGL_NSERR(@"MGL CRITICAL: mtlSwapBuffers - Exception caught: %@", exception);
                 MGL_NSERR(@"MGL CRITICAL: Exception reason: %@", [exception reason]);
@@ -22249,11 +22848,6 @@ static CGSize framebufferSizeFor(GLMContext c, CGSize drawable)
     // PROACTIVE TEXTURE CREATION: Create essential textures to break sync loop
     MGL_NSINFO(@"MGL INFO: PROACTIVE - Creating essential textures to prevent magenta screen");
     [self createProactiveTextures];
-
-    // capture Metal commands in MGL.gputrace
-    // necessitates Info.plist in the cwd, see https://stackoverflow.com/a/64172784
-    //MTLCaptureDescriptor *descriptor = [self setupCaptureToFile: _device];
-    //[self startCapture:descriptor];
 }
 
 // PROACTIVE TEXTURE CREATION: Create essential textures during initialization to break sync loop
@@ -22316,30 +22910,109 @@ static CGSize framebufferSizeFor(GLMContext c, CGSize drawable)
     MGL_NSINFO(@"MGL PROACTIVE: Essential texture creation completed");
 }
 
-- (MTLCaptureDescriptor *)setupCaptureToFile: (id<MTLDevice>)device//(nonnull MTLDevice* )device // (nonnull MTKView *)view
-{
-    MTLCaptureDescriptor *descriptor = [[MTLCaptureDescriptor alloc] init];
-    descriptor.destination = MTLCaptureDestinationGPUTraceDocument;
-    descriptor.outputURL = [NSURL fileURLWithPath:@"MGL.gputrace"];
-    descriptor.captureObject = device; //((MTKView *)view).device;
-    
-    return descriptor;
-}
+// MGL_CAPTURE_FRAME=N writes a GPU capture (.gputrace, for Xcode) of one
+// frame without Xcode attached: it starts as swap N returns and stops as swap
+// N+1 returns, so it holds frame N+1's work and its present. Metal allows a
+// process to capture itself only with MTL_CAPTURE_ENABLED=1 in its
+// environment. The file is MGL_CAPTURE_FILE, or moogl-frame-<N+1>-<pid>.gputrace
+// in the temporary directory; its path is printed to stderr. Swaps are
+// counted for the whole process, all contexts together, and there is one
+// capture per process. Whatever happens is said on stderr: N below 1, a run
+// that ends before swap N, and an exit during the capture (stopped then, so
+// the file holds what was committed until the exit). Destroying a context
+// does not stop it: destroyGLMContext does not free the renderer.
+static long gCaptureTarget = -2, gCaptureSwaps;
+static int gCaptureState;               // 0 not yet, 1 running, 2 over (written or failed)
+static NSString *gCapturePath;
 
-- (void)startCapture:(MTLCaptureDescriptor *) descriptor
+static void mglCaptureAtExit(void)
 {
-    NSError *error = nil;
-    BOOL success = [MTLCaptureManager.sharedCaptureManager startCaptureWithDescriptor:descriptor
-                                                                                error:&error];
-    if (!success) {
-        MGL_NSERR(@" error capturing mtl => %@ ", [error localizedDescription] );
+    if (gCaptureState == 0)
+        fprintf(stderr, "MGL: MGL_CAPTURE_FRAME=%ld: the process ended after %ld swaps; no capture\n",
+                gCaptureTarget, gCaptureSwaps);
+    else if (gCaptureState == 1)
+    {
+        [MTLCaptureManager.sharedCaptureManager stopCapture];
+        fprintf(stderr, "MGL: the process ended during the capture of frame %ld; %s holds what was "
+                        "committed until then\n", gCaptureTarget + 1, gCapturePath.UTF8String);
+        gCaptureState = 2;
     }
 }
 
-// Stop the capture.
-- (void)stopCapture
+- (long) countSwap
 {
-    [MTLCaptureManager.sharedCaptureManager stopCapture];
+    return ++_swapsSeen;
+}
+
+- (void) captureAroundSwap
+{
+    MTLCaptureManager *m;
+    long swap;
+
+    if (gCaptureTarget == -2)
+    {
+        const char *v = getenv("MGL_CAPTURE_FRAME");
+
+        gCaptureTarget = -1;
+        if (v && *v)
+        {
+            char *end;
+            long n = strtol(v, &end, 10);
+
+            if (*end || n < 1)
+                fprintf(stderr, "MGL: MGL_CAPTURE_FRAME=%s: want a swap number of 1 or more; no capture\n", v);
+            else
+            {
+                gCaptureTarget = n;
+                atexit(mglCaptureAtExit);
+            }
+        }
+    }
+    if (gCaptureTarget < 0 || gCaptureState == 2)
+        return;
+
+    swap = ++gCaptureSwaps;
+    m = MTLCaptureManager.sharedCaptureManager;
+    if (swap == gCaptureTarget && gCaptureState == 0)
+    {
+        MTLCaptureDescriptor *d = [[MTLCaptureDescriptor alloc] init];
+        const char *file = getenv("MGL_CAPTURE_FILE");
+        NSString *path = file && *file ? @(file)
+            : [NSTemporaryDirectory() stringByAppendingPathComponent:
+               [NSString stringWithFormat: @"moogl-frame-%ld-%d.gputrace", gCaptureTarget + 1, getpid()]];
+        NSError *err = nil;
+
+        gCaptureState = 2;
+        if (![m supportsDestination: MTLCaptureDestinationGPUTraceDocument])
+        {
+            fprintf(stderr, "MGL: MGL_CAPTURE_FRAME needs MTL_CAPTURE_ENABLED=1 in the environment; no capture\n");
+            return;
+        }
+        if (m.isCapturing)
+        {
+            fprintf(stderr, "MGL: MGL_CAPTURE_FRAME: a capture is already running; no capture\n");
+            return;
+        }
+        d.captureObject = _device;
+        d.destination = MTLCaptureDestinationGPUTraceDocument;
+        d.outputURL = [NSURL fileURLWithPath: path];
+        if ([m startCaptureWithDescriptor: d error: &err])
+        {
+            gCapturePath = path;
+            gCaptureState = 1;
+            fprintf(stderr, "MGL: capturing frame %ld to %s\n", gCaptureTarget + 1, path.UTF8String);
+        }
+        else
+            fprintf(stderr, "MGL: GPU capture did not start: %s\n", err.localizedDescription.UTF8String);
+    }
+    else if (swap == gCaptureTarget + 1 && gCaptureState == 1)
+    {
+        // the frame's last command buffer is committed by now; the capture
+        // takes what was committed while it ran
+        [m stopCapture];
+        gCaptureState = 2;
+        fprintf(stderr, "MGL: wrote %s\n", gCapturePath.UTF8String);
+    }
 }
 
 // CRITICAL FIX: Proper resource cleanup to prevent memory leaks and crashes
@@ -22350,6 +23023,12 @@ static CGSize framebufferSizeFor(GLMContext c, CGSize drawable)
     @try {
         // Stop any ongoing capture
         [MTLCaptureManager.sharedCaptureManager stopCapture];
+        if (gCaptureState == 1)
+        {
+            gCaptureState = 2;
+            fprintf(stderr, "MGL: a context was destroyed during the capture of frame %ld; wrote %s\n",
+                    gCaptureTarget + 1, gCapturePath.UTF8String);
+        }
 
         // Teardown is the last chance to hand the GPU's work back. Dropping an
         // uncommitted buffer here strands its mappings, and the unmap that
@@ -22567,8 +23246,7 @@ static CGSize framebufferSizeFor(GLMContext c, CGSize drawable)
 
                 [self sealCurrentCommandBuffer];
                 ctx->stats.commits++;
-                [self timeOnGPU: _currentCommandBuffer];
-                [_currentCommandBuffer commit];
+                [self commitTimed: _currentCommandBuffer];
             }
 
             _currentCommandBuffer = nil;
@@ -22651,23 +23329,26 @@ static CGSize framebufferSizeFor(GLMContext c, CGSize drawable)
     ctx->work_since_commit = 0;
 }
 
-// GPU time (MGL_STAT_GPU_NS and MGL_STAT_GPU_UNION_NS). Every command buffer
+// GPU time (MGL_STAT_GPU_UNION_NS). Every command buffer
 // this renderer commits is counted: those of commitCommandBufferWithAGXRecovery
 // (the frame's work), and the side buffers of uploads, texture remakes, zero
-// fills, fence signals and the present copy, each of which calls timeOnGPU:
-// (or adds its time from a handler it already has) just before its commit.
+// fills, fence signals and the present copy, each of which commits through
+// commitTimed: (or adds its time from a handler it already has and calls
+// oweGPUTime after its commit).
 //
 // A buffer's time is GPUEndTime - GPUStartTime, which Metal sets before its
-// completed handlers run. Buffers can overlap on the GPU (the next one starts
-// before the last one ends), so the sum can exceed the wall time the GPU was
-// busy; the union of the intervals cannot. The union is kept by extending the
-// latest end seen: exact when buffers complete in the order they started,
-// which holds for one queue; a buffer completing out of that order (another
-// context's queue, the present copy) adds only its part past the latest end.
+// completed handlers run. Buffers overlap on the GPU (the next one's
+// GPUStartTime comes before the last one's end), so a sum of the intervals
+// grows with the number of buffers rather than the work, and is not kept;
+// the union of the intervals is the time the GPU was busy. It is kept by extending the
+// latest end seen: exact when buffers complete in the order they started. A
+// buffer completing out of that order adds only its part past the latest end;
+// that happens even on one queue, when a short side buffer inside a long one
+// completes first (game_frame: 0.05% low).
 //
 // _gpuTimesOwed counts buffers committed whose handler has not added its time
-// yet; it goes up on the committing thread before the commit and down in the
-// handler after the time is added. gpuTime: waits for it to reach zero, which
+// yet; it goes up on the committing thread once the commit has returned (see
+// oweGPUTime) and down in the handler after the time is added. gpuTime waits for it to reach zero, which
 // is what lets glFinish followed by MGLget see every buffer committed before
 // it: glFinish waits until the last buffer has completed, but Metal does not
 // promise that a buffer's completed handlers have run when waitUntilCompleted
@@ -22680,7 +23361,6 @@ static CGSize framebufferSizeFor(GLMContext c, CGSize drawable)
     if (start > 0 && end > start)
     {
         os_unfair_lock_lock(&_gpuTimeLock);
-        _gpuBusyNs += (uint64_t) llround((end - start) * 1e9);
         if (end > _gpuUnionEnd)
         {
             _gpuUnionNs += (uint64_t) llround((end - (start > _gpuUnionEnd ? start : _gpuUnionEnd)) * 1e9);
@@ -22688,32 +23368,49 @@ static CGSize framebufferSizeFor(GLMContext c, CGSize drawable)
         }
         os_unfair_lock_unlock(&_gpuTimeLock);
     }
+    mglGPUReportAdd(start, end, owed);
     if (owed)
         __atomic_sub_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELEASE);
 }
 
-// For a buffer about to be committed that has no completed handler of its own
-- (void) timeOnGPU: (id<MTLCommandBuffer>) cb
+// Commits a buffer that has no completed handler of its own, with one that
+// adds its GPU time
+- (void) commitTimed: (id<MTLCommandBuffer>) cb
 {
     // a side path can reach its commit with no buffer (no queue yet); a
     // message to nil does nothing, so nothing is owed for it
     if (cb == nil)
         return;
-    __atomic_add_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELAXED);
     [cb addCompletedHandler: ^(id<MTLCommandBuffer> done) {
         [self addGPUTimeOf: done owed: true];
     }];
+    [cb commit];
+    [self oweGPUTime];
+}
+
+// A committed buffer's time is owed once its commit has returned: a commit
+// that throws runs no handler, and a count raised before it would make every
+// later read wait two seconds for it. The handler may run first and take the
+// count below zero for a moment. A read on the committing thread cannot see
+// that; one on another thread (the present copy commits off the GL thread)
+// could stop waiting a moment early and miss that buffer's time.
+- (void) oweGPUTime
+{
+    __atomic_add_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELAXED);
+    mglGPUReportOwe(1);
 }
 
 // The totals so far, once every buffer committed before this call has added
 // its time. A buffer still running is waited for; a GPU fault could leave one
 // hanging, so the wait gives up after two seconds, as contextGone's does.
-- (void) gpuTime: (uint64_t *) busy union: (uint64_t *) uni
+- (uint64_t) gpuTimeWaited: (bool *) waited
 {
-    uint64_t give_up = 0;
+    uint64_t give_up = 0, uni;
 
+    *waited = false;
     for (int i = 0; __atomic_load_n(&_gpuTimesOwed, __ATOMIC_ACQUIRE) > 0; i++)
     {
+        *waited = true;
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
         if (give_up == 0)
@@ -22731,9 +23428,9 @@ static CGSize framebufferSizeFor(GLMContext c, CGSize drawable)
     }
 
     os_unfair_lock_lock(&_gpuTimeLock);
-    *busy = _gpuBusyNs;
-    *uni = _gpuUnionNs;
+    uni = _gpuUnionNs;
     os_unfair_lock_unlock(&_gpuTimeLock);
+    return uni;
 }
 
 // Every commit of the current command buffer outside flushCommandBuffer goes
@@ -22785,6 +23482,7 @@ static CGSize framebufferSizeFor(GLMContext c, CGSize drawable)
     // context, and forgets it (ctx = NULL) once that wait is over or given up
     __atomic_add_fetch(&_handlersInFlight, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELAXED);
+    mglGPUReportOwe(1);
     [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
         GLMContext doneCtx = __atomic_load_n(&blockSelf->ctx, __ATOMIC_ACQUIRE);
         bool first = __atomic_exchange_n(&released, 1, __ATOMIC_ACQ_REL) == 0;
@@ -22843,6 +23541,7 @@ static CGSize framebufferSizeFor(GLMContext c, CGSize drawable)
         {
             __atomic_sub_fetch(&_handlersInFlight, 1, __ATOMIC_RELEASE);
             __atomic_sub_fetch(&_gpuTimesOwed, 1, __ATOMIC_RELEASE);
+            mglGPUReportOwe(-1);
         }
 
         // AGX-specific recovery for commit failures

@@ -727,7 +727,11 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
         case MGL_STAT_TEXTURE_REFILLS: *data = ctx->stats.texture_refills; break;
         case MGL_STAT_RESTART_INDICES_SCANNED: *data = ctx->stats.restart_indices_scanned; break;
         case MGL_STAT_GS_INDEX_LISTS: *data = ctx->stats.gs_index_lists; break;
-        case MGL_STAT_GPU_NS:
+        case MGL_STAT_RESERVED_0:
+            // was the summed GPU time, removed; the slot keeps later values in place
+            *data = 0;
+            break;
+
         case MGL_STAT_GPU_UNION_NS:
             // Kept by the renderer, whose completed handlers add each command
             // buffer's time on Metal's thread. The read waits until every
@@ -735,15 +739,16 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
             // MGLget sees all the work sent before the glFinish. Without the
             // glFinish it waits for the committed work to finish on the GPU;
             // work not yet committed is not counted.
+            // A read that had to wait for the GPU counts in MGL_STAT_GPU_WAITS.
             if (ctx->mtl_funcs.mtlObj)
             {
-                uint64_t busy = 0, uni = 0;
+                bool waited = false;
 
-                mtlGPUTime(ctx->mtl_funcs.mtlObj, &busy, &uni);
-                ctx->stats.gpu_ns = (GLuint) busy;
-                ctx->stats.gpu_union_ns = (GLuint) uni;
+                ctx->stats.gpu_union_ns = (GLuint) mtlGPUTime(ctx->mtl_funcs.mtlObj, &waited);
+                if (waited)
+                    ctx->stats.gpu_waits++;
             }
-            *data = param == MGL_STAT_GPU_NS ? ctx->stats.gpu_ns : ctx->stats.gpu_union_ns;
+            *data = ctx->stats.gpu_union_ns;
             break;
         case MGL_STAT_FRAMES_UPSCALED: *data = ctx->stats.frames_upscaled; break;
         case MGL_STAT_UPSCALERS_MADE: *data = ctx->stats.upscalers_made; break;

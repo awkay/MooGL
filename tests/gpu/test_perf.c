@@ -17,9 +17,12 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdio.h>
 
 #define W 32
 #define H 32
+
+extern void *CppCreateMGLRendererHeadless(void *glm_ctx);
 
 static GLuint stat(GLenum which)
 {
@@ -3610,14 +3613,14 @@ static const char *FS_SLOW =
     "    frag = vec4(a, 0.0, 0.0, 1.0);\n"
     "}\n";
 
-// MGL_STAT_GPU_NS and MGL_STAT_GPU_UNION_NS add up the GPU time of every
-// command buffer committed; after glFinish the read sees all of them. They
-// did not exist: MGLget left the value untouched, so the large fill read 0.
+// MGL_STAT_GPU_UNION_NS adds up the GPU time of every command buffer
+// committed, overlaps counted once; after glFinish the read sees all of them.
+// It did not exist: MGLget left the value untouched, so the large fill read 0.
 GPU_TEST(perf, gpu_time_grows_with_the_work_drawn)
 {
     MGLTestTarget t;
     char log[1024];
-    GLuint p, vao, vbo, busy0, uni0, busy, uni, empty_busy;
+    GLuint p, vao, vbo, uni0, uni;
     uint64_t w0, w1;
 
     if (!mgl_target_create(&t, 2048, 2048, GL_RGBA8, 0)) SKIP("no target");
@@ -3640,19 +3643,15 @@ GPU_TEST(perf, gpu_time_grows_with_the_work_drawn)
     // to wait for (a buffer counted as owed that never runs made every read
     // wait two seconds)
     w0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    busy0 = stat(MGL_STAT_GPU_NS);
     uni0 = stat(MGL_STAT_GPU_UNION_NS);
     w1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     CHECK_MSG(w1 - w0 < 200000000ull, "reading GPU time after glFinish took %llu ms",
               (unsigned long long)((w1 - w0) / 1000000));
     glFinish();
-    empty_busy = stat(MGL_STAT_GPU_NS) - busy0;
-    CHECK_EQ_UINT(empty_busy, 0);
     CHECK_EQ_UINT(stat(MGL_STAT_GPU_UNION_NS) - uni0, 0);
 
     // 8 full-target passes of 64 iterations at 2048x2048: 2.1 billion
     // iterations, several milliseconds on an M1; 1 ms is far below it
-    busy0 = stat(MGL_STAT_GPU_NS);
     uni0 = stat(MGL_STAT_GPU_UNION_NS);
     w0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     for (int i = 0; i < 8; i++)
@@ -3662,11 +3661,32 @@ GPU_TEST(perf, gpu_time_grows_with_the_work_drawn)
     }
     glFinish();
     w1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    busy = stat(MGL_STAT_GPU_NS) - busy0;
     uni = stat(MGL_STAT_GPU_UNION_NS) - uni0;
 
     CHECK_MSG(uni >= 1000000, "8 large fills took %u ns of GPU time, want at least 1 ms", uni);
-    CHECK_MSG(uni <= busy, "union %u ns is more than the sum %u ns", uni, busy);
+    // a read with work still running waits for it, and counts as a GPU wait
+    // (it was not counted: a 55 ms wait showed as none)
+    {
+        GLuint waits0 = stat(MGL_STAT_GPU_WAITS);
+
+        for (int i = 0; i < 4; i++)
+        {
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glFlush();
+        }
+        (void) stat(MGL_STAT_GPU_UNION_NS);
+        CHECK_MSG(stat(MGL_STAT_GPU_WAITS) - waits0 >= 1, "reading GPU time with 4 large fills running was no GPU wait");
+        glFinish();
+    }
+
+    // the removed sum's slot stays, reading 0, so the values after it keep
+    // their published numbers (the header checks those at compile time)
+    {
+        GLuint reserved = 12345;
+
+        MGLget(NULL, MGL_STAT_RESERVED_0, &reserved);
+        CHECK_EQ_UINT(reserved, 0);
+    }
     // the GPU ran inside the span from the first draw to glFinish's return
     CHECK_MSG(uni <= w1 - w0, "union %u ns is more than the %llu ns wall span",
               uni, (unsigned long long)(w1 - w0));
@@ -3676,4 +3696,535 @@ GPU_TEST(perf, gpu_time_grows_with_the_work_drawn)
     glDeleteVertexArrays(1, &vao);
     glDeleteBuffers(1, &vbo);
     mgl_target_destroy(&t);
+}
+
+/* ---------- pass labels, the pass log and frame capture ---------- */
+
+// The flags are read once per process, so these run in a child with the
+// environment set. The path is made from the parent's pid, which the child
+// reads back from its environment.
+static const char *const *childEnv(const char *fmt0, const char *fmt1, const char *fmt2)
+{
+    static char a[512], b[512], c[512];
+    static const char *env[4];
+    const char *tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp/";
+    int n = 0;
+
+    snprintf(a, sizeof a, fmt0, tmp, (int)getpid());
+    env[n++] = a;
+    if (fmt1)
+    {
+        snprintf(b, sizeof b, fmt1, tmp, (int)getpid());
+        env[n++] = b;
+    }
+    if (fmt2)
+    {
+        snprintf(c, sizeof c, fmt2, tmp, (int)getpid());
+        env[n++] = c;
+    }
+    env[n] = NULL;
+    return env;
+}
+
+// MGL_DEBUG_PASSES=<file> writes one line per render pass as it ends: the
+// pass's label (framebuffer, size, load/store per attachment, draws) and the
+// attachments' formats. There was no such log; render encoders were all
+// labelled "GL Render Encoder".
+GPU_TEST(perf, the_pass_log_describes_each_pass)
+{
+    MGLTestTarget t;
+    char log[1024], want[128], line[1024];
+    GLuint p, vao, vbo;
+    const char *path;
+    FILE *f;
+    int found = 0, framed = 0;
+
+    if (!mgl_run_in_child("perf.the_pass_log_describes_each_pass",
+                          childEnv("MGL_DEBUG_PASSES=%smgl-passes-%d.txt", NULL, NULL)))
+        return;
+
+    path = getenv("MGL_DEBUG_PASSES");
+    if (!mgl_target_create(&t, 16, 8, GL_RGBA8, 1)) SKIP("no target");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    glViewport(0, 0, 16, 8);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    for (int i = 0; i < 3; i++)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    glFinish();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    MGLswapBuffers(NULL);
+
+    // cleared colour, depth and stencil, all stored, three draws
+    snprintf(want, sizeof want, "MGL pass fbo%u 16x8 c[C/S] z[C/S] s[C/S] n3 |", t.fbo);
+    f = fopen(path, "r");
+    CHECK_MSG(f != NULL, "no pass log at %s", path);
+    while (f && fgets(line, sizeof line, f))
+    {
+        // after the pass, the swap marks the end of the frame
+        if (found && !strncmp(line, "MGL frame 1 presented ctx ", 26))
+            framed = 1;
+        if (strstr(line, want))
+        {
+            found = 1;
+            CHECK_MSG(strstr(line, " c0=RGBA8") != NULL, "no colour format in: %s", line);
+            CHECK_MSG(strstr(line, " z=D32FS8 s=same") != NULL, "no depth-stencil format in: %s", line);
+        }
+    }
+    if (f)
+        fclose(f);
+    CHECK_MSG(found, "no line \"%s\" in %s", want, path);
+    CHECK_MSG(framed, "no \"MGL frame 1 presented ctx ...\" after the pass in %s", path);
+    unlink(path);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+}
+
+// A child's variables override the same ones inherited from the parent: the
+// parent's came first, getenv returned them, and a suite run with
+// MGL_GPU_TIME_REPORT set sent the child's report to the suite's file.
+GPU_TEST(perf, a_child_tests_variables_override_inherited_ones)
+{
+    static const char *const env[] = { "MGL_CHILD_ENV_PROBE=child", NULL };
+    const char *v;
+
+    if (!getenv("MGL_IN_CHILD"))
+        setenv("MGL_CHILD_ENV_PROBE", "parent", 1);
+    if (!mgl_run_in_child("perf.a_child_tests_variables_override_inherited_ones", env))
+    {
+        unsetenv("MGL_CHILD_ENV_PROBE");
+        return;
+    }
+    v = getenv("MGL_CHILD_ENV_PROBE");
+    CHECK_MSG(v && !strcmp(v, "child"), "the child sees MGL_CHILD_ENV_PROBE=%s", v ? v : "(unset)");
+}
+
+// glDeleteFramebuffers frees a framebuffer without ending the pass drawing
+// into it, so the pass ends later; its log line read the freed framebuffer's
+// name (a fault under Guard Malloc, a wrong name without it). Run under
+// Guard Malloc with the log on.
+GPU_TEST(perf, the_pass_log_names_a_framebuffer_deleted_with_its_pass_open)
+{
+    char log[1024], want[64], line[1024];
+    GLuint p, vao, vbo, tex, fbo, others[64];
+    const char *path;
+    FILE *f;
+    int found = 0;
+
+    if (!mgl_run_in_child("perf.the_pass_log_names_a_framebuffer_deleted_with_its_pass_open",
+                          childEnv("MGL_DEBUG_PASSES=%smgl-passes-del-%d.txt",
+                                   "DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib", NULL)))
+        return;
+
+    path = getenv("MGL_DEBUG_PASSES");
+    p = mgl_build_program(VS, FS_GREEN, log, sizeof log);
+    CHECK(p);
+    vao = mgl_fullscreen_quad(&vbo);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 16, 16);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    glViewport(0, 0, 16, 16);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    // the pass is still open; its framebuffer goes, and new ones take the memory
+    glDeleteFramebuffers(1, &fbo);
+    glGenFramebuffers(64, others);
+    for (int i = 0; i < 64; i++)
+        glBindFramebuffer(GL_FRAMEBUFFER, others[i]);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glFinish();
+
+    snprintf(want, sizeof want, "MGL pass fbo%u 16x16 ", fbo);
+    f = fopen(path, "r");
+    CHECK_MSG(f != NULL, "no pass log at %s", path);
+    while (f && fgets(line, sizeof line, f))
+        found |= strstr(line, want) != NULL;
+    if (f)
+        fclose(f);
+    CHECK_MSG(found, "no line \"%s\" in %s", want, path);
+    unlink(path);
+
+    glDeleteFramebuffers(64, others);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(p);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+}
+
+// MGL_CAPTURE_FRAME says on stderr what became of the capture when it was
+// not written normally: it was silent for a bad N, a run that ended before
+// swap N, and an exit during the capture (a truncated file). The child's
+// stderr goes to a file the parent reads after the child has exited.
+static void captureChild(const char *test, const char *frame, int swaps, const char *want)
+{
+    char out[600], line[1024];
+    const char *tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp/";
+    FILE *f;
+    int found = 0;
+
+    // named from the parent's pid, which the child knows only from its
+    // MGL_CAPTURE_FILE
+    if (getenv("MGL_IN_CHILD"))
+        snprintf(out, sizeof out, "%s.stderr", getenv("MGL_CAPTURE_FILE") ? getenv("MGL_CAPTURE_FILE") : "");
+    else
+        snprintf(out, sizeof out, "%smgl-capture-msg-%d.gputrace.stderr", tmp, (int)getpid());
+    if (getenv("MGL_IN_CHILD"))
+    {
+        MGLTestTarget t;
+
+        if (!freopen(out, "w", stderr) || !mgl_target_create(&t, 16, 16, GL_RGBA8, 0))
+            return;
+        for (int i = 0; i < swaps; i++)
+        {
+            mgl_target_bind(&t);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            MGLswapBuffers(NULL);
+        }
+        glFinish();
+        return;     // the exit says the rest
+    }
+    unlink(out);
+    {
+        const char *const *env = childEnv("MGL_CAPTURE_FILE=%smgl-capture-msg-%d.gputrace", "MTL_CAPTURE_ENABLED=1", frame);
+
+        mgl_run_in_child(test, env);
+    }
+    f = fopen(out, "r");
+    while (f && fgets(line, sizeof line, f))
+        found |= strstr(line, want) != NULL;
+    if (f)
+        fclose(f);
+    CHECK_MSG(found, "the child's stderr in %s does not say \"%s\"", out, want);
+    unlink(out);
+    snprintf(line, sizeof line, "rm -rf '%smgl-capture-msg-%d.gputrace'", tmp, (int)getpid());
+    if (system(line) != 0)
+        fprintf(stderr, "could not remove the capture\n");
+}
+
+GPU_TEST(perf, capture_frame_0_says_it_wants_1_or_more)
+{
+    captureChild("perf.capture_frame_0_says_it_wants_1_or_more", "MGL_CAPTURE_FRAME=0", 2,
+                 "want a swap number of 1 or more");
+}
+
+GPU_TEST(perf, capture_frame_never_reached_says_so_at_exit)
+{
+    captureChild("perf.capture_frame_never_reached_says_so_at_exit", "MGL_CAPTURE_FRAME=5", 2,
+                 "the process ended after 2 swaps; no capture");
+}
+
+GPU_TEST(perf, an_exit_during_a_capture_says_so)
+{
+    captureChild("perf.an_exit_during_a_capture_says_so", "MGL_CAPTURE_FRAME=2", 2,
+                 "the process ended during the capture of frame 3");
+}
+
+// MGL_CAPTURE_FRAME=1 writes a .gputrace of the frame between swap 1 and
+// swap 2, given MTL_CAPTURE_ENABLED=1. The capture code was commented out.
+GPU_TEST(perf, capture_frame_writes_a_gpu_trace)
+{
+    MGLTestTarget t;
+    const char *path;
+    char rm[1100];
+
+    if (!mgl_run_in_child("perf.capture_frame_writes_a_gpu_trace",
+                          childEnv("MGL_CAPTURE_FILE=%smgl-capture-%d.gputrace", "MTL_CAPTURE_ENABLED=1",
+                                   "MGL_CAPTURE_FRAME=1")))
+        return;
+
+    path = getenv("MGL_CAPTURE_FILE");
+    if (!mgl_target_create(&t, 16, 16, GL_RGBA8, 0)) SKIP("no target");
+    for (int frame = 0; frame < 3; frame++)
+    {
+        mgl_target_bind(&t);
+        glClearColor(0, frame & 1, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        MGLswapBuffers(NULL);
+    }
+    glFinish();
+
+    CHECK_MSG(access(path, F_OK) == 0, "no capture at %s", path);
+    snprintf(rm, sizeof rm, "rm -rf '%s'", path);
+    if (system(rm) != 0)
+        fprintf(stderr, "could not remove %s\n", path);
+    mgl_target_destroy(&t);
+}
+
+// MGL_GPU_TIME_REPORT=<file> appends one line of 64-bit totals at exit;
+// MGL_GPU_TIME_REPORT_AFTER opens the window again at the first present that
+// long after the first. Everything is over the window from that present to
+// the last one. The first version let the union run past the last present,
+// so a program that drew after its last present reported more GPU time than
+// wall time (IDKEngine: gpu_union_ns 112% of wall_ns).
+static unsigned long long reportField(const char *line, const char *key)
+{
+    const char *p = strstr(line, key);
+
+    return p ? strtoull(p + strlen(key), NULL, 10) : ~0ull;
+}
+
+// the report line in <path> written by the child, or "" if not exactly one
+static void readReport(const char *path, char *line, size_t size)
+{
+    char buf[1024];
+    FILE *f = fopen(path, "r");
+    int found = 0;
+
+    line[0] = 0;
+    while (f && fgets(buf, sizeof buf, f))
+        if (!strncmp(buf, "moogl-gpu-time ", 15))
+        {
+            found++;
+            snprintf(line, size, "%s", buf);
+        }
+    if (f)
+        fclose(f);
+    if (found != 1)
+        line[0] = 0;
+    unlink(path);
+}
+
+GPU_TEST(perf, the_gpu_time_report_is_written_at_exit)
+{
+    char path[600], line[1024], log[1024];
+    const char *tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp/";
+    unsigned long long window, uni, after;
+
+    snprintf(path, sizeof path, "%smgl-gputime-%d.txt", tmp, (int)getpid());
+    if (!getenv("MGL_IN_CHILD"))
+        unlink(path);
+    if (mgl_run_in_child("perf.the_gpu_time_report_is_written_at_exit",
+                         childEnv("MGL_GPU_TIME_REPORT=%smgl-gputime-%d.txt",
+                                  "MGL_GPU_TIME_REPORT_AFTER=0.2", NULL)))
+    {
+        MGLTestTarget t;
+        GLuint p, vao, vbo;
+
+        if (!mgl_target_create(&t, 2048, 2048, GL_RGBA8, 0)) SKIP("no target");
+        p = mgl_build_program(VS, FS_SLOW, log, sizeof log);
+        CHECK_MSG(p, "did not build: %s", log);
+        vao = mgl_fullscreen_quad(&vbo);
+        glBindVertexArray(vao);
+        glUseProgram(p);
+        glUniform1i(glGetUniformLocation(p, "iters"), 64);
+        // two frames of start-up, then a pause past the 0.2 s: the third
+        // present opens the window again, and four frames follow it, each
+        // finished on the GPU before its present
+        for (int frame = 0; frame < 7; frame++)
+        {
+            if (frame == 2)
+            {
+                glFinish();
+                usleep(300000);
+            }
+            mgl_target_bind(&t);
+            glViewport(0, 0, 2048, 2048);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            if (frame > 2)
+                glFinish();
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            MGLswapBuffers(NULL);
+        }
+        // as IDKEngine did: more GPU work after the last present, not
+        // finished before exit; the report waits for it but leaves it out
+        mgl_target_bind(&t);
+        for (int i = 0; i < 4; i++)
+        {
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glFlush();
+        }
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        return;
+    }
+
+    readReport(path, line, sizeof line);
+    CHECK_MSG(line[0], "no single report line in %s", path);
+    if (!line[0])
+        return;
+    window = reportField(line, " window_ns=");
+    uni = reportField(line, " gpu_union_ns=");
+    after = reportField(line, " gpu_after_window_ns=");
+    CHECK_MSG(reportField(line, " presents=") == 4, "want the 4 presents after the reset: %s", line);
+    CHECK_MSG(reportField(line, " frames=") == 4, "one context: frames are its presents: %s", line);
+    CHECK_MSG(reportField(line, " contexts=") == 1, "%s", line);
+    CHECK_MSG(reportField(line, " wall_ns=") == window, "wall_ns is the window: %s", line);
+    CHECK_MSG(window > 0 && window < 250000000ull, "the pause before the reset is not left out: %s", line);
+    CHECK_MSG(uni <= window, "GPU union more than the window it covers: %s", line);
+    CHECK_MSG(uni <= reportField(line, " wall_ns="), "GPU union more than wall_ns: %s", line);
+    // each frame's draw is a full 2048x2048 slow fill, finished before its present
+    CHECK_MSG(uni >= 400000, "4 large fills inside the window: %s", line);
+    CHECK_MSG(after >= 200000, "4 large fills after the last present: %s", line);
+    CHECK_MSG(reportField(line, " command_buffers=") >= 8, "%s", line);
+}
+
+// The report keeps recent GPU intervals as at most 1,024 disjoint spans.
+// When the set filled, the oldest span was cut at the latest present so far
+// and the rest of it dropped, so 1,500 separate buffers between two presents
+// lost about a third of their time (the review: 62% of 2,700). The child
+// writes the renderer's own union for those buffers (MGL_STAT_GPU_UNION_NS,
+// exact for one context) to <report>.stat; the report must hold all of it,
+// inside the window with a present after them, after the window without.
+// The union is written unclamped, so "union <= window" can fail.
+static void reportSpanChild(const char *test, int final_present)
+{
+    MGLTestTarget t;
+    GLuint p, vao, vbo, g0, g1;
+    char log[1024], statpath[700];
+    FILE *f;
+
+    if (!mgl_target_create(&t, 256, 256, GL_RGBA8, 0)) SKIP("no target");
+    p = mgl_build_program(VS, FS_SLOW, log, sizeof log);
+    CHECK_MSG(p, "did not build: %s", log);
+    vao = mgl_fullscreen_quad(&vbo);
+    glBindVertexArray(vao);
+    glUseProgram(p);
+    glUniform1i(glGetUniformLocation(p, "iters"), 16);
+    for (int i = 0; i < 2; i++)
+    {
+        mgl_target_bind(&t);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        MGLswapBuffers(NULL);
+    }
+    glFinish();
+    g0 = stat(MGL_STAT_GPU_UNION_NS);
+    mgl_target_bind(&t);
+    for (int i = 0; i < 1500; i++)
+    {
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glFinish();         // an idle gap: each buffer is its own span
+    }
+    g1 = stat(MGL_STAT_GPU_UNION_NS);
+    if (final_present)
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        MGLswapBuffers(NULL);
+        glFinish();
+    }
+    snprintf(statpath, sizeof statpath, "%s.stat", getenv("MGL_GPU_TIME_REPORT"));
+    f = fopen(statpath, "w");
+    if (f)
+    {
+        fprintf(f, "%u\n", (unsigned)(g1 - g0));
+        fclose(f);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    (void)test;
+}
+
+static void reportSpanCheck(const char *path, int final_present)
+{
+    char line[1024], statpath[700];
+    unsigned long long uni, window, after, want = 0;
+    FILE *f;
+
+    snprintf(statpath, sizeof statpath, "%s.stat", path);
+    f = fopen(statpath, "r");
+    if (f)
+    {
+        if (fscanf(f, "%llu", &want) != 1)
+            want = 0;
+        fclose(f);
+    }
+    unlink(statpath);
+    readReport(path, line, sizeof line);
+    CHECK_MSG(line[0], "no single report line in %s", path);
+    CHECK_MSG(want > 1000000, "the child's 1,500 buffers took %llu ns of GPU time, want over 1 ms", want);
+    if (!line[0] || !want)
+        return;
+    uni = reportField(line, " gpu_union_ns=");
+    window = reportField(line, " window_ns=");
+    after = reportField(line, " gpu_after_window_ns=");
+    CHECK_MSG(uni <= window, "GPU union more than the window it covers: %s", line);
+    if (final_present)
+        CHECK_MSG(uni >= want - want / 50, "the union holds %llu ns of the %llu ns drawn inside the window: %s",
+                  uni, want, line);
+    else
+        CHECK_MSG(after >= want - want / 50, "after the window: %llu ns of the %llu ns drawn after the last present: %s",
+                  after, want, line);
+}
+
+GPU_TEST(perf, the_gpu_time_report_keeps_time_past_its_span_limit)
+{
+    char path[600];
+    const char *tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp/";
+
+    for (int final_present = 1; final_present >= 0; final_present--)
+    {
+        snprintf(path, sizeof path, "%smgl-gputime3-%d.txt", tmp, (int)getpid());
+        if (!getenv("MGL_IN_CHILD"))
+            unlink(path);
+        if (mgl_run_in_child("perf.the_gpu_time_report_keeps_time_past_its_span_limit",
+                             childEnv("MGL_GPU_TIME_REPORT=%smgl-gputime3-%d.txt",
+                                      final_present ? "MGL_SPAN_TEST_PRESENT=1" : "MGL_SPAN_TEST_PRESENT=0", NULL)))
+        {
+            const char *v = getenv("MGL_SPAN_TEST_PRESENT");
+
+            reportSpanChild("perf.the_gpu_time_report_keeps_time_past_its_span_limit", v && *v == '1');
+            return;
+        }
+        reportSpanCheck(path, final_present);
+    }
+}
+
+// Several contexts: the presents of all of them are counted together, so no
+// per-frame figure is given (two contexts swapping three times each read as
+// frames=5 at double the frame rate before).
+GPU_TEST(perf, the_gpu_time_report_counts_presents_not_frames_with_two_contexts)
+{
+    char path[600], line[1024];
+    const char *tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp/";
+
+    snprintf(path, sizeof path, "%smgl-gputime2-%d.txt", tmp, (int)getpid());
+    if (!getenv("MGL_IN_CHILD"))
+        unlink(path);
+    if (mgl_run_in_child("perf.the_gpu_time_report_counts_presents_not_frames_with_two_contexts",
+                         childEnv("MGL_GPU_TIME_REPORT=%smgl-gputime2-%d.txt", NULL, NULL)))
+    {
+        GLMContext a = MGLgetCurrentContext();
+        GLMContext b = createGLMContextShared(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT,
+                                              GL_FLOAT, GL_STENCIL_INDEX8, GL_UNSIGNED_BYTE, NULL);
+
+        if (!b) SKIP("no second context");
+        MGLsetCurrentContext(b);
+        CppCreateMGLRendererHeadless(b);
+        for (int i = 0; i < 3; i++)
+        {
+            MGLsetCurrentContext(a);
+            glClear(GL_COLOR_BUFFER_BIT);
+            MGLswapBuffers(a);
+            MGLsetCurrentContext(b);
+            glClear(GL_COLOR_BUFFER_BIT);
+            MGLswapBuffers(b);
+        }
+        glFinish();
+        MGLsetCurrentContext(a);
+        glFinish();
+        return;
+    }
+
+    readReport(path, line, sizeof line);
+    CHECK_MSG(line[0], "no single report line in %s", path);
+    if (!line[0])
+        return;
+    CHECK_MSG(reportField(line, " presents=") == 5, "6 presents, the first opening the window: %s", line);
+    CHECK_MSG(reportField(line, " contexts=") == 2, "%s", line);
+    CHECK_MSG(strstr(line, " frames=") == NULL && strstr(line, " fps=") == NULL &&
+              strstr(line, " gpu_ms_per_frame=") == NULL, "per-frame figures with two contexts: %s", line);
+    CHECK_MSG(reportField(line, " gpu_union_ns=") <= reportField(line, " window_ns="), "%s", line);
 }

@@ -19,9 +19,9 @@
  *                 committed, overlaps counted once
  *   stat_*        delta of every MGL_STAT_* counter over the cpu_ms span (the
  *                 glFinish that ends frame_ms is not counted, so gpu_waits is
- *                 only the waits the frame's own calls caused); the two GPU
- *                 time counters (stat_gpu_ns, stat_gpu_union_ns) are taken
- *                 over the gpu_ms span instead
+ *                 only the waits the frame's own calls caused); the GPU
+ *                 time counter (stat_gpu_union_ns) is taken over the gpu_ms
+ *                 span instead
  *
  * Usage: mgl_bench [--list] [--filter a,b] [--frames N] [--warmup N]
  *                  [--seconds S] [--save FILE] [--compare FILE]
@@ -77,6 +77,7 @@ extern const BenchScenario bench_gpu_fill_2560_x1;
 extern const BenchScenario bench_gpu_fill_2560_x4;
 extern const BenchScenario bench_gpu_fill_2560_x16;
 extern const BenchScenario bench_gpu_fill_2560_x64;
+extern const BenchScenario bench_viewpoint_like_2560;
 extern const BenchScenario bench_present_vsync;
 extern const BenchScenario bench_upscale_fill_s100;
 extern const BenchScenario bench_upscale_fill_s075;
@@ -128,6 +129,7 @@ static const BenchScenario *const kScenarios[] = {
     &bench_swap_full_redraw_clear,
     &bench_swap_full_redraw_invalidate,
     &bench_swap_full_redraw_blit,
+    &bench_viewpoint_like_2560,
     &bench_present_vsync,
     &bench_upscale_fill_s100,
     &bench_upscale_fill_s075,
@@ -141,9 +143,7 @@ static const BenchScenario *const kScenarios[] = {
 
 /* ---------- counters ---------- */
 
-#define NSTATS 31
-
-static const struct { GLenum id; const char *name; } kStats[NSTATS] = {
+static const struct { GLenum id; const char *name; } kStats[] = {
     { MGL_STAT_PIPELINES_BUILT,    "pipelines_built" },
     { MGL_STAT_PIPELINE_LOOKUPS,   "pipeline_lookups" },
     { MGL_STAT_GPU_WAITS,          "gpu_waits" },
@@ -173,16 +173,17 @@ static const struct { GLenum id; const char *name; } kStats[NSTATS] = {
     { MGL_STAT_GS_INDEX_LISTS, "gs_index_lists" },
     { MGL_STAT_FRAMES_UPSCALED, "frames_upscaled" },
     { MGL_STAT_UPSCALERS_MADE, "upscalers_made" },
-    { MGL_STAT_GPU_NS, "gpu_ns" },
     { MGL_STAT_GPU_UNION_NS, "gpu_union_ns" },
 };
 
-// The last two kStats entries are GPU time. Reading them waits for the GPU to
-// finish the work committed so far, so read_stats leaves them alone and
-// read_gpu reads them, only once a glFinish has drained the queue.
-#define GPU_STAT0 (NSTATS - 2)
+// The last kStats entry is GPU time. Reading it waits for the GPU to
+// finish the work committed so far, so read_stats leaves it alone and
+// read_gpu reads it, only once a glFinish has drained the queue.
+// The count comes from the table, so a counter added to it is always reported
+// (a separate constant once fell four short, and clang dropped the rest).
+#define NSTATS ((int) (sizeof kStats / sizeof kStats[0]))
+#define GPU_STAT0 (NSTATS - 1)
 #define GPU_UNION_STAT (NSTATS - 1)
-_Static_assert(sizeof kStats / sizeof kStats[0] == NSTATS, "NSTATS must equal the number of kStats entries");
 
 static void read_stats(GLuint out[NSTATS])
 {
@@ -194,19 +195,34 @@ static void read_stats(GLuint out[NSTATS])
 }
 
 static int g_gpu_time = 1;
+// whether the library has MGL_STAT_GPU_UNION_NS: -1 not asked yet. MGLget
+// leaves the value alone for a stat it does not know, so the first read is
+// preset to a value no early read can have. Without it gpu_ms is left out of
+// the output, not written as 0, so --compare and ab.py show no fake change.
+static int g_gpu_known = -1;
+#define GPU_UNASKED 0xFFFFFFFFu
 
 static void read_gpu(GLuint out[NSTATS])
 {
-    if (!g_gpu_time)
+    if (!g_gpu_time || g_gpu_known == 0)
     {
         memset(out + GPU_STAT0, 0, (NSTATS - GPU_STAT0) * sizeof *out);
         return;
     }
     for (int i = GPU_STAT0; i < NSTATS; i++)
     {
-        out[i] = 0;
+        out[i] = GPU_UNASKED;
         MGLget(NULL, kStats[i].id, &out[i]);
+        if (g_gpu_known < 0)
+            g_gpu_known = out[i] != GPU_UNASKED;
+        if (!g_gpu_known)
+            out[i] = 0;
     }
+}
+
+static int gpu_reported(void)
+{
+    return g_gpu_time && g_gpu_known == 1;
 }
 
 /* ---------- clocks ---------- */
@@ -341,8 +357,8 @@ static void run_windowed(const BenchScenario *sc, Result *r)
     GLenum err;
     int nerr, cap = 4096, n = 0, frame = 0;
     double *cpu, *thr, *sw, *fr, *stv[NSTATS], seconds = g_seconds > 0 ? g_seconds : 3.0;
-    uint64_t loop_start, prev;
-    GLuint g0[NSTATS], g1[NSTATS];
+    uint64_t loop_start, prev, gpu_read, gpu_total = 0;
+    GLuint g0[NSTATS], g1[NSTATS], gpu_last;
 
     memset(r, 0, sizeof *r);
     r->sc = sc;
@@ -378,11 +394,12 @@ static void run_windowed(const BenchScenario *sc, Result *r)
     // into frames: the GPU time of the whole loop over the frames drawn. The
     // read waits for the warm-up frames' work, before the clock starts.
     read_gpu(g0);
-    loop_start = prev = wall_ns();
+    gpu_last = g0[GPU_UNION_STAT];
+    loop_start = prev = gpu_read = wall_ns();
 
     while (n < cap && (double)(wall_ns() - loop_start) * 1e-9 < seconds)
     {
-        GLuint s0[NSTATS], s1[NSTATS];
+        GLuint s0[NSTATS] = { 0 }, s1[NSTATS] = { 0 };
         uint64_t w0, t0, w1, t1, w2;
 
         read_stats(s0);
@@ -404,6 +421,20 @@ static void run_windowed(const BenchScenario *sc, Result *r)
         prev = w2;
         for (int s = 0; s < NSTATS; s++)
             stv[s][n] = (double)(s1[s] - s0[s]);
+
+        // the GPU stat is 32 bits of ns and wraps after 4.29 s; a renderer's
+        // union cannot grow faster than the wall clock, so a read every 2 s,
+        // added up in 64 bits, never misses a wrap. The read waits for the
+        // GPU; the next frame's interval starts after it.
+        if (gpu_reported() && w2 - gpu_read > 2000000000ull)
+        {
+            GLuint gx[NSTATS];
+
+            read_gpu(gx);
+            gpu_total += (GLuint)(gx[GPU_UNION_STAT] - gpu_last);
+            gpu_last = gx[GPU_UNION_STAT];
+            prev = gpu_read = wall_ns();
+        }
 
         n++;
         frame++;
@@ -438,8 +469,9 @@ static void run_windowed(const BenchScenario *sc, Result *r)
         r->stat_med[s] = q[1];
         free(stv[s]);
     }
+    gpu_total += (GLuint)(g1[GPU_UNION_STAT] - gpu_last);
     for (int s = GPU_STAT0; s < NSTATS; s++)
-        r->stat_med[s] = n ? (double)(GLuint)(g1[s] - g0[s]) / n : 0.0;
+        r->stat_med[s] = n ? (double)gpu_total / n : 0.0;
     r->gpu[0] = r->gpu[1] = r->gpu[2] = r->stat_med[GPU_UNION_STAT] * 1e-6;
     free(cpu);
     free(thr);
@@ -532,7 +564,7 @@ static void run_one(const BenchScenario *sc, Result *r)
 
     for (;;)
     {
-        GLuint s0[NSTATS], s1[NSTATS];
+        GLuint s0[NSTATS] = { 0 }, s1[NSTATS] = { 0 };
         uint64_t w0, t0, w1, t1, w2;
 
         if (g_seconds > 0)
@@ -676,7 +708,8 @@ static void collect(const Result *res, int nres, MetricList *l)
         metric_add(l, nm, "frame_ms", r->frame[1]);
         metric_add(l, nm, "frame_ms_p10", r->frame[0]);
         metric_add(l, nm, "frame_ms_p90", r->frame[2]);
-        metric_add(l, nm, "gpu_ms", r->gpu[1]);
+        if (gpu_reported())
+            metric_add(l, nm, "gpu_ms", r->gpu[1]);
         if (r->sc->present)
         {
             metric_add(l, nm, "fps", r->fps);
@@ -685,7 +718,7 @@ static void collect(const Result *res, int nres, MetricList *l)
             metric_add(l, nm, "swap_ms_p10", r->swap[0]);
             metric_add(l, nm, "swap_ms_p90", r->swap[2]);
         }
-        else
+        else if (gpu_reported())
         {
             metric_add(l, nm, "gpu_ms_p10", r->gpu[0]);
             metric_add(l, nm, "gpu_ms_p90", r->gpu[2]);
@@ -724,11 +757,17 @@ static void print_table(const Result *res, int nres)
             continue;
         }
 
-        printf("%-34s %8.3f [%6.3f .. %6.3f] %8.3f %8.3f [%6.3f .. %6.3f] %8.3f [%6.3f .. %6.3f] %6.0f %5.0f  %s\n",
-               r->sc->name, r->cpu[1], r->cpu[0], r->cpu[2], r->thr[1],
-               r->frame[1], r->frame[0], r->frame[2],
-               r->gpu[1], r->gpu[0], r->gpu[2],
-               r->stat_med[3], r->stat_med[2], r->ok ? "ok" : "FAILED");
+        if (gpu_reported())
+            printf("%-34s %8.3f [%6.3f .. %6.3f] %8.3f %8.3f [%6.3f .. %6.3f] %8.3f [%6.3f .. %6.3f] %6.0f %5.0f  %s\n",
+                   r->sc->name, r->cpu[1], r->cpu[0], r->cpu[2], r->thr[1],
+                   r->frame[1], r->frame[0], r->frame[2],
+                   r->gpu[1], r->gpu[0], r->gpu[2],
+                   r->stat_med[3], r->stat_med[2], r->ok ? "ok" : "FAILED");
+        else
+            printf("%-34s %8.3f [%6.3f .. %6.3f] %8.3f %8.3f [%6.3f .. %6.3f] %8s %17s %6.0f %5.0f  %s\n",
+                   r->sc->name, r->cpu[1], r->cpu[0], r->cpu[2], r->thr[1],
+                   r->frame[1], r->frame[0], r->frame[2], "-", "-",
+                   r->stat_med[3], r->stat_med[2], r->ok ? "ok" : "FAILED");
 
         for (int s = 0; s < NSTATS; s++)
         {
@@ -798,6 +837,16 @@ static void print_compare(const MetricList *now, const MetricList *old, const ch
 
         if (strncmp(o->metric, "stat_", 5) || metric_find(now, o->scenario, o->metric))
             continue;
+        // the GPU stats are missing, not zero, in a run without GPU time
+        // (--no-gpu-time, or a library without the stat); gpu_ms says so
+        {
+            int gpu = 0;
+
+            for (int s = GPU_STAT0; s < NSTATS; s++)
+                gpu |= !strcmp(o->metric + 5, kStats[s].name);
+            if (gpu)
+                continue;
+        }
         if (metric_find(now, o->scenario, "cpu_ms"))
             printf("%-34s %-26s %12.4f %12.4f %+8.1f%%\n", o->scenario, o->metric, o->value, 0.0, -100.0);
     }
@@ -829,7 +878,7 @@ static void usage(void)
            "  --warmup N         untimed warm-up frames (default 30)\n"
            "  --seconds S        time frames for S seconds instead of a count (for sampling)\n"
            "  --no-spin          do not run the clock-keeping spinner thread\n"
-           "  --no-gpu-time      do not read GPU time (gpu_ms is then 0): reading it waits for\n"
+           "  --no-gpu-time      do not read GPU time (gpu_ms is then left out): reading it waits for\n"
            "                     the GPU's completion handlers between frames\n"
            "  --save FILE        write the BENCH lines to FILE\n"
            "  --compare FILE     print each metric's change against a saved run\n");

@@ -1044,7 +1044,7 @@ void  mglForgetObjectLabel(GLMContext ctx, GLenum identifier, GLuint name, const
 void  mglForgetContextLabels(GLMContext ctx);
 void  mtlReleaseRetained(void *obj);
 void  mtlContextGone(void *obj);
-void  mtlGPUTime(void *obj, uint64_t *busy, uint64_t *uni);
+uint64_t mtlGPUTime(void *obj, bool *waited);
 void  mglSweepRetiredTextures(GLMContext ctx);
 void  mglSweepRetiredRenderbuffers(GLMContext ctx);
 void  mglFreeTextureObject(GLMContext ctx, Texture *tex);
@@ -2320,8 +2320,7 @@ typedef struct GLMContextRec_t {
         GLuint texture_refills;
         GLuint restart_indices_scanned;
         GLuint gs_index_lists;
-        GLuint gpu_ns;              // low 32 bits, filled in by MGLget from the renderer
-        GLuint gpu_union_ns;
+        GLuint gpu_union_ns;        // low 32 bits, filled in by MGLget from the renderer
         GLuint frames_upscaled;
         GLuint upscalers_made;
     } stats;
@@ -2396,8 +2395,14 @@ enum {
     MGL_STAT_TEXTURE_REFILLS,       // Metal textures made and filled again from the whole CPU copy
     MGL_STAT_RESTART_INDICES_SCANNED, // indices read on the CPU to find out whether a list holds the restart index
     MGL_STAT_GS_INDEX_LISTS,        // index lists a geometry draw built from its indices on the CPU
-    MGL_STAT_GPU_NS,                // GPU time of the committed command buffers, summed, in ns (low 32 bits: take differences as GLuint)
-    MGL_STAT_GPU_UNION_NS,          // the same as the union of their GPU intervals: time the GPU was busy, overlaps counted once
+    MGL_STAT_RESERVED_0,            // was MGL_STAT_GPU_NS, the summed GPU time of the command buffers, removed because it
+                                    // counted buffers, not work (see below); reads 0. Kept so the values after it do
+                                    // not move: a program built against either header reads the same stat.
+    MGL_STAT_GPU_UNION_NS,          // GPU time: the union of the committed command buffers' GPU intervals, overlaps counted once,
+                                    // in ns (low 32 bits: take differences as GLuint). Not a sum: a later buffer's
+                                    // GPUStartTime precedes the previous one's end, so summed intervals grow with the
+                                    // number of buffers, not the work (the same six passes in 1/2/3/6 buffers: union
+                                    // 1.31/1.30/1.30/1.29 ms, sum 1.31/1.93/2.81/5.17 ms)
     MGL_STAT_FRAMES_UPSCALED,       // frames shown through MetalFX's spatial scaler (MGL_RENDER_SCALE)
     MGL_STAT_UPSCALERS_MADE,        // MetalFX spatial scalers made, or tried and failed: one per change of size or format (MGL_RENDER_SCALE)
 
@@ -2415,6 +2420,17 @@ enum {
 // One side of the default framebuffer of ctx's window for a window side of n
 // pixels: n, or less under MGL_RENDER_SCALE (MGLenableRenderScale)
 int mglRenderScaled(GLMContext ctx, int n);
+
+// MGL_STAT_GPU_UNION_NS had this value when it was published (78d6b4d); a
+// stat added before it would make programs built since read another counter
+#ifdef __cplusplus
+static_assert(MGL_STAT_GS_INDEX_LISTS == 34 && MGL_STAT_RESERVED_0 == 35 && MGL_STAT_GPU_UNION_NS == 36,
+              "the MGL_STAT_* values are published: add new ones at the end");
+#else
+_Static_assert(MGL_STAT_GS_INDEX_LISTS == 34 && MGL_STAT_RESERVED_0 == 35 && MGL_STAT_GPU_UNION_NS == 36,
+               "the MGL_STAT_* values are published: add new ones at the end");
+#endif
+
 
 #define MGL_CONTEXT_ES_PROFILE_BIT 0x00000004
 
