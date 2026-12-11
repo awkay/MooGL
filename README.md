@@ -49,6 +49,8 @@ Everything below is on top of upstream MooGL v0.7.0 (commit `aea0e4d`). [CHANGEL
 | `program_switch_every` | 1,500 draws, switching among 40 programs on every draw | 6.50 | 6.37 | 1 | 1 |
 <!-- bench:end -->
 
+[docs/optimizations.md](docs/optimizations.md) describes each change, how the problems were found, all 27 scenarios, and how far the gains are likely to carry to other programs.
+
 To reproduce: `make bench`, run `build/mgl_bench --save before.txt` with `DYLD_LIBRARY_PATH` set to a folder holding the older `libmoogl.dylib`, then `build/mgl_bench --compare before.txt` with this one. The full run has 27 scenarios; `build/mgl_bench --list` names them.
 
 In Project Zomboid with Viewpoint on the same M1 Pro, the game runs at about 40 fps with its resolution scaling and 20–23 fps at full resolution, where the GPU is the limit. That is an observation on one machine, not a benchmark.
