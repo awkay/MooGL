@@ -57,17 +57,18 @@ In Project Zomboid with Viewpoint on the same M1 Pro, the game runs at about 40 
 
 ### Conformance
 
-Khronos VK-GL-CTS, run locally with `make cts` (64×64 FBO surface, default GL config). MooGL has not been submitted to Khronos and is not an officially conformant product.
+Khronos VK-GL-CTS, run locally with `make cts` (64×64 FBO surface, GL config `rgba8888d24s8`, the one Khronos's must-pass list runs an FBO surface with). MooGL has not been submitted to Khronos and is not an officially conformant product.
 
 <!-- cts:begin -->
 | List | Cases | Passed | Failed | Not supported | Warnings |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| KHR-GL46 | 19,716 | 17,985 | 2 | 1,728 | 1 (compatibility) |
+| KHR-GL46 | 19,716 | 17,987 | 0 | 1,728 | 1 (compatibility) |
 <!-- cts:end -->
 
-- Measured at commit `bba61f7`. No case differs from this library as it was before the performance work (commit `ac0d4da`), run in the same setup. The `texture_cube_map_array` group (27 cases) is run on its own, because in one long run it exhausts GPU memory.
-- The two failures are `framebuffer_blit` cases. Under the default config the CTS surface gets a `DEPTH32F_STENCIL8` buffer, and blitting depth/stencil between that and a `DEPTH24_STENCIL8` buffer is `GL_INVALID_OPERATION` (GL 4.6 §18.3.1). Both pass with `--deqp-gl-config-name=rgba8888d24s8ms0`. `tests/gpu/test_cts_findings.c` reproduces both sequences.
-- Upstream's v0.7.0 README reports, for the same KHR-GL46 list, 17,987 passed and 0 failed: the 17,985 above plus the two `framebuffer_blit` cases. It also reports KHR-Single (8,836 passed, 0 failed) and `texture_swizzle` (505 passed, 0 failed). This fork has not re-run those two.
+- Measured at commit `bba61f7`; the per-case results are in `tests/conformance/khr-gl46-baseline.tsv`. The `texture_cube_map_array` group (27 cases) is run on its own, because in one long run it exhausts GPU memory.
+- Run with the CTS's default config instead (`make cts CTS_CONFIG=`), two `framebuffer_blit` cases fail and nothing else changes: the CTS surface then gets a `DEPTH32F_STENCIL8` buffer, and blitting depth/stencil between that and the `DEPTH24_STENCIL8` buffer those cases create is `GL_INVALID_OPERATION` (GL 4.6 §18.3.1). `tests/gpu/test_cts_findings.c` reproduces both sequences. In that setup no case differs from this library as it was before the performance work (commit `ac0d4da`).
+- The cube group is not yet stable on a busy machine: run while other builds used every core, 3 of 6 runs failed in an `image_op_*` case or ran out of GPU memory. It passes on a quiet machine. The cause is being looked for.
+- Upstream's v0.7.0 README reports the same totals for KHR-GL46: 17,987 passed and 0 failed. It also reports KHR-Single (8,836 passed, 0 failed) and `texture_swizzle` (505 passed, 0 failed). This fork has not re-run those two.
 - The not-supported cases are ones the suite lets a driver decline, mostly optional extensions.
 
 ## Quick start
@@ -708,7 +709,7 @@ tools/make_sdk.sh        # the SDK, as dist/MooGL-SDK-<version>-macos-arm64.tar.
 
 You need Xcode 26 or later, CMake and git. `tools/build_deps.sh` builds its dependencies for macOS 13.0 unless `MACOSX_DEPLOYMENT_TARGET` says otherwise.
 
-`make gles-demo` and `make cts` need submodules that `tools/build_deps.sh` does not fetch (`submodules/OpenGLESDemo`, `submodules/VK-GL-CTS`); fetch them with `git submodule update --init <path>`. Building `glcts` is not covered here. `make cts` takes `CTS_CASE='KHR-GL46.some_group.*'` to run part of the list, and uses the CTS's default GL config.
+`make gles-demo` and `make cts` need submodules that `tools/build_deps.sh` does not fetch (`submodules/OpenGLESDemo`, `submodules/VK-GL-CTS`); fetch them with `git submodule update --init <path>`. Building `glcts` is not covered here. `make cts` takes `CTS_CASE='KHR-GL46.some_group.*'` to run part of the list and `CTS_CONFIG=<name>` to pick the GL config (default `rgba8888d24s8`; empty for the CTS's own default).
 
 ## Forked dependencies
 

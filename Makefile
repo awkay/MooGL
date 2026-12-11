@@ -652,13 +652,21 @@ cts_bin := submodules/VK-GL-CTS/build/external/openglcts/modules/glcts
 CTS_CASE ?= KHR-GL46.*
 CTS_W ?= 64
 CTS_H ?= 64
+# The framebuffer the suite draws into. Khronos's must-pass list runs an FBO
+# surface only with this config; with none, the suite's FBO gets a
+# DEPTH32F_STENCIL8 buffer, which its own framebuffer_blit cases (written for
+# DEPTH24_STENCIL8) may not blit depth or stencil to or from (GL 4.6 18.3.1).
+CTS_CONFIG ?= rgba8888d24s8
 
+# glcts reads its data files (shaders, reference images, SPIR-V) relative to
+# the directory it runs in, so it is run from its own.
 cts: $(mgl_lib)
 	@mkdir -p $(cts_dir)
-	MGL_LIBRARY_PATH=$(abspath $(mgl_lib)) caffeinate -dimsu $(cts_bin) \
+	cd $(dir $(cts_bin)) && MGL_LIBRARY_PATH=$(abspath $(mgl_lib)) caffeinate -dimsu ./$(notdir $(cts_bin)) \
 	  --deqp-case='$(CTS_CASE)' \
 	  --deqp-log-filename=$(abspath $(cts_dir))/TestResults.qpa \
 	  --deqp-surface-type=fbo \
+	  --deqp-gl-config-name=$(CTS_CONFIG) \
 	  --deqp-surface-width=$(CTS_W) --deqp-surface-height=$(CTS_H) \
 	  --deqp-watchdog=disable
 
