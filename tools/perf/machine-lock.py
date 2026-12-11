@@ -26,8 +26,11 @@ Options:
 
 The lock lives in the repository's common git directory, so every worktree of one clone shares it
 and nothing else on the machine does. It is a pair of flock(2) locks: the kernel drops them when
-the holder dies, so a crashed run cannot leave the machine locked. A waiting exclusive holder
-blocks new shared holders, so a benchmark is not starved by a stream of builds.
+the holder dies, so a crashed run cannot leave the machine locked. The two kinds take turns: a
+waiting exclusive holder blocks shared jobs that arrive after it, so a benchmark is not starved by
+a stream of builds, and it lets shared jobs that were waiting before it arrived start first, so
+builds are not starved by a queue of benchmarks. Keep each exclusive run short (a few minutes):
+everything else waits for it.
 
 An exclusive holder also waits for two kinds of process that would disturb a timing:
   - glcts, mgl_tests or mgl_bench started outside the lock (by exact process name). It checks for
@@ -340,6 +343,15 @@ def main(argv):
                 others = noisy(patterns)
                 if others:
                     report("these to finish: " + "; ".join(others))
+                    time.sleep(POLL)
+                    continue
+            if mode == "exclusive" and not have_gate:
+                # Take turns: shared jobs that were already waiting when this one arrived go
+                # first, or a steady queue of measurements would keep every build out.
+                older = [w for w in lock.listed("waiters")
+                         if w.get("mode") == "shared" and w.get("since", 0) < info["since"]]
+                if older:
+                    report("%d older shared job(s) to start" % len(older))
                     time.sleep(POLL)
                     continue
             if not have_gate:
