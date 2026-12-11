@@ -1366,6 +1366,68 @@ GPU_TEST(image_store, multisampled_images_keep_each_sample)
     glDeleteProgram(pl);
 }
 
+// An imageBuffer unit with nothing valid on it, empty or holding a buffer
+// texture with no buffer, gets a stand-in texture buffer. The page checks
+// that make such a unit load zero and drop stores (GL 4.6 §8.26) are not
+// made for buffer images, so the stand-in takes the stores; it was one
+// stand-in for every program, and another program's empty unit loaded them.
+// Each binding now gets a zeroed one of its own. (A store is still visible
+// to loads of the same unit until it is bound again: a known limit.)
+GPU_TEST(image_store, an_empty_image_buffer_unit_does_not_load_another_programs_stores)
+{
+    static const char *writer =
+        "#version 450\nlayout(local_size_x = 1) in;\n"
+        "layout(binding = 2, rgba8) uniform writeonly imageBuffer w;\n"
+        "void main() { imageStore(w, 0, vec4(1.0)); imageStore(w, 1, vec4(1.0)); }\n";
+    static const char *reader =
+        "#version 450\nlayout(local_size_x = 1) in;\n"
+        "layout(binding = 3, rgba8) uniform readonly imageBuffer empty;\n"
+        "layout(binding = 4, rgba8) uniform readonly imageBuffer bufferless;\n"
+        "layout(std430, binding = 0) buffer O { vec4 o[2]; };\n"
+        "void main() { o[0] = imageLoad(empty, 0); o[1] = imageLoad(bufferless, 1); }\n";
+    char log[2048] = "";
+    GLuint pw = mgl_build_compute_program(writer, log, sizeof log);
+    GLuint pr = mgl_build_compute_program(reader, log, sizeof log);
+    GLuint tex, buf;
+    GLfloat out[8];
+
+    CHECK_MSG(pw && pr, "did not build: %s", log);
+    if (!pw || !pr)
+        return;
+
+    for (int i = 0; i < 8; i++)
+        out[i] = 0.5f;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_BUFFER, tex);
+    glBindTexture(GL_TEXTURE_BUFFER, 0);
+    glBindImageTexture(4, tex, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+
+    glUseProgram(pw);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+
+    glGenBuffers(1, &buf);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof out, out, GL_DYNAMIC_DRAW);
+    glUseProgram(pr);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof out, out);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    CHECK_MSG(out[0] == 0.0f && out[3] == 0.0f, "empty unit loaded %g,%g,%g,%g - want zero", out[0], out[1], out[2],
+              out[3]);
+    CHECK_MSG(out[4] == 0.0f && out[7] == 0.0f, "unit with a buffer-less buffer texture loaded %g,%g,%g,%g - want zero",
+              out[4], out[5], out[6], out[7]);
+
+    glUseProgram(0);
+    glBindImageTexture(4, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+    glDeleteBuffers(1, &buf);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(pw);
+    glDeleteProgram(pr);
+}
+
 // imageSize from a helper function, on one layer of a multisampled array and
 // on a whole one
 GPU_TEST(image_store, multisampled_array_image_sizes)
@@ -1603,4 +1665,482 @@ GPU_TEST(image_store, a_draw_with_unbound_image_units_still_draws)
     mgl_drain_errors();
     CHECK_MSG(mgl_draw_three_ways(prog, green, why, sizeof why) == 0, "unbound images: %s", why);
     glDeleteProgram(prog);
+}
+
+// One program, one target, one vertex array: only the image unit changes
+// between the draws, from a texture to nothing and back. A stage is compiled
+// without its page checks while every unit it uses holds a valid texture, and
+// with them once one does not (GL 4.6 §8.26: loads zero, stores ignored), so
+// the second draw must switch functions with no other state asking for a new
+// pipeline, and the third switch back.
+GPU_TEST(image_store, one_program_follows_its_unit_from_bound_to_unbound_and_back)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "layout(rgba8, binding = 1) uniform image2D a;\n"
+        "out vec4 o;\n"
+        "void main() {\n"
+        "    imageStore(a, ivec2(0), vec4(1.0, 0.0, 0.0, 1.0));\n"
+        "    vec4 l = imageLoad(a, ivec2(0));\n"
+        "    o = vec4(l.r == 0.0 ? 0.0 : 1.0, 1.0, 0.0, 1.0);\n"
+        "}\n";
+    static const unsigned char red[4] = { 255, 0, 0, 255 };
+    static const char *what[3] = { "bound", "unbound", "bound again" };
+    MGLTestTarget t;
+    char log[2048] = "";
+    GLuint prog = mgl_build_program(vs, fs, log, sizeof log), tex, vao, vbo = 0;
+
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    if (!prog)
+        return;
+    if (!mgl_target_create(&t, 12, 4, GL_RGBA8, 0)) { glDeleteProgram(prog); SKIP("no target"); }
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, red);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    mgl_target_bind(&t);
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+
+    // a third of the target each, in one pass, read back once at the end:
+    // nothing but the unit changes from one draw to the next
+    for (int k = 0; k < 3; k++)
+    {
+        glViewport(k * 4, 0, 4, 4);
+        glBindImageTexture(1, k == 1 ? 0 : tex, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    unsigned char *px = mgl_read_rgba8(&t), c[4];
+
+    for (int k = 0; px && k < 3; k++)
+    {
+        mgl_pixel_at(px, &t, k * 4 + 2, 2, c);
+        // a valid unit loads the red texel just stored (yellow); an empty one
+        // ignores the store and loads zero (green)
+        CHECK_MSG(c[1] > 200 && (k == 1 ? c[0] < 60 : c[0] > 200),
+                  "%s: %d,%d,%d - want %s", what[k], c[0], c[1], c[2], k == 1 ? "green" : "yellow");
+    }
+    free(px);
+
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+// The same, but the unit keeps its texture: the texture's base level moves
+// past its only level, which leaves it incomplete, so the unit is invalid
+// (GL 4.6 §8.26), and back. A texture parameter raises DIRTY_TEX alone, and
+// within one pass nothing else is dirty, so this is what DIRTY_TEX in the
+// page-check selector's dirty set (kFnSelectors) is for: without it the
+// second draw keeps the unchecked function and loads its own store back.
+// Mutable storage: an immutable texture clamps its base level and stays
+// complete.
+GPU_TEST(image_store, one_program_follows_a_texture_made_incomplete_between_draws)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "layout(rgba8, binding = 1) uniform image2D a;\n"
+        "out vec4 o;\n"
+        "void main() {\n"
+        "    imageStore(a, ivec2(0), vec4(1.0, 0.0, 0.0, 1.0));\n"
+        "    vec4 l = imageLoad(a, ivec2(0));\n"
+        "    o = vec4(l.r == 0.0 ? 0.0 : 1.0, 1.0, 0.0, 1.0);\n"
+        "}\n";
+    static const unsigned char red[4] = { 255, 0, 0, 255 };
+    static const char *what[3] = { "complete", "base level past its only level", "complete again" };
+    MGLTestTarget t;
+    char log[2048] = "";
+    GLuint prog = mgl_build_program(vs, fs, log, sizeof log), tex, vao, vbo = 0;
+
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    if (!prog)
+        return;
+    if (!mgl_target_create(&t, 12, 4, GL_RGBA8, 0)) { glDeleteProgram(prog); SKIP("no target"); }
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, red);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    mgl_target_bind(&t);
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glBindImageTexture(1, tex, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+
+    // a third of the target each, in one pass, read back once at the end:
+    // nothing but the texture's base level changes from one draw to the next
+    for (int k = 0; k < 3; k++)
+    {
+        glViewport(k * 4, 0, 4, 4);
+        glTextureParameteri(tex, GL_TEXTURE_BASE_LEVEL, k == 1 ? 1 : 0);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    unsigned char *px = mgl_read_rgba8(&t), c[4];
+
+    for (int k = 0; px && k < 3; k++)
+    {
+        mgl_pixel_at(px, &t, k * 4 + 2, 2, c);
+        // a valid unit loads the red texel just stored (yellow); an invalid
+        // one ignores the store and loads zero (green)
+        CHECK_MSG(c[1] > 200 && (k == 1 ? c[0] < 60 : c[0] > 200),
+                  "%s: %d,%d,%d - want %s", what[k], c[0], c[1], c[2], k == 1 ? "green" : "yellow");
+    }
+    free(px);
+
+    glUseProgram(0);
+    glBindImageTexture(1, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+// GL 4.6 §8.26: an access is invalid (loads zero, stores do nothing) if the
+// unit's level is past the texture's maximum level, or one layer of a layered
+// texture is bound and it does not exist. glBindImageTexture takes both (only
+// negative values are errors). They were clamped to the last level and layer,
+// so the unit read and wrote a texel of the texture. A two-layer, one-level
+// 2D array texture: layer 1, then layer 5, then layer 0 of level 2, a third
+// of the target each, in one pass.
+GPU_TEST(image_store, a_unit_naming_a_level_or_layer_the_texture_lacks_is_invalid)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "layout(rgba8, binding = 1) uniform image2D a;\n"
+        "out vec4 o;\n"
+        "void main() {\n"
+        "    imageStore(a, ivec2(0), vec4(1.0, 0.0, 0.0, 1.0));\n"
+        "    vec4 l = imageLoad(a, ivec2(0));\n"
+        "    o = vec4(l.r == 0.0 ? 0.0 : 1.0, 1.0, 0.0, 1.0);\n"
+        "}\n";
+    static const struct { GLint level, layer; const char *what; bool valid; } unit[3] = {
+        { 0, 1, "layer 1 of 2", true },
+        { 0, 5, "layer 5 of 2", false },
+        { 2, 0, "level 2 of 1", false },
+    };
+    MGLTestTarget t;
+    char log[2048] = "";
+    GLuint prog = mgl_build_program(vs, fs, log, sizeof log), tex, vao, vbo = 0;
+
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    if (!prog)
+        return;
+    if (!mgl_target_create(&t, 12, 4, GL_RGBA8, 0)) { glDeleteProgram(prog); SKIP("no target"); }
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, tex);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA8, 1, 1, 2);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+
+    mgl_target_bind(&t);
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+
+    for (int k = 0; k < 3; k++)
+    {
+        glViewport(k * 4, 0, 4, 4);
+        glBindImageTexture(1, tex, unit[k].level, GL_FALSE, unit[k].layer, GL_READ_WRITE, GL_RGBA8);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    unsigned char *px = mgl_read_rgba8(&t), c[4];
+
+    for (int k = 0; px && k < 3; k++)
+    {
+        mgl_pixel_at(px, &t, k * 4 + 2, 2, c);
+        // a valid unit loads the red texel just stored (yellow); an invalid
+        // one ignores the store and loads zero (green)
+        CHECK_MSG(c[1] > 200 && (unit[k].valid ? c[0] > 200 : c[0] < 60),
+                  "%s: %d,%d,%d - want %s", unit[k].what, c[0], c[1], c[2], unit[k].valid ? "yellow" : "green");
+    }
+    free(px);
+
+    // and the invalid units wrote nothing: layer 0 is still zero
+    {
+        GLubyte texel[8] = { 1, 1, 1, 1, 1, 1, 1, 1 };
+
+        glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+        glGetTextureImage(tex, 0, GL_RGBA, GL_UNSIGNED_BYTE, sizeof texel, texel);
+        CHECK_MSG(texel[0] == 0 && texel[3] == 0, "layer 0: %u,%u,%u,%u - want 0,0,0,0 (nothing stored)",
+                  texel[0], texel[1], texel[2], texel[3]);
+        CHECK_MSG(texel[4] == 255, "layer 1: red %u - want 255 (the valid store)", texel[4]);
+    }
+
+    glUseProgram(0);
+    glBindImageTexture(1, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+// Which stages take their page-checked function is worked out again only when
+// the program, a texture or an image unit changed (the dirty bits). A dispatch
+// takes those bits from the next draw, and a draw from the next dispatch, so
+// each leaves the other a note. Draws and a kernel of one program pipeline,
+// with a unit emptied and bound again between them: each must follow it.
+// As a test of the notes this is a guard. Going from draw to dispatch changes
+// the current program today, even within one pipeline (each side has a merged
+// program of its own), which sets DIRTY_PROGRAM, so it passes without them
+// too. It fails if the selection is wrong (MGL_TEST_PAGE_CHECKS_OFF).
+GPU_TEST(image_store, draws_and_dispatches_of_one_pipeline_follow_a_unit_emptied_between_them)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "out gl_PerVertex { vec4 gl_Position; };\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "layout(rgba8, binding = 1) uniform image2D a;\n"
+        "out vec4 o;\n"
+        "void main() {\n"
+        "    imageStore(a, ivec2(0), vec4(1.0, 0.0, 0.0, 1.0));\n"
+        "    vec4 l = imageLoad(a, ivec2(0));\n"
+        "    o = vec4(l.r == 0.0 ? 0.0 : 1.0, 1.0, 0.0, 1.0);\n"
+        "}\n";
+    // stores 9 through unit 1 and writes what it loads back through unit 2
+    static const char *cs =
+        "#version 460 core\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(rgba8, binding = 1) uniform image2D a;\n"
+        "layout(r32ui, binding = 2) uniform uimage2D r;\n"
+        "void main() {\n"
+        "    imageStore(a, ivec2(0), vec4(1.0, 0.0, 0.0, 1.0));\n"
+        "    imageStore(r, ivec2(0), uvec4(imageLoad(a, ivec2(0)).r == 0.0 ? 1u : 2u));\n"
+        "}\n";
+    static const unsigned char red[4] = { 255, 0, 0, 255 };
+    MGLTestTarget t;
+    GLuint pv = glCreateShaderProgramv(GL_VERTEX_SHADER, 1, &vs);
+    GLuint pf = glCreateShaderProgramv(GL_FRAGMENT_SHADER, 1, &fs);
+    GLuint pc = glCreateShaderProgramv(GL_COMPUTE_SHADER, 1, &cs);
+    GLuint pipe, tex, res, vao, vbo = 0, got = 0, zero = 0;
+    GLint ok[3] = { 0, 0, 0 };
+
+    glGetProgramiv(pv, GL_LINK_STATUS, &ok[0]);
+    glGetProgramiv(pf, GL_LINK_STATUS, &ok[1]);
+    glGetProgramiv(pc, GL_LINK_STATUS, &ok[2]);
+    CHECK_MSG(ok[0] && ok[1] && ok[2], "stages did not link: %d %d %d", ok[0], ok[1], ok[2]);
+    if (!ok[0] || !ok[1] || !ok[2] || !mgl_target_create(&t, 12, 4, GL_RGBA8, 0))
+    {
+        glDeleteProgram(pv); glDeleteProgram(pf); glDeleteProgram(pc);
+        return;
+    }
+
+    glGenProgramPipelines(1, &pipe);
+    glUseProgramStages(pipe, GL_VERTEX_SHADER_BIT, pv);
+    glUseProgramStages(pipe, GL_FRAGMENT_SHADER_BIT, pf);
+    glUseProgramStages(pipe, GL_COMPUTE_SHADER_BIT, pc);
+    glUseProgram(0);
+    glBindProgramPipeline(pipe);
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, red);
+    glGenTextures(1, &res);
+    glBindTexture(GL_TEXTURE_2D, res);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, 1, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindImageTexture(2, res, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+
+    mgl_target_bind(&t);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    // bound: a draw, then a dispatch that sees the unit bound too
+    glBindImageTexture(1, tex, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+    glViewport(0, 0, 4, 4);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    // emptied, then a dispatch: the draw after it must see the unit empty
+    glBindImageTexture(1, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+    glDispatchCompute(1, 1, 1);
+    glViewport(4, 0, 4, 4);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    // bound again, then a draw: the dispatch after it must see the unit bound
+    glBindImageTexture(1, tex, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+    glViewport(8, 0, 4, 4);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    unsigned char *px = mgl_read_rgba8(&t), c[4];
+    static const char *what[3] = { "bound", "emptied before a dispatch", "bound again" };
+
+    for (int k = 0; px && k < 3; k++)
+    {
+        mgl_pixel_at(px, &t, k * 4 + 2, 2, c);
+        CHECK_MSG(c[1] > 200 && (k == 1 ? c[0] < 60 : c[0] > 200),
+                  "draw, unit %s: %d,%d,%d - want %s", what[k], c[0], c[1], c[2], k == 1 ? "green" : "yellow");
+    }
+    free(px);
+
+    glBindTexture(GL_TEXTURE_2D, res);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, &got);
+    CHECK_MSG(got == 2, "the last dispatch, unit bound again: loaded %s, want the texel it stored",
+              got == 1 ? "zero" : "nothing");
+
+    glBindProgramPipeline(0);
+    glDeleteProgramPipelines(1, &pipe);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteTextures(1, &tex);
+    glDeleteTextures(1, &res);
+    glDeleteProgram(pv); glDeleteProgram(pf); glDeleteProgram(pc);
+    mgl_target_destroy(&t);
+}
+
+// The same in a later stage, which MooGL runs through other paths: a geometry
+// stage and the vertex stage under it (the geometry emulation, whose
+// pipelines are keyed by a string), an evaluation stage (drawn by the
+// tessellator) and a control stage (a compute kernel). The stage stores 9
+// through unit 0, loads it back, and writes what it loaded through unit 1,
+// which always holds a texture: 9 while unit 0 holds one, 0 when it is empty.
+#define UNIT_SWITCH_OPS \
+    "    imageStore(img, ivec2(0), ivec4(9));\n" \
+    "    imageStore(res, ivec2(0), ivec4(imageLoad(img, ivec2(0)).x));\n"
+#define UNIT_SWITCH_DECL \
+    "layout(rgba32i, binding = 0) uniform iimage2D img;\n" \
+    "layout(rgba32i, binding = 1) uniform iimage2D res;\n"
+
+static void unitSwitchInStage(const char *what, const char *vs, const char *tcs, const char *tes, const char *gs)
+{
+    const char *src[4] = { vs, tcs, tes, gs };
+    const GLenum type[4] = { GL_VERTEX_SHADER, GL_TESS_CONTROL_SHADER, GL_TESS_EVALUATION_SHADER, GL_GEOMETRY_SHADER };
+    GLuint prog = glCreateProgram(), tex[2], vao;
+    GLint ok = 0, zero[4] = { 0 }, got[4];
+    char log[2048] = "";
+    MGLTestTarget target;
+
+    for (int i = 0; i < 4; i++)
+    {
+        if (!src[i])
+            continue;
+        GLuint sh = glCreateShader(type[i]);
+
+        glShaderSource(sh, 1, &src[i], NULL);
+        glCompileShader(sh);
+        glAttachShader(prog, sh);
+        glDeleteShader(sh);
+    }
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    glGetProgramInfoLog(prog, sizeof log, NULL, log);
+    CHECK_MSG(ok, "%s: program did not link: %s", what, log);
+    if (!ok || !mgl_target_create(&target, 4, 4, GL_RGBA8, 0))
+    {
+        glDeleteProgram(prog);
+        return;
+    }
+    mgl_target_bind(&target);
+
+    glGenTextures(2, tex);
+    for (int i = 0; i < 2; i++)
+    {
+        glBindTexture(GL_TEXTURE_2D, tex[i]);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32I, 1, 1);
+    }
+    glBindImageTexture(1, tex[1], 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32I);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glUseProgram(prog);
+    glEnable(GL_RASTERIZER_DISCARD);
+    if (tes)
+        glPatchParameteri(GL_PATCH_VERTICES, 1);
+
+    for (int k = 0; k < 3; k++)
+    {
+        glBindTexture(GL_TEXTURE_2D, tex[0]);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA_INTEGER, GL_INT, zero);
+        glBindTexture(GL_TEXTURE_2D, tex[1]);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA_INTEGER, GL_INT, zero);
+        glBindImageTexture(0, k == 1 ? 0 : tex[0], 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA32I);
+
+        glDrawArrays(tes ? GL_PATCHES : GL_POINTS, 0, 1);
+        glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA_INTEGER, GL_INT, got);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        CHECK_MSG(got[0] == (k == 1 ? 0 : 9), "%s, unit %s: loaded %d, want %d", what,
+                  k == 1 ? "empty" : "bound", got[0], k == 1 ? 0 : 9);
+    }
+
+    glDisable(GL_RASTERIZER_DISCARD);
+    glPatchParameteri(GL_PATCH_VERTICES, 3);
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteTextures(2, tex);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&target);
+}
+
+GPU_TEST(image_store, later_stages_follow_their_unit_from_bound_to_unbound_and_back)
+{
+    static const char *vs_plain = "#version 430 core\nvoid main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n";
+    static const char *vs_ops =
+        "#version 430 core\n" UNIT_SWITCH_DECL
+        "void main() {\n" UNIT_SWITCH_OPS "    gl_Position = vec4(0.0, 0.0, 0.0, 1.0);\n}\n";
+    static const char *gs_plain =
+        "#version 430 core\n"
+        "layout(points) in;\n"
+        "layout(points, max_vertices = 1) out;\n"
+        "void main() { gl_Position = gl_in[0].gl_Position; EmitVertex(); }\n";
+    static const char *gs_ops =
+        "#version 430 core\n" UNIT_SWITCH_DECL
+        "layout(points) in;\n"
+        "layout(points, max_vertices = 1) out;\n"
+        "void main() {\n" UNIT_SWITCH_OPS "    gl_Position = gl_in[0].gl_Position; EmitVertex();\n}\n";
+    static const char *tcs_ops =
+        "#version 430 core\n" UNIT_SWITCH_DECL
+        "layout(vertices = 1) out;\n"
+        "void main() {\n" UNIT_SWITCH_OPS
+        "    gl_TessLevelOuter[0] = 1.0; gl_TessLevelOuter[1] = 1.0;\n"
+        "    gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;\n}\n";
+    static const char *tes_plain =
+        "#version 430 core\n"
+        "layout(isolines, point_mode) in;\n"
+        "void main() { gl_Position = gl_in[0].gl_Position; }\n";
+    static const char *tes_ops =
+        "#version 430 core\n" UNIT_SWITCH_DECL
+        "layout(isolines, point_mode) in;\n"
+        "void main() {\n" UNIT_SWITCH_OPS "    gl_Position = gl_in[0].gl_Position;\n}\n";
+    static const char *tes_tri_ops =
+        "#version 430 core\n" UNIT_SWITCH_DECL
+        "layout(triangles) in;\n"
+        "void main() {\n" UNIT_SWITCH_OPS "    gl_Position = gl_in[0].gl_Position;\n}\n";
+
+    unitSwitchInStage("geometry stage", vs_plain, NULL, NULL, gs_ops);
+    unitSwitchInStage("vertex stage under a geometry stage", vs_ops, NULL, NULL, gs_plain);
+    unitSwitchInStage("evaluation stage", vs_plain, NULL, tes_ops, NULL);
+    unitSwitchInStage("evaluation stage drawing triangles", vs_plain, NULL, tes_tri_ops, NULL);
+    unitSwitchInStage("evaluation stage under a geometry stage", vs_plain, NULL, tes_ops, gs_plain);
+    unitSwitchInStage("control stage", vs_plain, tcs_ops, tes_plain, NULL);
 }

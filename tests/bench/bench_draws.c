@@ -762,3 +762,127 @@ const BenchScenario bench_vao_switch_same_program = {
     "1500 draws alternating 2 VAOs (separate VBOs) with one program and 4 plain uniforms unchanged",
     draws_setup, frame_vaoswitch, draws_verify, draws_teardown, &P_VAO
 };
+
+/* ---------- draws_image_units ---------- */
+
+// The per-draw CPU cost of a program with an image uniform: which stages take
+// their sparse-page checks is worked out only when the program, a texture or
+// an image unit changes, never per draw. One storage image (plain, bound once),
+// one uniform changed per draw, and a sampled texture rebound every 10th draw.
+typedef struct {
+    BenchTarget t;
+    BenchGrid g;
+    GLuint prog, img, tex[2];
+    GLint loc_u;
+} ImageDraws;
+
+static const unsigned char IMG_RGBA[4] = { 200, 120, 60, 255 };
+
+static const char *FS_IMAGE_UNIT =
+    "#version 460 core\n"
+    "layout(rgba8, binding = 0) readonly uniform image2D img;\n"
+    "uniform sampler2D t0;\n"
+    "uniform float u;\n"
+    "in vec2 v_uv;\n"
+    "in vec4 v_col;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "void main() { o = vec4(imageLoad(img, ivec2(0)).rgb * texture(t0, v_uv).rgb * u, 1.0); }\n";
+
+static float image_unit_value(int d)
+{
+    return 0.5f + (float)(d % 5) * 0.1f;
+}
+
+static void *image_units_setup(const void *param)
+{
+    static const unsigned char white[4] = { 255, 255, 255, 255 };
+    ImageDraws *s = calloc(1, sizeof *s);
+
+    (void)param;
+    if (!bench_target(&s->t, TW, TH, 0) || !bench_grid(&s->g, GRID_COLS, GRID_ROWS, 42, 0))
+        goto fail;
+    if (!(s->prog = bench_program(BENCH_VS, FS_IMAGE_UNIT, "image_unit")))
+        goto fail;
+    s->loc_u = glGetUniformLocation(s->prog, "u");
+    glUseProgram(s->prog);
+    glUniform1i(glGetUniformLocation(s->prog, "t0"), 0);
+
+    glGenTextures(1, &s->img);
+    glBindTexture(GL_TEXTURE_2D, s->img);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, IMG_RGBA);
+    glBindImageTexture(0, s->img, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+    s->tex[0] = bench_solid_texture(16, white);
+    s->tex[1] = bench_solid_texture(16, white);
+
+    glDisable(GL_DEPTH_TEST);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    return s;
+
+fail:
+    bench_grid_free(&s->g);
+    free(s);
+    return NULL;
+}
+
+static void image_units_frame(void *st, int frame)
+{
+    ImageDraws *s = st;
+
+    (void)frame;
+    bench_bind_target(&s->t);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindVertexArray(s->g.vao);
+    glUseProgram(s->prog);
+
+    for (int d = 0; d < DRAWS; d++)
+    {
+        if (d % 10 == 0)
+        {
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, s->tex[(d / 10) & 1]);
+        }
+        glUniform1f(s->loc_u, image_unit_value(d));
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(d));
+    }
+}
+
+static int image_units_verify(void *st, char *msg, size_t n)
+{
+    ImageDraws *s = st;
+    static const int tiles[] = { 0, 777, DRAWS - 1 };
+
+    glFinish();
+    for (int i = 0; i < 3; i++)
+    {
+        int d = tiles[i], x, y;
+        float u = image_unit_value(d);
+        unsigned char got[4], e[4] = { 0, 0, 0, 255 };
+
+        for (int c = 0; c < 3; c++)
+            e[c] = (unsigned char)(IMG_RGBA[c] * u + 0.5f);
+        bench_tile_centre(&s->g, d, TW, TH, &x, &y);
+        bench_read(&s->t, x, y, got);
+        if (!bench_near(got, e, 2))
+        {
+            snprintf(msg, n, "tile %d: %d,%d,%d,%d, want %d,%d,%d,%d", d,
+                     got[0], got[1], got[2], got[3], e[0], e[1], e[2], e[3]);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void image_units_teardown(void *st)
+{
+    ImageDraws *s = st;
+
+    bench_grid_free(&s->g);
+    free(s);
+}
+
+const BenchScenario bench_draws_image_units = {
+    "draws_image_units",
+    "1500 draws, fragment shader reading a bound (plain) storage image, one uniform changed per draw, a sampled texture rebound every 10th",
+    image_units_setup, image_units_frame, image_units_verify, image_units_teardown, NULL
+};

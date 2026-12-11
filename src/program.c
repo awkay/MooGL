@@ -2025,6 +2025,15 @@ static bool mslCacheKey(GLMContext ctx, Program *ptr, int stage, Spirv *sp, cons
     mglHashU32(&h, ptr->building_fs_sample_rate);
     mglHashU32(&h, (uint32_t)ptr->cull.count);
     mglHashBytes(&h, &ptr->tess, sizeof ptr->tess);
+    // the macros MSL is fenced under (MGL_FN_MACRO_NAMES): MSL cached by a
+    // build that fenced fewer is never read as fenced
+    {
+        static const char *const fenced[MGL_FN_MACRO_COUNT] = MGL_FN_MACRO_NAMES;
+
+        mglHashStr(&h, "fences 3");
+        for (int i = 0; i < MGL_FN_MACRO_COUNT; i++)
+            mglHashStr(&h, fenced[i]);
+    }
 
     mglHashU32(&h, ptr->geom_shader != NULL);
     if (ptr->geom_shader)
@@ -2162,6 +2171,109 @@ static char *getMslResult(MglBlob *b, Program *ptr, int stage, Spirv *sp, const 
     }
 
     return msl;
+}
+
+// SPIRV-Cross fences its depth fix-up under SPV_CLIP_ZERO_TO_ONE, a name an
+// application can give a uniform, function or local, which the MSL keeps: a
+// variant compiled with the macro defined would turn it into "1". Its fence
+// lines, which only SPIRV-Cross writes (a directive alone on its line), are
+// renamed to gl_MGLClipZeroToOne, which no application can declare (see
+// MGL_FN_MACRO_NAMES). Returns msl itself when it has none, else a copy the
+// caller frees.
+static char *renameClipFence(char *msl)
+{
+    static const char from[] = "#ifndef SPV_CLIP_ZERO_TO_ONE\n", to[] = "#ifndef gl_MGLClipZeroToOne\n";
+    size_t n = 0;
+
+    for (const char *at = strstr(msl, from); at; at = strstr(at + 1, from))
+        n++;
+    if (n == 0)
+        return msl;
+
+    char *out = malloc(strlen(msl) + n * (sizeof to) + 1), *w = out;
+    const char *r = msl;
+
+    if (out == NULL)
+        return NULL;
+    for (const char *at = strstr(r, from); at; at = strstr(r, from))
+    {
+        const char *line = at;
+
+        // only at the start of a line, after its indent
+        while (line > msl && (line[-1] == ' ' || line[-1] == '\t'))
+            line--;
+        memcpy(w, r, (size_t)(at - r));                 w += at - r;
+        if (line == msl || line[-1] == '\n')
+        {
+            memcpy(w, to, sizeof to - 1);               w += sizeof to - 1;
+        }
+        else
+        {
+            memcpy(w, from, sizeof from - 1);           w += sizeof from - 1;
+        }
+        r = at + sizeof from - 1;
+    }
+    strcpy(w, r);
+    return out;
+}
+
+// The page check SPIRV-Cross puts around every storage image access, fenced
+// so that the function compiles without it unless gl_MGLPageChecks is 1. The
+// check is what makes a load from an uncommitted page of a sparse texture, or
+// from a unit with nothing valid bound, read zero and a store to one do
+// nothing (ARB_sparse_texture2; GL 4.6 core 8.26); on any other unit it does
+// nothing but costs, so the renderer compiles the checked form only for a
+// draw whose image units need it (pageCheckStages:). A helper that does not
+// read exactly as expected is left unfenced: always checked.
+// Returns head followed by msl, fenced (and its clip fence renamed), in
+// memory the caller frees.
+static char *fencePageChecks(const char *head, const char *msl);
+
+char *mglFenceMsl(const char *head, const char *msl)
+{
+    char *fenced = fencePageChecks(head, msl), *out;
+
+    if (fenced == NULL)
+        return NULL;
+    out = renameClipFence(fenced);
+    if (out != fenced)
+        free(fenced);
+    return out;
+}
+
+static char *fencePageChecks(const char *head, const char *msl)
+{
+    static const char sig[] = "static inline bool spvPageMissing(constant spvTexParam& p, int4 c) {";
+    static const char open[] = "#ifndef gl_MGLPageChecks\n#define gl_MGLPageChecks 0\n#endif\n#if gl_MGLPageChecks\n";
+    static const char close[] = "\n#else\nstatic inline bool spvPageMissing(constant spvTexParam&, int4) { return false; }\n#endif";
+    const char *at = strstr(msl, sig);
+    const char *end = at ? strchr(at, '\n') : NULL;
+    size_t head_len = strlen(head), len = strlen(msl);
+    char *out;
+
+    // the helper is one line; a second copy would be a different shape
+    if (at && (!end || strstr(at + 1, sig) || (at != msl && at[-1] != '\n')))
+        at = NULL;
+
+    out = malloc(head_len + len + (at ? sizeof open + sizeof close : 0) + 1);
+    if (out == NULL)
+        return NULL;
+
+    memcpy(out, head, head_len);
+    if (at == NULL)
+    {
+        memcpy(out + head_len, msl, len + 1);
+        return out;
+    }
+
+    char *w = out + head_len;
+
+    memcpy(w, msl, (size_t)(at - msl));                 w += at - msl;
+    memcpy(w, open, sizeof open - 1);                   w += sizeof open - 1;
+    memcpy(w, at, (size_t)(end - at));                  w += end - at;
+    memcpy(w, close, sizeof close - 1);                 w += sizeof close - 1;
+    strcpy(w, end);
+    return out;
 }
 
 char *parseSPIRVShaderToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp,
@@ -2575,8 +2687,9 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
         { spvc_context_destroy(context); ERROR_RETURN_VALUE(GL_INVALID_OPERATION, NULL); }
     }
 
-    // glClipControl can ask for clip z from 0 to 1, so a function constant
-    // can switch the fix-up above off (see clipVariant in MGLRenderer.m)
+    // glClipControl can ask for clip z from 0 to 1, so the fix-up above is
+    // fenced under SPV_CLIP_ZERO_TO_ONE, renamed gl_MGLClipZeroToOne by
+    // mglFenceMsl (see functionFor:macros: in MGLRenderer.m)
     spvc_compiler_options_set_bool(options, SPVC_COMPILER_OPTION_MSL_RUNTIME_CLIP_DEPTH, SPVC_TRUE);
 
     // Metal has no double. SPIRV-Cross carries every double as three floats
@@ -3647,13 +3760,7 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
     // a fragment function that ends in discard has no return, an error since macOS 27
     static const char pragma[] = "#pragma clang diagnostic ignored \"-Wmtl-shader-return-type\"\n";
 
-    str_ret = malloc(sizeof pragma + strlen(result));
-
-    if (str_ret)
-    {
-        memcpy(str_ret, pragma, sizeof pragma - 1);
-        strcpy(str_ret + sizeof pragma - 1, result);
-    }
+    str_ret = mglFenceMsl(pragma, result);
 
     // Frees all memory we allocated so far.
     spvc_context_destroy(context);
@@ -5141,6 +5248,12 @@ static void scanMsl(Spirv *sp)
         sp->msl_flags |= MGL_MSL_POINT_SIZE;
     if (strstr(m, "render_target_array_index") || strstr(m, "viewport_array_index"))
         sp->msl_flags |= MGL_MSL_LAYER_VIEWPORT;
+    if (strstr(m, "#if gl_MGLPageChecks\n"))
+        sp->msl_flags |= MGL_MSL_PAGE_CHECKS;
+    // SPIRV-Cross fences its depth fix-up with #ifndef (RUNTIME_CLIP_DEPTH),
+    // renamed by mglFenceMsl
+    if (strstr(m, "#ifndef gl_MGLClipZeroToOne\n"))
+        sp->msl_flags |= MGL_MSL_CLIP_ZERO_TO_ONE;
 }
 
 // Size and alignment of a SPIR-V type as Metal lays it out, erring large;

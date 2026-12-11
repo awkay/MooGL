@@ -18,10 +18,12 @@
  */
 
 #include <dlfcn.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include "mgl_test.h"
 #include "harness.h"
+#include "MGLContext.h"
 
 typedef void (*CommitFn)(GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLboolean);
 
@@ -488,4 +490,597 @@ GPU_TEST(sparse_texture, uncommitted_texels_ignore_atomics_and_stores)
     glDeleteProgram(prog);
     glDeleteTextures(1, &tex);
     free(three);
+}
+
+// A view of a sparse texture is sparse too (ARB_sparse_texture, 8.18: "a view
+// of a sparse texture ... is considered to be sparse"), so through a view the
+// same holds as through the texture: atomics and stores to a page that is not
+// committed do nothing and loads from it read zero, and the committed page
+// takes the atomic.
+GPU_TEST(sparse_texture, a_view_of_a_sparse_texture_keeps_missing_pages_missing)
+{
+    static const char *cs =
+        "#version 450 core\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(r32ui, binding = 0) uniform uimage2D img;\n"
+        "layout(std430, binding = 0) buffer O { uvec4 o; };\n"
+        "void main() {\n"
+        "    uint a = imageAtomicAdd(img, ivec2(5, 5), 7u);\n"
+        "    uint b = imageAtomicAdd(img, ivec2(130, 5), 7u);\n"
+        "    imageStore(img, ivec2(131, 5), uvec4(9u));\n"
+        "    o = uvec4(imageLoad(img, ivec2(5, 5)).x, imageLoad(img, ivec2(130, 5)).x,\n"
+        "              imageLoad(img, ivec2(131, 5)).x, a + b * 1000u);\n"
+        "}\n";
+    CommitFn commit = commitFn();
+    GLuint tex, view, buf, prog, out[4] = { 9, 9, 9, 9 }, *three = fill(3u, 256 * 256);
+    GLint sparse = 0;
+    char log[4096];
+
+    prog = mgl_build_compute_program(cs, log, sizeof log);
+    CHECK_MSG(prog != 0, "compute program did not link: %s", log);
+    if (!prog || !commit)
+    {
+        free(three);
+        return;
+    }
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SPARSE_ARB, GL_TRUE);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, 256, 256);
+    commit(GL_TEXTURE_2D, 0, 0, 0, 0, 128, 256, 1, GL_TRUE);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 128, 256, GL_RED_INTEGER, GL_UNSIGNED_INT, three);
+
+    glGenTextures(1, &view);
+    glTextureView(view, GL_TEXTURE_2D, tex, GL_R32UI, 0, 1, 0, 1);
+    glBindTexture(GL_TEXTURE_2D, view);
+    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SPARSE_ARB, &sparse);
+
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof out, out, GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    glBindImageTexture(0, view, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+    glUseProgram(prog);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof out, out);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    CHECK_MSG(sparse == GL_TRUE, "the view says GL_TEXTURE_SPARSE_ARB %d", sparse);
+    CHECK_MSG(out[0] == 10, "committed texel after the atomic: %u, want 10", out[0]);
+    CHECK_MSG(out[1] == 0, "missing texel after an atomic: %u, want 0", out[1]);
+    CHECK_MSG(out[2] == 0, "missing texel after a store: %u, want 0", out[2]);
+    CHECK_MSG(out[3] == 3, "atomics returned %u, want 3 (3 and 0)", out[3]);
+
+    glUseProgram(0);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &view);
+    glDeleteTextures(1, &tex);
+    free(three);
+}
+
+// The same through a view of the second layer of a sparse array, whose first
+// layer is all committed: the view's pages are the second layer's.
+GPU_TEST(sparse_texture, a_view_of_a_later_layer_takes_that_layers_pages)
+{
+    static const char *cs =
+        "#version 450 core\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(r32ui, binding = 0) uniform uimage2D img;\n"
+        "layout(std430, binding = 0) buffer O { uvec4 o; };\n"
+        "void main() {\n"
+        "    uint a = imageAtomicAdd(img, ivec2(5, 5), 7u);\n"
+        "    imageStore(img, ivec2(131, 5), uvec4(9u));\n"
+        "    o = uvec4(imageLoad(img, ivec2(5, 5)).x, imageLoad(img, ivec2(131, 5)).x, a, 0u);\n"
+        "}\n";
+    CommitFn commit = commitFn();
+    GLuint tex, view, buf, prog, out[4] = { 9, 9, 9, 9 }, *five = fill(5u, 256 * 256), *three = fill(3u, 256 * 256);
+    char log[4096];
+
+    prog = mgl_build_compute_program(cs, log, sizeof log);
+    CHECK_MSG(prog != 0, "compute program did not link: %s", log);
+    if (!prog || !commit)
+    {
+        free(five); free(three);
+        return;
+    }
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, tex);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_SPARSE_ARB, GL_TRUE);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R32UI, 256, 256, 2);
+    commit(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 256, 256, 1, GL_TRUE);
+    commit(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 1, 128, 256, 1, GL_TRUE);
+    glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 256, 256, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, five);
+    glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 1, 128, 256, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, three);
+
+    glGenTextures(1, &view);
+    glTextureView(view, GL_TEXTURE_2D, tex, GL_R32UI, 0, 1, 1, 1);
+
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof out, out, GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    glBindImageTexture(0, view, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+    glUseProgram(prog);
+    glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof out, out);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    CHECK_MSG(out[0] == 10 && out[2] == 3, "committed texel of layer 1: atomic returned %u, then %u; want 3, then 10",
+              out[2], out[0]);
+    CHECK_MSG(out[1] == 0, "missing texel of layer 1 after a store: %u, want 0", out[1]);
+
+    glUseProgram(0);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &view);
+    glDeleteTextures(1, &tex);
+    free(five); free(three);
+}
+
+// ARB_sparse_texture section 8.20.2: a view of a sparse texture is sparse, and
+// committing through it commits its root's pages: the view's level n and
+// layer k are the root's view_min_level + n and view_min_layer + k, and a
+// level in the tail takes the root's whole tail, also outside the view.
+// NUM_SPARSE_LEVELS counts from the view's first level. The commit raised
+// INVALID_OPERATION and the count was 0.
+GPU_TEST(sparse_texture, a_view_commits_its_roots_pages_and_counts_its_own_levels)
+{
+    CommitFn commit = commitFn();
+    GLuint tex, view, *four = fill(4u, 128 * 128 * 2), *six = fill(6u, 64 * 64 * 2), *got = calloc(128 * 128 * 2, 4);
+    GLint levels = -1;
+
+    CHECK(commit != NULL);
+    if (!commit)
+    {
+        free(four); free(six); free(got);
+        return;
+    }
+
+    // levels of 256, 128 and 64 on two layers: 128 square pages, so the
+    // first two levels are sparse and the third is the tail
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, tex);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_SPARSE_ARB, GL_TRUE);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 3, GL_R32UI, 256, 256, 2);
+
+    // the root's levels 1 and 2 of layer 1
+    glGenTextures(1, &view);
+    glTextureView(view, GL_TEXTURE_2D, tex, GL_R32UI, 1, 2, 1, 1);
+    glBindTexture(GL_TEXTURE_2D, view);
+    glGetTexParameteriv(GL_TEXTURE_2D, GL_NUM_SPARSE_LEVELS_ARB, &levels);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_MSG(levels == 1, "NUM_SPARSE_LEVELS of the view: %d, want 1", levels);
+
+    commit(GL_TEXTURE_2D, 0, 0, 0, 0, 128, 128, 1, GL_TRUE);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    commit(GL_TEXTURE_2D, 1, 0, 0, 0, 64, 64, 1, GL_TRUE);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    // checked against the view: it has one layer and two levels
+    commit(GL_TEXTURE_2D, 0, 0, 0, 0, 128, 128, 2, GL_TRUE);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_OPERATION);
+    commit(GL_TEXTURE_2D, 2, 0, 0, 0, 32, 32, 1, GL_TRUE);
+    CHECK_EQ_UINT(glGetError(), GL_INVALID_VALUE);
+
+    // the root's level 1: layer 1 holds what is written, layer 0 has no pages
+    glBindTexture(GL_TEXTURE_2D_ARRAY, tex);
+    glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 1, 0, 0, 0, 128, 128, 2, GL_RED_INTEGER, GL_UNSIGNED_INT, four);
+    glGetTexImage(GL_TEXTURE_2D_ARRAY, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+    CHECK_EQ_INT(countValue(got + 128 * 128, 128, 0, 0, 128, 128, 4u), 128 * 128);
+    CHECK_EQ_INT(countValue(got, 128, 0, 0, 128, 128, 4u), 0);
+
+    // the root's tail, on layer 0 too, which the view does not reach
+    glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 2, 0, 0, 0, 64, 64, 2, GL_RED_INTEGER, GL_UNSIGNED_INT, six);
+    memset(got, 0, 64 * 64 * 2 * 4);
+    glGetTexImage(GL_TEXTURE_2D_ARRAY, 2, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+    CHECK_EQ_INT(countValue(got, 64, 0, 0, 64, 128, 6u), 64 * 64 * 2);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteTextures(1, &view);
+    glDeleteTextures(1, &tex);
+    free(four); free(six); free(got);
+}
+
+// The shader the next tests run, as a kernel or a fragment stage: a store to
+// texel (131, 5), in the second page across, then a load of it and of (5, 5)
+// in the first. o.x is what the store left at (131, 5), o.y the first page.
+#define PAGE_PROBE_BODY \
+    "    imageStore(img, ivec2(131, 5), uvec4(9u));\n" \
+    "    o = uvec4(imageLoad(img, ivec2(131, 5)).x, imageLoad(img, ivec2(5, 5)).x, 0u, 0u);\n"
+
+// a 256x256 R32UI texture holding 3, sparse with only its left half committed,
+// or plain
+static GLuint pageProbeTexture(CommitFn commit, bool sparse)
+{
+    GLuint tex, *three = fill(3u, 256 * 256);
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    if (sparse)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SPARSE_ARB, GL_TRUE);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, 256, 256);
+    if (sparse)
+    {
+        commit(GL_TEXTURE_2D, 0, 0, 0, 0, 128, 256, 1, GL_TRUE);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 128, 256, GL_RED_INTEGER, GL_UNSIGNED_INT, three);
+    }
+    else
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 256, GL_RED_INTEGER, GL_UNSIGNED_INT, three);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    free(three);
+    return tex;
+}
+
+// one run of the bound program over unit 0 holding tex: compute when
+// target is NULL, else a draw of the quad into it
+static void pageProbeRun(GLuint tex, GLuint buf, const MGLTestTarget *target, GLuint out[4])
+{
+    static const GLuint nine[4] = { 99, 99, 99, 99 };
+
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+    glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof nine, nine);
+    glBindImageTexture(0, tex, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+    if (target)
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+    else
+        glDispatchCompute(1, 1, 1);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 4 * sizeof(GLuint), out);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+// One program, its unit holding a plain texture, then a sparse one, then the
+// plain one again, with nothing else changed between runs. A stage runs
+// without its page checks while no unit it uses needs them, so the run on the
+// sparse texture has to switch to the checked function and the next one back:
+// on the sparse texture the store to the missing page is ignored and loads as
+// zero (ARB_sparse_texture2), on the plain one it lands.
+static void pageProbeAcrossUnits(bool draw)
+{
+    static const char *cs =
+        "#version 450 core\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(r32ui, binding = 0) uniform uimage2D img;\n"
+        "layout(std430, binding = 0) buffer O { uvec4 o; };\n"
+        "void main() {\n" PAGE_PROBE_BODY "}\n";
+    static const char *vs =
+        "#version 450 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    // a draw into a third of the target writes its own o
+    static const char *fs =
+        "#version 450 core\n"
+        "layout(r32ui, binding = 0) uniform uimage2D img;\n"
+        "layout(std430, binding = 0) buffer O { uvec4 r[3]; };\n"
+        "out vec4 c;\n"
+        "void main() {\n"
+        "    uvec4 o;\n" PAGE_PROBE_BODY
+        "    r[int(gl_FragCoord.x)] = o;\n"
+        "    c = vec4(1.0);\n}\n";
+    static const char *what[3] = { "plain", "sparse", "plain again" };
+    CommitFn commit = commitFn();
+    MGLTestTarget t;
+    GLuint plain, sparse, buf, prog, vao = 0, vbo = 0, out[12];
+    char log[4096];
+
+    if (!commit)
+        return;
+    prog = draw ? mgl_build_program(vs, fs, log, sizeof log) : mgl_build_compute_program(cs, log, sizeof log);
+    CHECK_MSG(prog != 0, "program did not link: %s", log);
+    if (!prog)
+        return;
+    if (draw && !mgl_target_create(&t, 3, 1, GL_RGBA8, 0)) { glDeleteProgram(prog); SKIP("no target"); }
+
+    plain = pageProbeTexture(commit, false);
+    sparse = pageProbeTexture(commit, true);
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof out, NULL, GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    if (draw)
+    {
+        mgl_target_bind(&t);
+        vao = mgl_fullscreen_quad(&vbo);
+    }
+    glUseProgram(prog);
+
+    // a dispatch is read back after each; the draws go into one pass, a pixel
+    // each, and are read back together, so that nothing but the unit changes
+    // from one draw to the next
+    for (int k = 0; k < 3; k++)
+    {
+        if (draw)
+        {
+            glViewport(k, 0, 1, 1);
+            glBindImageTexture(0, k == 1 ? sparse : plain, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            continue;
+        }
+        pageProbeRun(k == 1 ? sparse : plain, buf, NULL, out + 4 * k);
+    }
+    if (draw)
+    {
+        glMemoryBarrier(GL_ALL_BARRIER_BITS);
+        glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof out, out);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    }
+    for (int k = 0; k < 3; k++)
+        CHECK_MSG(out[4 * k] == (k == 1 ? 0u : 9u) && out[4 * k + 1] == 3u, "%s %s: o = %u, %u - want %u, 3",
+                  draw ? "draw" : "dispatch", what[k], out[4 * k], out[4 * k + 1], k == 1 ? 0u : 9u);
+
+    glUseProgram(0);
+    if (draw)
+    {
+        glDeleteVertexArrays(1, &vao);
+        glDeleteBuffers(1, &vbo);
+        mgl_target_destroy(&t);
+    }
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &plain);
+    glDeleteTextures(1, &sparse);
+}
+
+GPU_TEST(sparse_texture, one_kernel_follows_its_unit_from_plain_to_sparse_and_back)
+{
+    pageProbeAcrossUnits(false);
+}
+
+GPU_TEST(sparse_texture, one_draw_program_follows_its_unit_from_plain_to_sparse_and_back)
+{
+    pageProbeAcrossUnits(true);
+}
+
+// One kernel and one sparse texture; the page under (131, 5) is committed,
+// then decommitted, between dispatches. The store lands while the page is
+// there and is ignored once it is gone.
+GPU_TEST(sparse_texture, a_store_follows_commitment_between_dispatches)
+{
+    static const char *cs =
+        "#version 450 core\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(r32ui, binding = 0) uniform uimage2D img;\n"
+        "layout(std430, binding = 0) buffer O { uvec4 o; };\n"
+        "void main() {\n" PAGE_PROBE_BODY "}\n";
+    static const char *what[3] = { "missing", "committed", "decommitted" };
+    CommitFn commit = commitFn();
+    GLuint tex, buf, prog, out[4];
+    char log[4096];
+
+    if (!commit)
+        return;
+    prog = mgl_build_compute_program(cs, log, sizeof log);
+    CHECK_MSG(prog != 0, "compute program did not link: %s", log);
+    if (!prog)
+        return;
+
+    tex = pageProbeTexture(commit, true);
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 4 * sizeof(GLuint), NULL, GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    glUseProgram(prog);
+
+    for (int k = 0; k < 3; k++)
+    {
+        if (k > 0)
+        {
+            glBindTexture(GL_TEXTURE_2D, tex);
+            commit(GL_TEXTURE_2D, 0, 128, 0, 0, 128, 128, 1, k == 1 ? GL_TRUE : GL_FALSE);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+        pageProbeRun(tex, buf, NULL, out);
+        CHECK_MSG(out[0] == (k == 1 ? 9u : 0u) && out[1] == 3u, "page %s: o = %u, %u - want %u, 3",
+                  what[k], out[0], out[1], k == 1 ? 9u : 0u);
+    }
+
+    glUseProgram(0);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &tex);
+}
+
+// A stage whose page-checked function cannot be compiled is not run in its
+// plain form on a sparse unit, which would let the store to the missing page
+// land: the dispatch, or the draw, is left out, with no GL error. Ran plain,
+// storing 9. Sources of their own: a variant compiled before would be reused.
+GPU_TEST(sparse_texture, a_run_whose_checked_form_cannot_be_compiled_is_left_out)
+{
+    static const char *cs =
+        "#version 450 core\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(r32ui, binding = 0) uniform uimage2D img;\n"
+        "layout(std430, binding = 0) buffer O { uvec4 o; };\n"
+        "void main() {\n" PAGE_PROBE_BODY "    o.w = 41u;\n}\n";
+    static const char *vs =
+        "#version 450 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 450 core\n"
+        "layout(r32ui, binding = 0) uniform uimage2D img;\n"
+        "layout(std430, binding = 0) buffer O { uvec4 o; };\n"
+        "out vec4 c;\n"
+        "void main() {\n" PAGE_PROBE_BODY "    o.w = 43u;\n    c = vec4(1.0);\n}\n";
+    CommitFn commit = commitFn();
+    MGLTestTarget t;
+    GLuint tex, buf, kern, prog, vao, vbo, out[4];
+    char log[4096];
+
+    if (!commit)
+        return;
+    kern = mgl_build_compute_program(cs, log, sizeof log);
+    CHECK_MSG(kern != 0, "compute program did not link: %s", log);
+    prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "program did not link: %s", log);
+    if (!kern || !prog || !mgl_target_create(&t, 1, 1, GL_RGBA8, 0))
+        return;
+
+    tex = pageProbeTexture(commit, true);
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 4 * sizeof(GLuint), NULL, GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    mgl_target_bind(&t);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    MGLset(NULL, MGL_TEST_FAIL_FN_VARIANTS, 1);
+    glUseProgram(kern);
+    pageProbeRun(tex, buf, NULL, out);
+    CHECK_MSG(out[0] == 99u && out[3] == 99u, "dispatch: o = %u, %u, %u, %u - want it left out (99)",
+              out[0], out[1], out[2], out[3]);
+    glUseProgram(prog);
+    pageProbeRun(tex, buf, &t, out);
+    CHECK_MSG(out[0] == 99u && out[3] == 99u, "draw: o = %u, %u, %u, %u - want it left out (99)",
+              out[0], out[1], out[2], out[3]);
+    MGLset(NULL, MGL_TEST_FAIL_FN_VARIANTS, 0);
+
+    glUseProgram(0);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(kern);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &tex);
+}
+
+// The page checks are fenced under a preprocessor macro in the generated MSL,
+// and an application identifier reaches the MSL under its own name, so one
+// spelled like the macro was turned into the macro's value: the stage stopped
+// linking ("Metal rejected the generated MSL"), or its checked form stopped
+// compiling. The macro is named gl_MGL...: an application cannot declare such
+// a name (GLSL 4.60 section 3.7), and its old name is an ordinary identifier.
+// Each spelling is tried as a uniform, a function and a local, in a kernel and
+// a fragment stage, on a plain unit and on a sparse one (the checked form).
+GPU_TEST(sparse_texture, application_names_do_not_collide_with_the_page_check_macro)
+{
+    static const char *names[] = { "MGL_PAGE_CHECKS", "gl_MGLPageChecks" };
+    // each leaves o.z = 7
+    static const char *const decl[3] = { "uniform uint %s;\n", "uint %s(uint v) { return v + 7u; }\n", "" };
+    static const char *const use[3] = {
+        "    o.z = %s + 7u;\n", "    o.z = %s(0u);\n",
+        "    uint %s = imageLoad(img, ivec2(5, 5)).x + 4u;\n    o.z = %s;\n",
+    };
+    static const char *vs =
+        "#version 450 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    CommitFn commit = commitFn();
+    MGLTestTarget t;
+    GLuint plain, sparse, buf, vao, vbo, out[4];
+
+    if (!commit || !mgl_target_create(&t, 1, 1, GL_RGBA8, 0))
+        return;
+    plain = pageProbeTexture(commit, false);
+    sparse = pageProbeTexture(commit, true);
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 4 * sizeof(GLuint), NULL, GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    mgl_target_bind(&t);
+    vao = mgl_fullscreen_quad(&vbo);
+
+    for (int n = 0; n < 2; n++)
+        for (int k = 0; k < 3; k++)
+            for (int draw = 0; draw < 2; draw++)
+            {
+                char d[128], u[256], src[2048], log[4096];
+                const char *id = names[n];
+                GLuint prog;
+
+                snprintf(d, sizeof d, decl[k], id);
+                snprintf(u, sizeof u, use[k], id, id);
+                snprintf(src, sizeof src,
+                         "#version 450 core\n%s"
+                         "layout(r32ui, binding = 0) uniform uimage2D img;\n"
+                         "layout(std430, binding = 0) buffer O { uvec4 o; };\n%s%s"
+                         "void main() {\n" PAGE_PROBE_BODY "%s%s}\n",
+                         draw ? "" : "layout(local_size_x = 1) in;\n", draw ? "out vec4 c;\n" : "", d, u,
+                         draw ? "    c = vec4(1.0);\n" : "");
+                prog = draw ? mgl_build_program(vs, src, log, sizeof log)
+                            : mgl_build_compute_program(src, log, sizeof log);
+                mgl_drain_errors();
+
+                // gl_ names are the GL's own: declaring one is an error
+                if (n == 1)
+                {
+                    CHECK_MSG(prog == 0, "%s as a %s in a %s: built, want a compile error (GLSL 4.60 3.7)",
+                              id, k == 0 ? "uniform" : k == 1 ? "function" : "local", draw ? "draw" : "kernel");
+                    if (prog)
+                        glDeleteProgram(prog);
+                    continue;
+                }
+                CHECK_MSG(prog != 0, "%s as a %s in a %s did not link: %s", id,
+                          k == 0 ? "uniform" : k == 1 ? "function" : "local", draw ? "draw" : "kernel", log);
+                if (!prog)
+                    continue;
+
+                glUseProgram(prog);
+                for (int s = 0; s < 2; s++)
+                {
+                    pageProbeRun(s ? sparse : plain, buf, draw ? &t : NULL, out);
+                    CHECK_MSG(out[0] == (s ? 0u : 9u) && out[1] == 3u && out[2] == 7u,
+                              "%s as a %s in a %s, %s unit: o = %u, %u, %u - want %u, 3, 7", id,
+                              k == 0 ? "uniform" : k == 1 ? "function" : "local", draw ? "draw" : "kernel",
+                              s ? "sparse" : "plain", out[0], out[1], out[2], s ? 0u : 9u);
+                }
+                glUseProgram(0);
+                glDeleteProgram(prog);
+            }
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&t);
+    glDeleteBuffers(1, &buf);
+    glDeleteTextures(1, &plain);
+    glDeleteTextures(1, &sparse);
+}
+
+// MGL_TEST_PAGE_CHECKS_OFF makes every stage skip its page checks: the wrong
+// choice. The store to the missing page then lands, which is what the tests
+// above would catch.
+GPU_TEST(sparse_texture, the_page_checks_off_switch_lets_a_missing_page_store_through)
+{
+    static const char *cs =
+        "#version 450 core\n"
+        "layout(local_size_x = 1) in;\n"
+        "layout(r32ui, binding = 0) uniform uimage2D img;\n"
+        "layout(std430, binding = 0) buffer O { uvec4 o; };\n"
+        "void main() {\n" PAGE_PROBE_BODY "}\n";
+    CommitFn commit = commitFn();
+    GLuint tex, buf, prog, out[4];
+    char log[4096];
+
+    if (!commit)
+        return;
+    prog = mgl_build_compute_program(cs, log, sizeof log);
+    CHECK_MSG(prog != 0, "compute program did not link: %s", log);
+    if (!prog)
+        return;
+
+    tex = pageProbeTexture(commit, true);
+    glGenBuffers(1, &buf);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, 4 * sizeof(GLuint), NULL, GL_DYNAMIC_COPY);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
+    glUseProgram(prog);
+
+    MGLset(NULL, MGL_TEST_PAGE_CHECKS_OFF, 1);
+    pageProbeRun(tex, buf, NULL, out);
+    MGLset(NULL, MGL_TEST_PAGE_CHECKS_OFF, 0);
+    CHECK_MSG(out[0] == 9u, "with the checks off the store to the missing page read back %u, want 9", out[0]);
+
+    pageProbeRun(tex, buf, NULL, out);
+    CHECK_MSG(out[0] == 0u, "with the checks back on it read back %u, want 0", out[0]);
+
+    glUseProgram(0);
+    glDeleteBuffers(1, &buf);
+    glDeleteProgram(prog);
+    glDeleteTextures(1, &tex);
 }

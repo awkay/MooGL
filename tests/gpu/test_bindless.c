@@ -108,6 +108,63 @@ GPU_TEST(bindless, handles_follow_the_rules)
     glDeleteTextures(1, &tex);
 }
 
+// ARB_bindless_texture's errors for GetImageHandleARB: INVALID_VALUE for a
+// level whose image does not exist, or for one layer (layered FALSE) at or
+// past the layers of the image at that level, which for a target without
+// layers is one; INVALID_OPERATION for an incomplete texture, or for
+// layered TRUE on a target other than 3D, 1D array, 2D array, cube map and
+// cube map array. Each returns zero. They were all handles, which then
+// reached a level or layer clamped into range.
+GPU_TEST(bindless, image_handles_need_a_level_and_layer_that_exist_of_a_complete_texture)
+{
+    static const struct { GLenum target; GLint level; GLboolean layered; GLint layer; GLenum error; const char *what; } c[] = {
+        { GL_TEXTURE_2D_ARRAY, 1, GL_FALSE, 2, GL_NO_ERROR, "last layer of the last level of a 3-layer array" },
+        { GL_TEXTURE_2D_ARRAY, 2, GL_FALSE, 0, GL_INVALID_VALUE, "level 2 of a 2-level array" },
+        { GL_TEXTURE_2D_ARRAY, 0, GL_FALSE, 3, GL_INVALID_VALUE, "layer 3 of a 3-layer array" },
+        { GL_TEXTURE_2D_ARRAY, 0, GL_TRUE, 3, GL_NO_ERROR, "a whole array level, layer ignored" },
+        { GL_TEXTURE_3D, 1, GL_FALSE, 1, GL_NO_ERROR, "slice 1 of level 1 (depth 2) of a 3D texture" },
+        { GL_TEXTURE_3D, 1, GL_FALSE, 2, GL_INVALID_VALUE, "slice 2 of level 1 (depth 2) of a 3D texture" },
+        { GL_TEXTURE_CUBE_MAP, 0, GL_FALSE, 5, GL_NO_ERROR, "face 5 of a cube map" },
+        { GL_TEXTURE_CUBE_MAP, 0, GL_FALSE, 6, GL_INVALID_VALUE, "face 6 of a cube map" },
+        { GL_TEXTURE_2D, 0, GL_FALSE, 1, GL_INVALID_VALUE, "layer 1 of a 2D texture" },
+        { GL_TEXTURE_2D, 0, GL_TRUE, 0, GL_INVALID_OPERATION, "a 2D texture taken layered" },
+        { 0, 0, GL_FALSE, 0, GL_INVALID_OPERATION, "an incomplete texture" },
+    };
+    GLuint tex[5];
+
+    if (!hasBindless())
+        SKIP("no GL_ARB_bindless_texture");
+
+    glGenTextures(5, tex);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, tex[0]);
+    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 2, GL_RGBA8, 4, 4, 3);
+    glBindTexture(GL_TEXTURE_3D, tex[1]);
+    glTexStorage3D(GL_TEXTURE_3D, 2, GL_RGBA8, 4, 4, 4);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, tex[2]);
+    glTexStorage2D(GL_TEXTURE_CUBE_MAP, 1, GL_RGBA8, 4, 4);
+    glBindTexture(GL_TEXTURE_2D, tex[3]);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 4, 4);
+    // one level, and a minification filter that wants mipmaps
+    glBindTexture(GL_TEXTURE_2D, tex[4]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    for (size_t i = 0; i < sizeof c / sizeof c[0]; i++)
+    {
+        GLuint t = c[i].target == GL_TEXTURE_2D_ARRAY ? tex[0] : c[i].target == GL_TEXTURE_3D ? tex[1] :
+                   c[i].target == GL_TEXTURE_CUBE_MAP ? tex[2] : c[i].target == GL_TEXTURE_2D ? tex[3] : tex[4];
+        GLuint64 h = glGetImageHandleARB(t, c[i].level, c[i].layered, c[i].layer, GL_RGBA8);
+        GLenum e = mgl_drain_errors();
+
+        CHECK_MSG(e == c[i].error, "%s: error 0x%x, want 0x%x", c[i].what, e, c[i].error);
+        CHECK_MSG((h != 0) == (c[i].error == GL_NO_ERROR), "%s: handle %s", c[i].what, h ? "given" : "zero");
+    }
+
+    glDeleteTextures(5, tex);
+}
+
 // Handles reach the shader three ways: in a uniform block, in a storage block
 // indexed by a value the GPU picks, and built from a plain uvec2 uniform.
 GPU_TEST(bindless, compute_samples_through_handles)
@@ -643,6 +700,8 @@ GPU_TEST(bindless, a_texture_or_sampler_with_a_handle_cannot_be_redefined)
     glGenTextures(1, &img);
     glBindTexture(GL_TEXTURE_2D, img);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    // complete, or there is no image handle (ARB_bindless_texture)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     hi = glGetImageHandleARB(img, 0, GL_FALSE, 0, GL_RGBA8);
     CHECK(hi != 0);
     REFUSED(glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL));

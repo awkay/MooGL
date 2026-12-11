@@ -47,6 +47,8 @@ extern void init_dispatch(GLMContext ctx);
 __thread GLMContext _ctx = NULL;
 static GLMContext _last_ctx = NULL;
 
+uint32_t mgl_fn_variants_live;
+
 /* Declared in MGLRenderer.m */
 extern void* CppCreateMGLRendererHeadless(void *glm_ctx);
 
@@ -572,7 +574,9 @@ void MGLset(GLMContext ctx, GLenum param, GLuint value)
         case MGL_TEST_SHOWN_TEXTURE: ctx->test_shown_texture = value; break;
         case MGL_TEST_UPSCALER_FAILS: ctx->test_upscaler_fails = value; break;
         case MGL_TEST_FAIL_COMPLETIONS: ctx->test_fail_completions = value; break;
+        case MGL_TEST_PAGE_CHECKS_OFF: ctx->test_page_checks_off = value != 0; ctx->state.dirty_bits |= DIRTY_IMAGE_UNIT_STATE; break;
         case MGL_TEST_FAIL_COMPLETION_CODE: ctx->test_fail_code = value; break;
+        case MGL_TEST_FAIL_FN_VARIANTS: ctx->test_fail_fn_variants = value; break;
         case MGL_SWAP_UNDEFINED: ctx->swap_undefined = value != 0; break;
     }
 }
@@ -767,6 +771,8 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
         case MGL_STAT_QUEUE_RESETS: *data = ctx->stats.queue_resets; break;
         case MGL_STAT_IGNORED_QUEUE_COMMITS: *data = ctx->stats.ignored_queue_commits; break;
         case MGL_STAT_ATOMIC_ORDERINGS: *data = ctx->stats.atomic_orderings; break;
+        case MGL_STAT_FN_VARIANT_COMPILES: *data = ctx->stats.fn_variant_compiles; break;
+        case MGL_STAT_FN_VARIANTS_LIVE: *data = __atomic_load_n(&mgl_fn_variants_live, __ATOMIC_RELAXED); break;
 
         default:
             // MGLget is an MGL entry point, not GL, so there is no error to set

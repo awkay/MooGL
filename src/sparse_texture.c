@@ -156,9 +156,22 @@ bool mglSparseTexObjectParam(const Texture *tex, GLenum pname, GLint *out)
 {
     switch (pname)
     {
-        case GL_TEXTURE_SPARSE_ARB: *out = tex->sparse; return true;
+        // a view of a sparse texture is sparse (8.18)
+        case GL_TEXTURE_SPARSE_ARB: *out = mglTexIsSparse(tex); return true;
         case GL_VIRTUAL_PAGE_SIZE_INDEX_ARB: *out = tex->page_index; return true;
-        case GL_NUM_SPARSE_LEVELS_ARB: *out = (GLint)tex->sparse_levels; return true;
+        // a view counts from its first level: the root's levels before it
+        // are not the view's, and from the root's tail on it has none
+        case GL_NUM_SPARSE_LEVELS_ARB:
+            if (tex->view_of)
+            {
+                GLuint n = tex->view_of->sparse ? tex->view_of->sparse_levels : 0;
+
+                n = n > tex->view_min_level ? n - tex->view_min_level : 0;
+                *out = (GLint)(n < tex->mipmap_levels ? n : tex->mipmap_levels);
+            }
+            else
+                *out = (GLint)tex->sparse_levels;
+            return true;
     }
 
     return false;
@@ -285,13 +298,20 @@ size_t mglSparseUnitPages(GLMContext ctx, Texture *tex, GLint level, GLuint base
     return words;
 }
 
+// ARB_sparse_texture section 8.20.2: a view of a sparse texture is sparse,
+// and committing through it commits its root's pages. The region is checked
+// against the view (its level and layer counts, its level sizes), then moved
+// to the root: the view's level n is the root's view_min_level + n, its layer
+// k the root's view_min_layer + k. A level in the root's tail takes the whole
+// tail with it, also the parts outside the view.
 static void pageCommitment(GLMContext ctx, Texture *tex, GLint level, GLint x, GLint y, GLint z,
                            GLsizei w, GLsizei h, GLsizei d, GLboolean commit)
 {
+    Texture *root = tex->view_of ? tex->view_of : tex;
     GLint page[3];
     GLuint lw, lh, ld;
 
-    ERROR_CHECK_RETURN(tex->immutable_storage && tex->sparse, GL_INVALID_OPERATION);
+    ERROR_CHECK_RETURN(tex->immutable_storage && root->sparse, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(level >= 0 && (GLuint)level < tex->mipmap_levels, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(x >= 0 && y >= 0 && z >= 0 && w >= 0 && h >= 0 && d >= 0, GL_INVALID_VALUE);
 
@@ -302,7 +322,7 @@ static void pageCommitment(GLMContext ctx, Texture *tex, GLint level, GLint x, G
     ERROR_CHECK_RETURN((GLuint)(x + w) <= lw && (GLuint)(y + h) <= lh && (GLuint)(z + d) <= ld,
                        GL_INVALID_OPERATION);
 
-    mglSparsePageSize(ctx, tex->target, tex->internalformat, tex->samples, page);
+    mglSparsePageSize(ctx, root->target, root->internalformat, root->samples, page);
 
     ERROR_CHECK_RETURN(x % page[0] == 0 && y % page[1] == 0 && z % page[2] == 0, GL_INVALID_VALUE);
     ERROR_CHECK_RETURN(w % page[0] == 0 || (GLuint)(x + w) == lw, GL_INVALID_OPERATION);
@@ -311,6 +331,14 @@ static void pageCommitment(GLMContext ctx, Texture *tex, GLint level, GLint x, G
 
     if (w == 0 || h == 0 || d == 0)
         return;
+
+    if (tex->view_of)
+    {
+        level += (GLint)tex->view_min_level;
+        if (root->target != GL_TEXTURE_3D)
+            z += (GLint)tex->view_min_layer;
+        tex = root;
+    }
 
     if (!tex->mtl_data)
         ctx->mtl_funcs.mtlBindTexture(ctx, tex);

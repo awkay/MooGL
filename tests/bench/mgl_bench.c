@@ -50,6 +50,7 @@ extern const BenchScenario bench_draws_texture_switch;
 extern const BenchScenario bench_draws_same_state;
 extern const BenchScenario bench_draws_uniforms;
 extern const BenchScenario bench_draws_uniform_table;
+extern const BenchScenario bench_draws_image_units;
 extern const BenchScenario bench_vao_switch_same_program;
 extern const BenchScenario bench_program_switch_30;
 extern const BenchScenario bench_program_switch_every;
@@ -80,6 +81,8 @@ extern const BenchScenario bench_gpu_fill_2560_x1;
 extern const BenchScenario bench_gpu_fill_2560_x4;
 extern const BenchScenario bench_gpu_fill_2560_x16;
 extern const BenchScenario bench_gpu_fill_2560_x64;
+extern const BenchScenario bench_gpu_image_compute_2560;
+extern const BenchScenario bench_gpu_image_fragment_2560;
 extern const BenchScenario bench_viewpoint_like_2560;
 extern const BenchScenario bench_gbuffer_reentry;
 extern const BenchScenario bench_gbuffer_reentry_once;
@@ -112,6 +115,7 @@ static const BenchScenario *const kScenarios[] = {
     &bench_draws_same_state,
     &bench_draws_uniforms,
     &bench_draws_uniform_table,
+    &bench_draws_image_units,
     &bench_vao_switch_same_program,
     &bench_program_switch_30,
     &bench_program_switch_every,
@@ -147,6 +151,8 @@ static const BenchScenario *const kScenarios[] = {
     &bench_swap_full_redraw_clear,
     &bench_swap_full_redraw_invalidate,
     &bench_swap_full_redraw_blit,
+    &bench_gpu_image_compute_2560,
+    &bench_gpu_image_fragment_2560,
     &bench_viewpoint_like_2560,
     &bench_gbuffer_reentry,
     &bench_gbuffer_reentry_once,
@@ -207,6 +213,8 @@ static const struct { GLenum id; const char *name; } kStats[] = {
     { MGL_STAT_QUEUE_RESETS, "queue_resets" },
     { MGL_STAT_IGNORED_QUEUE_COMMITS, "ignored_queue_commits" },
     { MGL_STAT_ATOMIC_ORDERINGS, "atomic_orderings" },
+    { MGL_STAT_FN_VARIANT_COMPILES, "fn_variant_compiles" },
+    { MGL_STAT_FN_VARIANTS_LIVE, "fn_variants_live" },
     { MGL_STAT_GPU_UNION_NS, "gpu_union_ns" },
 };
 

@@ -664,6 +664,14 @@ static inline bool mglLevelCPUOnly(const Texture *tex, GLint level)
            ((GLuint)level >= tex->mipmap_levels || (level < 32 && (tex->mismatched_levels >> level & 1)));
 }
 
+// A view of a sparse texture "is considered to be sparse" (ARB_sparse_texture,
+// section 8.18): its Metal texture is a view of the sparse one, which shaders
+// cannot write on these GPUs, and it has the root's pages
+static inline bool mglTexIsSparse(const Texture *tex)
+{
+    return tex->sparse || (tex->view_of && tex->view_of->sparse);
+}
+
 #define MGL_MAX_SPARSE_SIZE     16384
 #define MGL_MAX_SPARSE_3D_SIZE  2048
 #define MGL_MAX_SPARSE_LAYERS   2048
@@ -672,7 +680,9 @@ static inline bool mglLevelCPUOnly(const Texture *tex, GLint level)
 // GL 4.6 section 8.17; textures.c
 bool mglTextureSamplingComplete(Texture *tex, const TextureParameter *sampler);
 bool mglTexParamTarget(GLenum target);
-bool mglImageUnitValid(Texture *tex, GLuint level);
+struct ImageUnit_t;
+bool mglImageUnitValid(const struct ImageUnit_t *iu);
+GLuint mglImageLayers(const Texture *tex, GLuint level);
 
 typedef struct TextureUnit_t {
     Texture *textures[_MAX_TEXTURE_TYPES];
@@ -823,6 +833,10 @@ int mglTessellate(int domain, int spacing, bool point_mode, bool cw,
 
 struct Program_t;
 bool mglBuildSampleRateFragment(struct GLMContextRec_t *ctx, struct Program_t *pptr);
+// head and then msl with its fences in place: the sparse-page check fenced
+// under gl_MGLPageChecks, SPIRV-Cross's depth fix-up under gl_MGLClipZeroToOne
+// (program.c)
+char *mglFenceMsl(const char *head, const char *msl);
 bool mglBuildBothBuffersFragment(struct GLMContextRec_t *ctx, struct Program_t *pptr);
 
 // a compatibility context's line width, for a geometry stage's lines
@@ -1148,6 +1162,47 @@ typedef struct Shader_t {
 #define MGL_MSL_POINT_SIZE      0x4
 #define MGL_MSL_LAYER_VIEWPORT  0x8     // writes render_target_array_index or viewport_array_index
 
+// A macro set: the macros a stage's MSL is compiled with beyond the plain
+// function, a bit each. Each switches on code the MSL fences under it, and is
+// set only where a draw needs that code; functionFor:macros: (MGLRenderer.m)
+// compiles and keeps the variants. MGL_FN_MACRO_NAMES gives the names by bit.
+// A new one takes the next bit, its name, and its MGL_MSL_FENCES flag below;
+// mslCacheKey (program.c) hashes the names, so MSL cached with fewer fences
+// is never read for a build with more.
+//
+// Every name here, and every other macro a fence defines or tests, starts
+// with gl_MGL. The MSL holds the application's identifiers under their own
+// names, so a macro an application could also name would turn its uniform,
+// function or local into the macro's value, and the stage would stop
+// compiling (MGL_PAGE_CHECKS and SPV_CLIP_ZERO_TO_ONE did). GLSL 4.60 section
+// 3.7 makes declaring an identifier that starts with "gl_" a compile-time
+// error; names containing "__" are only reserved, an application may still
+// declare one. SPIRV-Cross's own gl_ names are fixed built-in names
+// (gl_Position, gl_MeshVerticesEXT, ...), none starting gl_MGL.
+#define MGL_FN_PAGE_CHECKS       0x1    // gl_MGLPageChecks: storage images' sparse-page checks (mglFenceMsl)
+#define MGL_FN_CLIP_ZERO_TO_ONE  0x2    // gl_MGLClipZeroToOne: SPIRV-Cross's depth fix-up left out (glClipControl)
+#define MGL_FN_MACRO_COUNT       2      // at most 4: the MGL_MSL_FENCES flags take 4 bits
+#define MGL_FN_MACROS            ((1u << MGL_FN_MACRO_COUNT) - 1)
+#define MGL_FN_MACRO_NAMES       { "gl_MGLPageChecks", "gl_MGLClipZeroToOne" }
+#define MGL_FN_MACRO_PREFIX      "gl_MGL"   // every fence macro's, see above
+// the KHR_debug id of the report of a variant that could not be compiled
+// (functionFor:macros:): told once per function and macro set
+#define MGL_FN_VARIANT_FAILED    0x4D474C01u   // "MGL" 1
+// compiles of one variant that failed without a compiler error (the compiler
+// service gone, say) before it is taken as failed for good
+#define MGL_FN_VARIANT_TRIES     3
+struct GLMContextRec_t;
+// a debug message from the driver itself, as KHR_debug has them (error.c)
+void mglDebugEmit(struct GLMContextRec_t *ctx, GLenum source, GLenum type, GLuint id, GLenum severity,
+                  const char *text);
+
+// msl_flags: the macros of a set the MSL fences anything under, so a set asked
+// of a stage is cut to what it can change: (msl_flags >> 4) & MGL_FN_MACROS
+#define MGL_MSL_FENCES_SHIFT     4
+#define MGL_MSL_FENCES(m)        ((m) << MGL_MSL_FENCES_SHIFT)
+#define MGL_MSL_PAGE_CHECKS      MGL_MSL_FENCES(MGL_FN_PAGE_CHECKS)        // 0x10
+#define MGL_MSL_CLIP_ZERO_TO_ONE MGL_MSL_FENCES(MGL_FN_CLIP_ZERO_TO_ONE)   // 0x20
+
 typedef struct Spirv_t {
     GLuint stage;
     size_t size;
@@ -1472,6 +1527,12 @@ typedef struct Program_t {
     // the stage as the preprocessor left it, which is what declares what
     char   *stage_pp_src[_MAX_SHADER_TYPES];
     GLuint  link_serial;
+    // for each macro the renderer selects per stage (kFnSelectors, by index),
+    // the stages whose MSL fences it, a bit per stage in the low word, worked
+    // out once per link: valid while the high word is link_serial + 1. One
+    // word each, read and written atomically, since two contexts of a share
+    // group may work it out at once.
+    uint64_t fn_stages[MGL_FN_MACRO_COUNT];
     // moves with every link and every glUniformBlockBinding or
     // glShaderStorageBlockBinding, in any context of the share group, to a
     // number no other has had (mglNextMapsSerial): the renderer's buffer maps
@@ -2092,6 +2153,8 @@ bool mglSparsePageSize(GLMContext ctx, GLenum target, GLenum internalformat, GLs
 GLint mglSparseFormatQuery(GLMContext ctx, GLenum target, GLenum internalformat, GLenum pname);
 bool mglSparseTexParam(Texture *tex, GLenum pname, GLint v, GLenum *err);
 bool mglSparseTexObjectParam(const Texture *tex, GLenum pname, GLint *out);
+// function variants alive in the process (MGL_STAT_FN_VARIANTS_LIVE)
+extern uint32_t mgl_fn_variants_live;
 size_t mglSparseUnitPages(GLMContext ctx, Texture *tex, GLint level, GLuint base_layer, GLuint *out, size_t cap);
 GLenum mglSparseStorageError(GLMContext ctx, Texture *tex, GLsizei levels, GLenum internalformat,
                              GLsizei width, GLsizei height, GLsizei depth);
@@ -2314,10 +2377,17 @@ typedef struct GLMContextRec_t {
     // buffers committed are reported complete with an error, the way the
     // system reports one it killed for hanging the GPU
     uint32_t    test_fail_completions;
+    // MGL_TEST_PAGE_CHECKS_OFF (MGLset): pageCheckStages: answers none,
+    // the wrong choice the page-check tests must catch
+    bool        test_page_checks_off;
     // MGL_TEST_FAIL_COMPLETION_CODE (MGLset): the MTLCommandBufferError they
     // report; 4 (ignored) also leaves out the fence signals they carry, as a
     // buffer the system ignores never signals
     uint32_t    test_fail_code;
+    // MGL_TEST_FAIL_FN_VARIANTS (MGLset): functionFor:macros: takes every
+    // variant compile as failed, with a compiler error (1, remembered) or an
+    // internal error (2, tried again up to MGL_FN_VARIANT_TRIES times)
+    uint32_t    test_fail_fn_variants;
     // A buffer's CPU copy can lag its Metal storage until idle_epoch reaches
     // this: the gpu_epoch of the last staged write, or UINT64_MAX once a
     // shader may write a buffer. Draws skip mglSyncCPUReadsForDraw below it.
@@ -2364,6 +2434,7 @@ typedef struct GLMContextRec_t {
         GLuint queue_resets;
         GLuint ignored_queue_commits;
         GLuint atomic_orderings;
+        GLuint fn_variant_compiles;
     } stats;
 
 
@@ -2479,6 +2550,8 @@ enum {
     MGL_STAT_QUEUE_RESETS,          // command queues replaced after Metal stopped taking work from one
     MGL_STAT_IGNORED_QUEUE_COMMITS, // command buffers committed to a queue already reported ignored, or replaced: lost
     MGL_STAT_ATOMIC_ORDERINGS,      // orderings inserted after image atomics (an event wait, or a GPU wait where there is no event)
+    MGL_STAT_FN_VARIANT_COMPILES,   // stage functions compiled again with a macro set (functionFor:macros:), failures included
+    MGL_STAT_FN_VARIANTS_LIVE,      // of those, the ones alive now, in every context of the process (not a running count)
 
     // test-only switches, for MGLset. A fixed base, so that a counter added
     // above does not move them: a test or tool built against an older header
@@ -2489,6 +2562,8 @@ enum {
     MGL_TEST_UPSCALER_FAILS,        // 1: MGL_RENDER_SCALE finds MetalFX missing; 2: making its scaler fails; 0: neither
     MGL_TEST_FAIL_COMPLETIONS,      // n: the next n command buffers committed complete with an error, as after a GPU hang
     MGL_TEST_FAIL_COMPLETION_CODE,  // the MTLCommandBufferError those report: 0 or 2 a hang; 4 ignored, which also drops their event signals and waits
+    MGL_TEST_PAGE_CHECKS_OFF,       // 1: every stage takes its function without the sparse-page checks, even where an image unit needs them
+    MGL_TEST_FAIL_FN_VARIANTS,      // 1: every function variant compile fails with a compiler error; 2: with an internal error (retried)
 
     // context options, for MGLset and MGLget. Public: each has a fixed value
     // that is never renumbered, so counters and test switches added above

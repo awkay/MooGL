@@ -284,6 +284,7 @@ typedef struct {
     GLuint              link_serial;
     uint32_t            flags;            // MGL_PIN_* bits
     void               *fn[6];            // VS, FS, vs_raster, vs_noraster, fs_sample_rate, fs_both functions
+    uint32_t            fn_macros;        // pipelineMacroWord: the macro set of each stage's function
     float               min_sample_shading;
     uint32_t            clip_depth;
     uint32_t            topology;
@@ -300,6 +301,24 @@ typedef struct {
     // and the vertex layout, which is _builtLayout while _builtPipeline is
     // _pipelineState
 } MGLPipelineInputs;
+
+// (Function variants: the contract is at functionFor:macros:)
+// The macro set a draw or dispatch asks of a stage's function: selected, the
+// selected macros (kFnSelectors) the stage takes now, and the clip-depth one
+// for the last stage before the rasteriser (last_raster)
+static inline uint32_t fnMacros(GLMContext ctx, bool last_raster, uint32_t selected)
+{
+    uint32_t m = selected;
+
+    if (last_raster && ctx->state.var.clip_depth == GL_ZERO_TO_ONE)
+        m |= MGL_FN_CLIP_ZERO_TO_ONE;
+    return m;
+}
+
+// how many macros are selected per stage from GL state (kFnSelectors), and
+// all of them, which the mesh and task stages always take
+#define MGL_FN_SELECTORS   1
+#define MGL_FN_SELECTED    MGL_FN_PAGE_CHECKS
 
 enum {
     MGL_PIN_RASTER_DISCARD   = 1u << 0,
@@ -497,6 +516,33 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
 - (void) sendTexture: (id<MTLTexture>) t stage: (int) s index: (NSUInteger) i __attribute__((objc_direct));
 - (void) sendSampler: (id<MTLSamplerState>) smp stage: (int) s index: (NSUInteger) i __attribute__((objc_direct));
 - (void) sendTexParams: (const void *) p length: (NSUInteger) n stage: (int) s __attribute__((objc_direct));
+@end
+
+// One context's variants of one plain function, by macro set; NSNull for a
+// set whose compile failed. Released with the plain function.
+@interface MGLFnVariants : NSObject
+{
+@public
+    NSMutableDictionary *bySet;
+}
+@end
+
+@implementation MGLFnVariants
+- (instancetype) init
+{
+    if ((self = [super init]))
+        bySet = [NSMutableDictionary dictionary];
+    return self;
+}
+
+- (void) dealloc
+{
+    uint32_t n = 0;
+
+    for (id v in [bySet objectEnumerator])
+        n += v != [NSNull null];
+    __atomic_sub_fetch(&mgl_fn_variants_live, n, __ATOMIC_RELAXED);
+}
 @end
 
 @implementation MGLRenderer
@@ -839,7 +885,24 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     // while a texture's levels go up together, the command buffer they share
     bool                       _batchingUploads;
     id<MTLCommandBuffer>       _uploadBatch;
-    NSMapTable                *_clipVariants;
+    // names this renderer's variants on a plain function (functionFor:macros:):
+    // the key of the associated object, unique in the process
+    uintptr_t                  _fnVariantKey;
+    // the selection of each selected macro (kFnSelectors, by index), the
+    // stages that take it, a bit per GL stage: for the draw being processed,
+    // for the pipeline the draw block last built or reused, for a dispatch
+    uint32_t                   _fnDraw[MGL_FN_SELECTORS], _fnPipeline[MGL_FN_SELECTORS];
+    uint32_t                   _fnCompute[MGL_FN_SELECTORS];
+    // a bit per selector: a dispatch, or a draw, took the dirty bits that
+    // would have had the other's selection worked out again
+    uint32_t                   _fnDrawStale, _fnComputeStale;
+    // functionFor:macros: could not make a variant asked of it since this was
+    // last cleared: what is being built would take the wrong form
+    bool                       _fnFailed;
+    // the draw or dispatch being processed is left out for a variant that
+    // could not be made, which was told once where it failed: the draw call's
+    // own failure line is not printed for it (stateFailedIn:line:)
+    bool                       _leftOut;
 
     // what the last draw used, on which encoder
     id<MTLRenderCommandEncoder> _seenEncoder;
@@ -5307,6 +5370,11 @@ static bool levelFitsMetal(id<MTLTexture> texture, const Texture *tex, NSUIntege
     table[slot] = rid;
 }
 
+static bool isImageBufferType(GLenum gl_type)
+{
+    return gl_type == GL_IMAGE_BUFFER || gl_type == GL_INT_IMAGE_BUFFER || gl_type == GL_UNSIGNED_INT_IMAGE_BUFFER;
+}
+
 static bool usesBindless(Program *program, int first, int last)
 {
     if (program == NULL)
@@ -5889,7 +5957,7 @@ static bool textureReadyForCast(id<MTLTexture> t, MTLPixelFormat atomic)
     if (base == nil)
         return nil;
 
-    if ((iu->tex->sparse && (iu->access != GL_READ_ONLY || atomic)) || isDepthFormat(base.pixelFormat))
+    if ((mglTexIsSparse(iu->tex) && (iu->access != GL_READ_ONLY || atomic)) || isDepthFormat(base.pixelFormat))
     {
         NSMutableDictionary *s = [self sparseShadowFor: base create: false];
 
@@ -6349,13 +6417,15 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
             ImageUnit *iu = &STATE(image_units[binding]);
             id<MTLTexture> texture = nil;
 
-            if (iu->tex && mglImageUnitValid(iu->tex, iu->level) &&
+            if (iu->tex && mglImageUnitValid(iu) &&
                 ((iu->tex->mtl_data && !iu->tex->view_of) || [self bindMTLTexture: iu->tex]))
                 texture = [self imageTexture: iu cubeAsArray: res->cube_as_array atomic: res->atomic];
 
             bool stand_in = texture == nil;
 
-            if (stand_in)
+            if (stand_in && isImageBufferType(res->gl_type))
+                texture = [self imageBufferStandIn: res->gl_type];
+            else if (stand_in)
                 texture = [self dummyTextureForGLType: res->cube_as_array ? imageCubeAsArrayType(res->gl_type)
                                                                           : res->gl_type];
 
@@ -6388,9 +6458,15 @@ typedef void (^MGLSetTable)(const void *ids, NSUInteger length, id<MTLResource> 
                     page_slot[page_units] = slot;
                     page_at[page_units++] = missing_at;
                 }
-                else if (iu->tex && iu->tex->sparse && page_units < MGL_TEX_PARAM_SLOTS)
+                else if (iu->tex && mglTexIsSparse(iu->tex) && page_units < MGL_TEX_PARAM_SLOTS)
                 {
-                    size_t n = mglSparseUnitPages(ctx, iu->tex, iu->level, iu->layered ? 0 : (GLuint)MAX(iu->layer, 0),
+                    // a view's pages are its root's, from the view's first
+                    // level and layer on
+                    Texture *pt = iu->tex->view_of ? iu->tex->view_of : iu->tex;
+                    GLuint lv = iu->tex->view_of ? iu->tex->view_min_level : 0;
+                    GLuint ly = iu->tex->view_of ? iu->tex->view_min_layer : 0;
+                    size_t n = mglSparseUnitPages(ctx, pt, (GLint)lv + iu->level,
+                                                  ly + (iu->layered ? 0 : (GLuint)MAX(iu->layer, 0)),
                                                   pages + page_words, sizeof pages / sizeof pages[0] - page_words);
 
                     if (n)
@@ -7067,13 +7143,13 @@ static MTLColorWriteMask writeMaskFor(MTLPixelFormat f, MTLColorWriteMask m)
     return ctx->state.framebuffer == NULL && !ctx->present_on_flush && (b == GL_LEFT || b == GL_FRONT_AND_BACK);
 }
 
-// The fragment function for a draw: the variant writing both window buffers
+// The fragment stage for a draw: the variant writing both window buffers
 // when the draw does and the shader has a colour to copy, else plain
-- (id<MTLFunction>) fragmentFor: (Program *) p plain: (id<MTLFunction>) plain
+- (Spirv *) fragmentFor: (Program *) p plain: (Spirv *) plain
 {
     if (plain && p && [self drawsBothWindowBuffers] && mglBuildBothBuffersFragment(ctx, p) &&
         [self buildStageFunction: &p->fs_both] && p->fs_both.mtl_function)
-        return (__bridge id<MTLFunction>)(p->fs_both.mtl_function);
+        return &p->fs_both;
 
     return plain;
 }
@@ -10980,6 +11056,33 @@ static int blitIntegerKind(MTLPixelFormat f)
     return true;
 }
 
+// The stand-in for an imageBuffer unit with nothing valid on it. Buffer
+// images have no page checks (the shader compiler makes none for them), so
+// the stand-in takes their stores, and the shared one below would hand them
+// to every other program's empty unit (GL 4.6 §8.26: loads read zero). So
+// each binding gets a zeroed one of its own, like the shared one; the command
+// buffer keeps it while its work runs. Only for an app that left the unit
+// empty, never on an ordinary program's draws. A store is still seen by loads
+// through the unit until it is bound again (a known limit).
+- (id<MTLTexture>) imageBufferStandIn: (GLenum) gl_type
+{
+    id<MTLTexture> like = [self dummyTextureForGLType: gl_type];
+    id<MTLBuffer> store = like.buffer ? [_device newBufferWithLength: like.buffer.length
+                                                             options: MTLResourceStorageModeShared] : nil;
+
+    if (store == nil)
+        return like;
+    memset(store.contents, 0, store.length);
+
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat: like.pixelFormat
+                                                                                        width: like.width
+                                                                              resourceOptions: MTLResourceStorageModeShared
+                                                                                        usage: like.usage];
+    id<MTLTexture> tex = [store newTextureWithDescriptor: desc offset: 0 bytesPerRow: like.bufferBytesPerRow];
+
+    return tex ? tex : like;
+}
+
 // A stand-in for a sampler or image the app declared but left with nothing
 // usable bound. Metal faults on a nil texture and checks that the texture's
 // type and data type match the shader's, so there is one of each kind: GL
@@ -11919,11 +12022,17 @@ static MTLTessellationPartitionMode mtlPartitionForSpv(GLuint mode);
 - (bool) buildGeometryPipelines: (Program *) program
 {
     int cap_stage = program->tess.active ? _TESS_EVALUATION_SHADER : _VERTEX_SHADER;
-    id<MTLFunction> vfn = (__bridge id<MTLFunction>)(program->spirv[cap_stage].mtl_function);
-    id<MTLFunction> gfn = (__bridge id<MTLFunction>)(program->spirv[_GEOMETRY_SHADER].mtl_function);
+    // the selected macros each stage takes; the pipeline key below holds
+    // them, since it does not hold the functions
+    [self selectForDraw: ctx->state.dirty_bits];
+    _fnFailed = false;
+    id<MTLFunction> vfn = [self functionFor: &program->spirv[cap_stage] macros: fnMacros(ctx, false, [self selectedFor: cap_stage compute: false])];
+    id<MTLFunction> gfn = [self functionFor: &program->spirv[_GEOMETRY_SHADER] macros: fnMacros(ctx, false, [self selectedFor: _GEOMETRY_SHADER compute: false])];
     id<MTLFunction> pfn = (__bridge id<MTLFunction>)(program->gs_passthrough.mtl_function);
-    id<MTLFunction> ffn = (__bridge id<MTLFunction>)(program->spirv[_FRAGMENT_SHADER].mtl_function);
+    Spirv *fsp = program->spirv[_FRAGMENT_SHADER].mtl_function ? &program->spirv[_FRAGMENT_SHADER] : NULL;
 
+    if (_fnFailed)
+        return false;
     if (vfn == nil || gfn == nil || pfn == nil)
     {
         MGL_NSERR(@"MGL ERROR: geometry program %u is missing a generated stage", program->name);
@@ -11942,16 +12051,19 @@ static MTLTessellationPartitionMode mtlPartitionForSpv(GLuint mode);
         return false;
 
     draw.label = @"GS Draw";
-    draw.vertexFunction = pfn ? [self clipVariant: &program->gs_passthrough] : pfn;
+    draw.vertexFunction = pfn ? [self functionFor: &program->gs_passthrough macros: fnMacros(ctx, true, MGL_FN_SELECTED)] : pfn;
     // GL_SAMPLE_SHADING runs the fragment stage per sample here as on any
     // other draw
-    if (ffn && ctx->state.caps.sample_shading &&
+    if (fsp && ctx->state.caps.sample_shading &&
         ctx->state.var.min_sample_shading * (GLfloat)mglDrawFramebufferSamples(ctx) > 1.0f &&
         mglBuildSampleRateFragment(ctx, program) &&
         [self buildStageFunction: &program->fs_sample_rate] && program->fs_sample_rate.mtl_function)
-        draw.fragmentFunction = (__bridge id<MTLFunction>)(program->fs_sample_rate.mtl_function);
-    else
-        draw.fragmentFunction = [self fragmentFor: program plain: ffn];
+        fsp = &program->fs_sample_rate;
+    else if (fsp)
+        fsp = [self fragmentFor: program plain: fsp];
+    draw.fragmentFunction = fsp ? [self functionFor: fsp macros: fnMacros(ctx, false, [self selectedFor: _FRAGMENT_SHADER compute: false])] : nil;
+    if (_fnFailed)
+        return false;
     draw.vertexDescriptor = nil;
     draw.inputPrimitiveTopology = gsOutputTopologyClass(program->geom.out_primitive);
 
@@ -11964,7 +12076,8 @@ static MTLTessellationPartitionMode mtlPartitionForSpv(GLuint mode);
     [self updateBlendStateCache];
     [self bindBlendStateToPipelineStateDescriptor: draw];
 
-    NSMutableString *key = [NSMutableString stringWithFormat: @"%u:%u:%d", program->name, program->link_serial, cap_stage];
+    NSMutableString *key = [NSMutableString stringWithFormat: @"%u:%u:%d:%llx", program->name, program->link_serial,
+                                                              cap_stage, (unsigned long long)[self drawSelectionKey: ~0u]];
 
     appendLayoutKey(key, vd);
     appendDrawKey(key, draw);
@@ -13684,15 +13797,22 @@ static const char *mgl_isoline_levels_msl =
 
 - (bool) buildTessComputePipelines: (Program *) program
 {
-    id<MTLFunction> vfn = (__bridge id<MTLFunction>)(program->spirv[_VERTEX_SHADER].mtl_function);
-    id<MTLFunction> cfn = (__bridge id<MTLFunction>)(program->spirv[_TESS_CONTROL_SHADER].mtl_function);
+    // the selected macros each stage takes; the key below holds them
+    [self selectForDraw: ctx->state.dirty_bits];
+    _fnFailed = false;
+    id<MTLFunction> vfn = [self functionFor: &program->spirv[_VERTEX_SHADER] macros: fnMacros(ctx, false, [self selectedFor: _VERTEX_SHADER compute: false])];
+    id<MTLFunction> cfn = [self functionFor: &program->spirv[_TESS_CONTROL_SHADER] macros: fnMacros(ctx, false, [self selectedFor: _TESS_CONTROL_SHADER compute: false])];
+
+    if (_fnFailed)
+        return false;
 
     MTLVertexDescriptor *vd = [self generateVertexDescriptor];
 
     if (vd == nil)
         return false;
 
-    NSMutableString *key = [NSMutableString stringWithFormat: @"%u:%u", program->name, program->link_serial];
+    NSMutableString *key = [NSMutableString stringWithFormat: @"%u:%u:%llx", program->name, program->link_serial,
+                                                              (unsigned long long)[self drawSelectionKey: (1u << _VERTEX_SHADER) | (1u << _TESS_CONTROL_SHADER)]];
 
     appendLayoutKey(key, vd);
 
@@ -14006,8 +14126,12 @@ static MTLWinding mtlWindingFor(const Program *p)
 
     if (mesh)
     {
-        fns[2] = (__bridge id<MTLFunction>)p->spirv[_TASK_SHADER].mtl_function;
-        fns[3] = [self clipVariant: &p->spirv[_MESH_SHADER]];
+        // task and mesh stages always take every selected macro
+        _fnFailed = false;
+        fns[2] = [self functionFor: &p->spirv[_TASK_SHADER] macros: fnMacros(ctx, false, MGL_FN_SELECTED)];
+        fns[3] = [self functionFor: &p->spirv[_MESH_SHADER] macros: fnMacros(ctx, true, MGL_FN_SELECTED)];
+        if (_fnFailed)
+            return nil;
         KEY(p->mesh.payload_size);
     }
     for (int i = 0; i < 4; i++)
@@ -14088,8 +14212,8 @@ static MTLWinding mtlWindingFor(const Program *p)
     MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
 
     d.label = @"GLSL Mesh Pipeline";
-    d.objectFunction = (__bridge id<MTLFunction>)p->spirv[_TASK_SHADER].mtl_function;
-    d.meshFunction = [self clipVariant: &p->spirv[_MESH_SHADER]];
+    d.objectFunction = [self functionFor: &p->spirv[_TASK_SHADER] macros: fnMacros(ctx, false, MGL_FN_SELECTED)];
+    d.meshFunction = [self functionFor: &p->spirv[_MESH_SHADER] macros: fnMacros(ctx, true, MGL_FN_SELECTED)];
     d.fragmentFunction = rp.fragmentFunction;
     d.rasterizationEnabled = rp.rasterizationEnabled;
     d.rasterSampleCount = rp.rasterSampleCount;
@@ -14148,6 +14272,9 @@ static MTLWinding mtlWindingFor(const Program *p)
         return NULL;
 
     Spirv *vsp = &program->spirv[_VERTEX_SHADER];
+    Spirv *fsp = &program->spirv[_FRAGMENT_SHADER];
+    // the selected macros are taken as selected on entry to the draw block
+    _fnFailed = false;
 
     vertexFunction = (__bridge id<MTLFunction>)(program->spirv[_VERTEX_SHADER].mtl_function);
     fragmentFunction = (__bridge id<MTLFunction>)(program->spirv[_FRAGMENT_SHADER].mtl_function);
@@ -14188,11 +14315,11 @@ static MTLWinding mtlWindingFor(const Program *p)
         ctx->state.var.min_sample_shading * (GLfloat)mglDrawFramebufferSamples(ctx) > 1.0f &&
         mglBuildSampleRateFragment(ctx, program) &&
         [self buildStageFunction: &program->fs_sample_rate] && program->fs_sample_rate.mtl_function)
-    {
-        fragmentFunction = (__bridge id<MTLFunction>)(program->fs_sample_rate.mtl_function);
-    }
+        fsp = &program->fs_sample_rate;
     else if (fragmentFunction && !use_noraster)
-        fragmentFunction = [self fragmentFor: program plain: fragmentFunction];
+        fsp = [self fragmentFor: program plain: fsp];
+    if (fragmentFunction)
+        fragmentFunction = [self functionFor: fsp macros: fnMacros(ctx, false, [self selectedFor: _FRAGMENT_SHADER compute: false])];
 
     // a mesh program's first stage is its mesh function; the caller builds
     // the mesh pipeline from this descriptor
@@ -14200,6 +14327,14 @@ static MTLWinding mtlWindingFor(const Program *p)
 
     if (mesh)
         vertexFunction = (__bridge id<MTLFunction>)(program->spirv[_MESH_SHADER].mtl_function);
+    // a vertex stage built to return nothing is checked as the vertex stage
+    else if (vertexFunction && !program->tess.active)
+        vertexFunction = [self functionFor: vsp macros: fnMacros(ctx, true, [self selectedFor: _VERTEX_SHADER compute: false])];
+
+    // a variant that could not be made: no pipeline, so the draw is left out
+    // rather than drawn with the wrong form (functionFor:macros:)
+    if (_fnFailed)
+        return NULL;
 
     if (!vertexFunction || (!fragmentFunction && !raster_off && !no_fs))
     {
@@ -14216,7 +14351,7 @@ static MTLWinding mtlWindingFor(const Program *p)
     // tessellating, the vertex stage is a compute kernel and the evaluation
     // stage is set below
     if (!program->tess.active && !mesh)
-        pipelineStateDescriptor.vertexFunction = [self clipVariant: vsp];
+        pipelineStateDescriptor.vertexFunction = vertexFunction;
     pipelineStateDescriptor.fragmentFunction = fragmentFunction;
 
     if (!fragmentFunction && (!no_fs || raster_off))
@@ -14264,7 +14399,9 @@ static MTLWinding mtlWindingFor(const Program *p)
             return NULL;
         }
 
-        pipelineStateDescriptor.vertexFunction = [self clipVariant: &program->spirv[_TESS_EVALUATION_SHADER]];
+        pipelineStateDescriptor.vertexFunction = [self functionFor: &program->spirv[_TESS_EVALUATION_SHADER] macros: fnMacros(ctx, true, [self selectedFor: _TESS_EVALUATION_SHADER compute: false])];
+        if (_fnFailed)
+            return NULL;
     }
 
     // A vertex stage that writes nothing but images or buffers comes out of
@@ -14739,7 +14876,7 @@ static MTLWinding mtlWindingFor(const Program *p)
         MTLRenderPipelineColorAttachmentDescriptor *b = pipelineStateDescriptor.colorAttachments[1];
         Program *p = ctx->state.program;
         bool copies = p && p->fs_both.mtl_function &&
-                      (__bridge void *)pipelineStateDescriptor.fragmentFunction == p->fs_both.mtl_function;
+                      [self function: pipelineStateDescriptor.fragmentFunction isOf: &p->fs_both];
 
         b.blendingEnabled = copies && a.blendingEnabled;
         b.sourceRGBBlendFactor = a.sourceRGBBlendFactor;
@@ -15548,7 +15685,7 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         // a read-only unit reads the sparse texture itself, so it still learns
         // which texels are resident
         if (base && base.sampleCount == 1 &&
-            ((iu->tex->sparse && (iu->access != GL_READ_ONLY || unitTakesAtomics(ctx, i))) ||
+            ((mglTexIsSparse(iu->tex) && (iu->access != GL_READ_ONLY || unitTakesAtomics(ctx, i))) ||
              isDepthFormat(base.pixelFormat)))
         {
             NSMutableDictionary *s = [self sparseShadowFor: base create: true];
@@ -16119,44 +16256,469 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
         [self sendWord: draw_id stage: 0 index: MGL_DRAW_ID_MSL_SLOT];
 }
 
-// glClipControl's zero-to-one depth: the same vertex stage compiled again
-// with its depth fix-up left out, made the first time a draw needs it and kept
-// for as long as the plain one lives
-- (id<MTLFunction>) clipVariant: (Spirv *) sp
+// ---- Function variants ---------------------------------------------------
+//
+// What a variant is. A stage's plain function is its MSL compiled with no
+// macros, at link. Some code in that MSL is fenced under a macro: the
+// sparse-page checks of storage images (gl_MGLPageChecks), SPIRV-Cross's
+// depth fix-up (gl_MGLClipZeroToOne), both put in place by mglFenceMsl
+// (program.c). A variant is the same MSL compiled with a macro set (MGL_FN_*,
+// glm_context.h) defined. The set is cut to the macros the MSL fences
+// (msl_flags), so a stage with nothing fenced under a macro has no variant for
+// it: the empty set is the plain function itself.
+//
+// Names: every macro name in MGL_FN_MACRO_NAMES, and every other macro a fence
+// defines or tests, starts with gl_MGL (MGL_FN_MACRO_PREFIX). The MSL keeps
+// the application's identifiers under their own names, so a macro it could
+// also name turns its uniform, function or local into the macro's value and
+// the stage stops compiling. GLSL 4.60 section 3.7 makes declaring an
+// identifier that starts with "gl_" a compile-time error; one containing "__"
+// is only reserved and may still be declared, so that is no protection.
+// SPIRV-Cross's own gl_ names are its fixed built-in names, none gl_MGL....
+//
+// Which set a draw asks for: fnMacros(), the one place it is put together, and
+// the one drawMacroWord packs into the pipeline inputs, so the functions a
+// pipeline was built from and the key that says when to build again come from
+// the same sets. A macro is either turned on outright by GL state (clip depth,
+// in fnMacros) or selected per stage: a kFnSelectors entry ("Selected macros",
+// above pageCheckScan) gives its dirty set, its scan and its on_change bits,
+// and selectForDraw: / selectForCompute: keep the selections. A selection must
+// be derived only from state its dirty set covers; where that state can
+// change without raising one of those bits, raise one there.
+//
+// Work other than choosing functions may key off a selection: what a stage is
+// sent can depend on which form runs (the texture-parameter records are read
+// only by the wrapped form). Such work reads the selection through
+// selectedFor:compute:, never works it out again, and is re-done when the
+// selection flips through the selector's on_change bits: selectForDraw: and
+// selectForCompute: raise them whenever a selection changes, also when the
+// change comes from a stale note rather than a dirty bit. That is the one
+// sanctioned way to force it.
+//
+// Policy: the mesh and task stages, and the driver's own stages that stand in
+// for a GL stage (the geometry pass-through), always take every selected
+// macro (MGL_FN_SELECTED), as page checks always did; the set is still cut to
+// what each MSL fences.
+//
+// When it is compiled: the first time a draw or a dispatch on this context
+// asks for that set of that function, synchronously on the GL thread, from
+// the MSL the Spirv holds. Never at link.
+//
+// Who owns it: the context that compiled it. Its variants of a plain function
+// are one MGLFnVariants (set to variant), associated with that function under
+// the context's own key. Each context of a share group compiles and keeps its
+// own; nothing is written to the Program or the Spirv, which the group shares
+// (rule 9), and a variant holds no application object. Two contexts on two
+// threads touch the same function only through the runtime's associated-object
+// calls, which lock, and each touches only its own MGLFnVariants. A second
+// context that asks for a set the first already compiled compiles it again;
+// Metal's own shader cache keyed by source and options usually makes that
+// compile cheap (not measured here). A compute variant's pipeline is kept the
+// same way, associated with the variant under the context's key.
+//
+// Lifetime: they hang on the plain function itself, as an associated object
+// (MGLFnVariants) under a key unique to this renderer (_fnVariantKey), so they
+// are released the moment the plain function is, never later. A function at
+// a reused address is a new object with no associations. A context that goes
+// away leaves its variants on functions that outlive it, until those go.
+//
+// When that is: a relink or deletion releases the Spirv's reference, but the
+// plain function lives on while the context's library cache holds its library
+// (compileShader: until it passes 512 sources; Metal hands back the same
+// function for the same library) and while a pipeline cache entry or the last
+// pipeline memo holds it (cachedPipelineFor:, 1024 pipelines; those entries
+// hold the variants they were built from too, which keeps the keys' pointers
+// unique). A program built again from the same source gets the same plain
+// function back, and with it the variants already compiled.
+//
+// A failed compile answers nil and sets _fnFailed: the plain function would
+// draw in the wrong form (page checks dropped for a sparse unit, the wrong
+// clip depth), so the builder that asked (generatePipelineDescriptor, the
+// geometry, tessellation and mesh builders, processCompute) gives up and the
+// draw or dispatch is left out, with no GL error, since GL has none for it.
+// Each builder clears _fnFailed before its first ask. A compiler error
+// (MTLLibraryErrorCompileFailure, Unsupported, FunctionNotFound, or a library
+// without the entry point) comes from the MSL and the macros, so it is
+// remembered: the set maps to NSNull, and later asks are answered at once.
+// Any other failure (MTLLibraryErrorInternal, another error domain such as
+// the compiler service going away, no error) is tried again on a later ask,
+// the count kept as an NSNumber, until MGL_FN_VARIANT_TRIES compiles have
+// failed; then it is remembered too.
+//
+// Told once per function and macro set, at its first failure: on stderr and
+// as a debug message (KHR_debug: source SHADER_COMPILER, type ERROR, severity
+// HIGH, id MGL_FN_VARIANT_FAILED), which reaches the callback or the log if
+// debug output is on. A draw or dispatch left out for it prints nothing more
+// (_leftOut keeps the draw calls' generic failure line quiet), but a line at
+// the debug log level. A failure needs a Metal compiler error on MSL the
+// plain compile took: a macro an application identifier could name did that
+// (see Names); MGL_TEST_FAIL_FN_VARIANTS makes one (1: a compiler error; 2:
+// an internal one).
+//
+// Counted: MGL_STAT_FN_VARIANT_COMPILES (per context, failures included) and
+// MGL_STAT_FN_VARIANTS_LIVE (process-wide).
+//
+// On disk: the MSL cache (mslCacheKey, program.c) stores one MSL per function,
+// holding every fence, and hashes the fenced macro names, so all of a
+// function's variants are compiled from one cached entry. Compiled functions
+// are not stored by MooGL; Metal's cache holds them.
+//
+// A new macro (the coverage variant, say): a bit, its name (gl_MGL..., see
+// Names) and its MGL_MSL_FENCES flag in glm_context.h (MGL_FN_MACRO_COUNT,
+// MGL_FN_MACRO_NAMES)
+// and the scan in scanMsl (program.c). Then either its condition in fnMacros,
+// if GL state turns it on outright, or, if it is selected per stage, a
+// kFnSelectors entry (macro, dirty set, on_change, scan), MGL_FN_SELECTORS
+// and MGL_FN_SELECTED. Nothing here changes.
+
+- (id<MTLFunction>) functionFor: (Spirv *) sp macros: (uint32_t) want
 {
     id<MTLFunction> f = (__bridge id<MTLFunction>)(sp ? sp->mtl_function : NULL);
 
-    if (f == nil || sp->msl_str == NULL || sp->entry_point == NULL ||
-        ctx->state.var.clip_depth != GL_ZERO_TO_ONE || !strstr(sp->msl_str, "SPV_CLIP_ZERO_TO_ONE"))
+    if (f == nil || sp->msl_str == NULL || sp->entry_point == NULL)
+        return f;
+    want &= (sp->msl_flags >> MGL_MSL_FENCES_SHIFT) & MGL_FN_MACROS;
+    if (want == 0)
         return f;
 
-    if (_clipVariants == nil)
-        _clipVariants = [NSMapTable weakToStrongObjectsMapTable];
-
-    id<MTLFunction> v = [_clipVariants objectForKey: f];
-
-    if (v == nil)
+    if (_fnVariantKey == 0)
     {
+        static uintptr_t next;
+
+        _fnVariantKey = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
+    }
+
+    MGLFnVariants *made = objc_getAssociatedObject(f, (const void *)_fnVariantKey);
+    id v = made ? made->bySet[@(want)] : nil;
+    // an NSNumber: the compiles so far that failed without a compiler error
+    unsigned tries = [v isKindOfClass: [NSNumber class]] ? [v unsignedIntValue] : 0;
+
+    if (v == [NSNull null])
+    {
+        _fnFailed = true;
+        return nil;
+    }
+
+    if (v == nil || tries)
+    {
+        static const char *const names[MGL_FN_MACRO_COUNT] = MGL_FN_MACRO_NAMES;
         MTLCompileOptions *opts = shaderCompileOptions(sp->msl_str);
+        NSMutableDictionary *macros = [NSMutableDictionary dictionary];
         NSError *err = nil;
 
-        opts.preprocessorMacros = @{ @"SPV_CLIP_ZERO_TO_ONE": @1 };
+        for (int i = 0; i < MGL_FN_MACRO_COUNT; i++)
+            if (want & (1u << i))
+                macros[@(names[i])] = @1;
+        opts.preprocessorMacros = macros;
 
-        id<MTLLibrary> lib = [_device newLibraryWithSource: [NSString stringWithUTF8String: sp->msl_str]
-                                                   options: opts error: &err];
+        unsigned long long start = mglBuildTimeStart();
+        id<MTLLibrary> lib = nil;
+
+        if (ctx->test_fail_fn_variants)
+            err = [NSError errorWithDomain: MTLLibraryErrorDomain
+                                      code: ctx->test_fail_fn_variants == 2 ? MTLLibraryErrorInternal
+                                                                            : MTLLibraryErrorCompileFailure
+                                  userInfo: nil];
+        else
+            lib = [_device newLibraryWithSource: [NSString stringWithUTF8String: sp->msl_str] options: opts error: &err];
         v = lib ? stageFunction(lib, sp->entry_point) : nil;
+        mglBuildTimeAdd(MGL_BUILD_METAL_COMPILE, start);
+        ctx->stats.fn_variant_compiles++;
+
+        if (made == nil)
+        {
+            made = [MGLFnVariants new];
+            objc_setAssociatedObject(f, (const void *)_fnVariantKey, made, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
 
         if (v == nil)
         {
-            MGL_NSERR(@"MGL ERROR: zero-to-one clip depth variant failed: %@", err);
-            return f;
-        }
+            // The plain function would draw in the wrong form (page checks
+            // dropped for a sparse unit, the wrong clip depth): the draw is
+            // left out instead. A compiler error, or a library without the
+            // entry point, comes from the MSL and the macros, so it comes
+            // again: remembered. Anything else (the compiler service
+            // interrupted, an internal error, no error at all) may not:
+            // tried again on a later use, up to MGL_FN_VARIANT_TRIES compiles
+            // in all, so a persistent odd error cannot recompile per draw.
+            bool final = lib != nil ||
+                ([err.domain isEqualToString: MTLLibraryErrorDomain] &&
+                 (err.code == MTLLibraryErrorCompileFailure || err.code == MTLLibraryErrorUnsupported ||
+                  err.code == MTLLibraryErrorFunctionNotFound)) ||
+                tries + 1 >= MGL_FN_VARIANT_TRIES;
 
-        [_clipVariants setObject: v forKey: f];
+            // told once per function and set, at its first failure
+            if (tries == 0)
+            {
+                NSString *what = [NSString stringWithFormat:
+                    @"MGL: variant %@ of shader function '%s' could not be compiled%@; draws and dispatches that need it are left out: %@",
+                    [macros.allKeys componentsJoinedByString: @"+"], sp->entry_point,
+                    final ? @"" : @" (tried again on a later use)",
+                    err ? err.localizedDescription : @"no library"];
+
+                MGL_NSERR(@"%@", what);
+                mglDebugEmit(ctx, GL_DEBUG_SOURCE_SHADER_COMPILER, GL_DEBUG_TYPE_ERROR, MGL_FN_VARIANT_FAILED,
+                             GL_DEBUG_SEVERITY_HIGH, what.UTF8String);
+            }
+            else
+                MGL_NSINFO(@"MGL: variant of '%s' failed again (%u): %@", sp->entry_point, tries + 1, err);
+            made->bySet[@(want)] = final ? (id)[NSNull null] : @(tries + 1);
+            _fnFailed = true;
+            return nil;
+        }
+        if (tries)
+            MGL_NSINFO(@"MGL: variant of '%s' compiled after %u failures", sp->entry_point, tries);
+
+        made->bySet[@(want)] = v;
+        __atomic_add_fetch(&mgl_fn_variants_live, 1, __ATOMIC_RELAXED);
     }
 
     return v;
 }
+
+// f is sp's function or one of its variants
+- (bool) function: (id<MTLFunction>) f isOf: (Spirv *) sp
+{
+    id<MTLFunction> plain = (__bridge id<MTLFunction>)(sp ? sp->mtl_function : NULL);
+
+    if (f == nil || plain == nil)
+        return false;
+    if (f == plain)
+        return true;
+
+    MGLFnVariants *made = _fnVariantKey ? objc_getAssociatedObject(plain, (const void *)_fnVariantKey) : nil;
+
+    for (id v in [made->bySet objectEnumerator])
+        if (v == f)
+            return true;
+    return false;
+}
+
+// Whether a storage image access through iu must go through the page checks:
+// nothing valid is bound, so GL wants loads to read zero and stores to do
+// nothing (GL 4.6 core 8.26) and the unit gets a page map with every page
+// missing; or the texture is sparse, or a view of one, which ARB_sparse_texture
+// (8.18) makes sparse too, and pages may be missing. This is when
+// bindTexturesForStage sends a page map, taken wide: commitment is left out,
+// since the map is sent with every draw anyway.
+static bool unitNeedsPageChecks(const ImageUnit *iu)
+{
+    const Texture *t = iu->tex;
+
+    if (t == NULL || !mglImageUnitValid(iu))
+        return true;
+    return mglTexIsSparse(t);
+}
+
+// The stages of p whose image units need their page-checked function now: a
+// stage of fenced (whose MSL fences the checks) with a storage image on a unit
+// that unitNeedsPageChecks. Reads the program, what the image units hold, and
+// a texture's storage or sparseness: kFnSelectors gives the dirty bits.
+static uint32_t pageCheckScan(GLMContext ctx, Program *p, uint32_t fenced)
+{
+    uint32_t need = 0;
+
+    if (__builtin_expect(ctx->test_page_checks_off, 0))
+        return 0;
+
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+    {
+        if (!(fenced & (1u << s)))
+            continue;
+
+        SpirvResourceList *images = &p->spirv_resources_list[s][SPVC_RESOURCE_TYPE_STORAGE_IMAGE];
+
+        for (GLuint i = 0; i < images->count && !(need & (1u << s)); i++)
+        {
+            SpirvResource *res = &images->list[i];
+
+            if (res->msl_index == (GLuint)-1)
+                continue;
+
+            for (GLint e = 0; e < (res->array_size > 1 ? res->array_size : 1); e++)
+            {
+                GLint binding = mglResourceUnit(res, e);
+
+                // as bindTexturesForStage reads it
+                if (binding < 0 || binding >= TEXTURE_UNITS)
+                    binding = 0;
+
+                if (unitNeedsPageChecks(&STATE(image_units[binding])))
+                {
+                    need |= 1u << s;
+                    break;
+                }
+            }
+        }
+    }
+
+    return need;
+}
+
+// ---- Selected macros ------------------------------------------------------
+//
+// A selected macro is one the GL state turns on per stage, as against one it
+// turns on outright (clip depth, fnMacros). Each supplies three things, and
+// the rest is written once below: the selection kept for draws and for
+// dispatches, worked out again only when its dirty bits say so, and the note
+// each leaves the other when it takes those bits.
+// - fenced: which stages could ever need it, once per link: the stages whose
+//   MSL fences it (MGL_MSL_FENCES of its bit), kept in Program.fn_stages;
+// - dirty: every dirty bit of state its scan reads. Its selection must be
+//   derived from that state only. State that can change it without raising
+//   one of those bits has to raise one where it changes (or the macro adds
+//   the bit that is raised there); otherwise draws keep the old selection;
+// - scan: the stages of a program, of those fenced, that need it now;
+// - on_change: dirty bits raised when a selection (draw or dispatch) flips,
+//   for per-draw work keyed off it (selectedFor:, below); 0 when none is.
+typedef uint32_t (*MGLFnScan)(GLMContext ctx, Program *p, uint32_t fenced);
+
+typedef struct {
+    uint32_t    macro;          // its MGL_FN_* bit
+    GLuint      dirty;
+    GLuint      on_change;
+    MGLFnScan   scan;
+} MGLFnSelector;
+
+static const MGLFnSelector kFnSelectors[MGL_FN_SELECTORS] = {
+    // a storage image on a unit with nothing valid bound, or a sparse texture;
+    // the page maps are sent with every draw whatever the selection, so
+    // nothing keys off it. DIRTY_TEX: a texture parameter (its base level,
+    // say) or new storage makes the texture on a unit complete or not, and
+    // raises DIRTY_TEX alone (image_store.one_program_follows_a_texture_made_
+    // incomplete_between_draws fails without it)
+    { MGL_FN_PAGE_CHECKS, DIRTY_PROGRAM | DIRTY_TEX | DIRTY_IMAGE_UNIT_STATE, 0, pageCheckScan },
+};
+
+// The stages of p whose MSL fences selector i's macro, once per link. Two
+// contexts of a share group may work it out at once; both write the same
+// word, and neither can see the mask of one link with the serial of another.
+static uint32_t programFencedStages(Program *p, int i)
+{
+    uint64_t w = __atomic_load_n(&p->fn_stages[i], __ATOMIC_RELAXED);
+    uint64_t key = (uint64_t)p->link_serial + 1;
+
+    if ((w >> 32) != key)
+    {
+        uint32_t m = 0;
+
+        for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+            if (p->spirv[s].msl_flags & MGL_MSL_FENCES(kFnSelectors[i].macro))
+                m |= 1u << s;
+        w = (key << 32) | m;
+        __atomic_store_n(&p->fn_stages[i], w, __ATOMIC_RELAXED);
+    }
+
+    return (uint32_t)w;
+}
+
+// the selected macros stage takes, of the selections sel (a draw's or a
+// dispatch's, by selector)
+static inline uint32_t selectedIn(const uint32_t *sel, int stage)
+{
+    uint32_t m = 0;
+
+    if (stage == _MESH_SHADER || stage == _TASK_SHADER)
+        return MGL_FN_SELECTED;
+    for (int i = 0; i < MGL_FN_SELECTORS; i++)
+        if ((sel[i] >> stage) & 1)
+            m |= kFnSelectors[i].macro;
+    return m;
+}
+
+static uint32_t selectStages(GLMContext ctx, Program *p, int i)
+{
+    uint32_t fenced = p ? programFencedStages(p, i) : 0;
+
+    return fenced ? kFnSelectors[i].scan(ctx, p, fenced) : 0;
+}
+
+// The selections for a draw, worked out again for each selector whose dirty
+// bits are in dirty (the bits on entry to the draw) or which a dispatch left
+// stale. Called on entry to the draw block, before any branch can clear those
+// bits, and by the geometry and tessellation builders; never per draw for a
+// program with nothing fenced (one test of dirty bits, and only then).
+- (void) selectForDraw: (GLuint) dirty
+{
+    for (int i = 0; i < MGL_FN_SELECTORS; i++)
+    {
+        const MGLFnSelector *sel = &kFnSelectors[i];
+        uint32_t was = _fnDraw[i];
+
+        if (!(dirty & sel->dirty) && !(_fnDrawStale & (1u << i)))
+            continue;
+
+        _fnDraw[i] = selectStages(ctx, ctx->state.program, i);
+        _fnDrawStale &= ~(1u << i);
+        if (_fnDraw[i] != was)
+            ctx->state.dirty_bits |= sel->on_change;
+        // the draw clears those bits, which the next dispatch then misses
+        if (dirty & sel->dirty)
+            _fnComputeStale |= 1u << i;
+    }
+}
+
+// The same for a dispatch, on entry to processCompute
+- (void) selectForCompute: (GLuint) dirty
+{
+    for (int i = 0; i < MGL_FN_SELECTORS; i++)
+    {
+        const MGLFnSelector *sel = &kFnSelectors[i];
+        uint32_t was = _fnCompute[i];
+
+        if (!(dirty & sel->dirty) && !(_fnComputeStale & (1u << i)))
+            continue;
+
+        _fnCompute[i] = selectStages(ctx, ctx->state.program, i);
+        _fnComputeStale &= ~(1u << i);
+        if (_fnCompute[i] != was)
+            ctx->state.dirty_bits |= sel->on_change;
+        // this dispatch clears those bits, which the next draw then misses
+        if (dirty & sel->dirty)
+            _fnDrawStale |= 1u << i;
+    }
+}
+
+// The selected macros stage takes, as selected for a draw or for a dispatch:
+// what functions are chosen by, and what per-draw work keyed off a selection
+// reads (with on_change, which re-does it when the selection flips)
+- (uint32_t) selectedFor: (int) stage compute: (bool) compute
+{
+    return selectedIn(compute ? _fnCompute : _fnDraw, stage);
+}
+
+// The macro sets a plain program's pipeline takes, four bits a stage: the
+// pipeline inputs' key for them
+- (uint32_t) drawMacroWord
+{
+    uint32_t w = 0, any = 0;
+
+    for (int i = 0; i < MGL_FN_SELECTORS; i++)
+        any |= _fnDraw[i];
+    // nothing selected, the usual case: what the loop below gives then
+    if (any == 0)
+        return (ctx->state.var.clip_depth == GL_ZERO_TO_ONE ?
+                    (MGL_FN_CLIP_ZERO_TO_ONE << (4 * _VERTEX_SHADER)) | (MGL_FN_CLIP_ZERO_TO_ONE << (4 * _TESS_EVALUATION_SHADER)) : 0) |
+               (MGL_FN_SELECTED << (4 * _TASK_SHADER)) | (MGL_FN_SELECTED << (4 * _MESH_SHADER));
+
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+        w |= fnMacros(ctx, s == _VERTEX_SHADER || s == _TESS_EVALUATION_SHADER, selectedIn(_fnDraw, s)) << (4 * s);
+    return w;
+}
+
+// The draw selections as one key, for the geometry and tessellation pipeline
+// keys, which do not hold the functions: _MAX_SHADER_TYPES bits a selector
+- (uint64_t) drawSelectionKey: (uint32_t) stages
+{
+    uint64_t k = 0;
+
+    for (int i = 0; i < MGL_FN_SELECTORS; i++)
+        k |= (uint64_t)(_fnDraw[i] & stages) << (i * _MAX_SHADER_TYPES);
+    return k;
+}
+
+// the draw selections are those the last pipeline was built or reused with
+#define MGL_FN_DRAW_IS_PIPELINES (memcmp(_fnDraw, _fnPipeline, sizeof _fnDraw) == 0)
 
 // MGL_DEBUG_FRAMES: what a draw is made with
 - (void) traceDraw
@@ -16258,6 +16820,7 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
     in->fn[3] = p->vs_noraster.mtl_function;
     in->fn[4] = p->fs_sample_rate.mtl_function;
     in->fn[5] = p->fs_both.mtl_function;
+    in->fn_macros = [self drawMacroWord];
 
     if (ctx->state.caps.rasterizer_discard)         f |= MGL_PIN_RASTER_DISCARD;
     if (ctx->state.caps.sample_shading)             f |= MGL_PIN_SAMPLE_SHADING;
@@ -16367,6 +16930,25 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
             _lastFns[i] = (__bridge id)m->last.fn[i];
     m->last_valid = true;
 }
+
+// A draw or dispatch whose state processing failed: the generic failure line,
+// unless it was left out for a variant that could not be made, which is told
+// once where it failed (functionFor:macros:); then only at the debug level.
+// Only on the failure path. True when the line was printed.
+- (bool) stateFailedIn: (const char *) func line: (int) line
+{
+    if (_leftOut)
+    {
+        _leftOut = false;
+        MGL_NSINFO(@"MGL: %s left out: a shader variant it needs could not be compiled", func);
+        return false;
+    }
+    printf("failure %s:%d\n", func, line);
+    return true;
+}
+
+#define RETURN_ON_STATE_FAILURE(_expr_) \
+    if ((_expr_) == false) { [self stateFailedIn: __FUNCTION__ line: __LINE__]; return; }
 
 - (bool) processGLState: (bool) draw_command
 {
@@ -16601,6 +17183,11 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
         // branches below clear bits, so remember what was dirty
         GLuint dirty_on_entry = ctx->state.dirty_bits;
 
+        // Which stages take each selected macro follows the state its
+        // selector reads, worked out before any branch below can return with
+        // the bits that say so cleared
+        [self selectForDraw: dirty_on_entry];
+
         // a framebuffer change is its own thing -- glBindFramebuffer does not
         // set DIRTY_STATE, so this can't be nested inside it
         if (ctx->state.dirty_bits & DIRTY_FBO)
@@ -16820,8 +17407,12 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
         bool gs_program = mglProgramHasGeometry(ctx->state.program);
 
         Program *prog = ctx->state.program;
+
+        // the selections were brought up to date on entry; a change rebuilds
+        // the pipeline even when nothing else asks for it
         bool rebuild = !gs_program &&
-            (dirty_on_entry & (DIRTY_PROGRAM | DIRTY_VAO | DIRTY_FBO | DIRTY_ALPHA_STATE | DIRTY_STATE));
+            ((dirty_on_entry & (DIRTY_PROGRAM | DIRTY_VAO | DIRTY_FBO | DIRTY_ALPHA_STATE | DIRTY_STATE)) ||
+             !MGL_FN_DRAW_IS_PIPELINES);
         bool plain = rebuild && prog && !mglProgramIsMesh(prog) && !prog->tess.active;
         MGLVertexLayout layout;
 
@@ -16831,6 +17422,7 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
         // only where the vertex buffers sit moved, which the pipeline doesn't see
         if (plain && !(dirty_on_entry & (DIRTY_PROGRAM | DIRTY_FBO | DIRTY_ALPHA_STATE | DIRTY_STATE | DIRTY_ALL_BIT)) &&
             _pipelineState && _pipelineState == _builtPipeline && prog == _builtProgram &&
+            MGL_FN_DRAW_IS_PIPELINES &&
             (__bridge id)prog->spirv[_VERTEX_SHADER].mtl_function == _builtVS &&
             (__bridge id)prog->spirv[_FRAGMENT_SHADER].mtl_function == _builtFS &&
             !memcmp(&layout, &_builtLayout, sizeof layout))
@@ -16840,6 +17432,7 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
         else if (plain && [self reuseLastPipeline: prog layout: &layout])
         {
             // nothing the pipeline is made from changed since the last lookup
+            memcpy(_fnPipeline, _fnDraw, sizeof _fnPipeline);
         }
         else if (rebuild)
         {
@@ -16853,7 +17446,14 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
                 _pipeMemo->last_valid = false;
 
             pipelineStateDescriptor = [self generatePipelineDescriptor];
-            RETURN_FALSE_ON_NULL(pipelineStateDescriptor);
+            if (pipelineStateDescriptor == nil)
+            {
+                // a variant that could not be made: told once, where it failed
+                _leftOut = _fnFailed;
+                if (!_fnFailed)
+                    printf("failure %s:%d\n", __FUNCTION__, __LINE__);
+                return false;
+            }
 
             // create vertex descriptor
             MTLVertexDescriptor *vertexDescriptor;
@@ -16895,6 +17495,7 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
                 _pipelineState = [self cachedPipelineFor: pipelineStateDescriptor layout: plain ? &layout : NULL
                                                    error: &error];
                 _builtPipeline = plain ? _pipelineState : nil;
+                memcpy(_fnPipeline, _fnDraw, sizeof _fnPipeline);
 
                 if (_builtPipeline)
                 {
@@ -16902,6 +17503,14 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
                     _builtVS = (__bridge id)prog->spirv[_VERTEX_SHADER].mtl_function;
                     _builtFS = (__bridge id)prog->spirv[_FRAGMENT_SHADER].mtl_function;
                     _builtLayout = layout;
+                }
+
+                // a mesh stage's variant that could not be made: told once,
+                // where it failed
+                if (!_pipelineState && _fnFailed)
+                {
+                    _leftOut = true;
+                    return false;
                 }
 
                 if (!_pipelineState) {
@@ -17503,8 +18112,37 @@ static void allowFormatViews(GLMContext glm_ctx, Texture *tex, MTLPixelFormat at
         return false;
     }
 
+    // a kernel that takes a selected macro runs that variant, whose pipeline
+    // is kept with it, per context (associated with the variant under this
+    // context's key, so it goes with it); the plain one's is the program's own
+    [self selectForCompute: ctx->state.dirty_bits];
+
+    uint32_t macros = [self selectedFor: _COMPUTE_SHADER compute: true];
+    bool checked = macros != 0;
     id <MTLComputePipelineState> computePipelineState =
         (__bridge id<MTLComputePipelineState>)program->spirv[_COMPUTE_SHADER].mtl_compute_pipeline;
+
+    if (checked)
+    {
+        _fnFailed = false;
+        id<MTLFunction> v = [self functionFor: &program->spirv[_COMPUTE_SHADER] macros: fnMacros(ctx, false, macros)];
+
+        // a variant that could not be made: the dispatch is left out rather
+        // than run in the wrong form (functionFor:macros:)
+        if (_fnFailed)
+        {
+            _leftOut = true;
+            return false;
+        }
+
+        if (v != func)
+        {
+            func = v;
+            computePipelineState = objc_getAssociatedObject(v, (const void *)_fnVariantKey);
+        }
+        else
+            checked = false;
+    }
 
     if (computePipelineState == nil)
     {
@@ -17532,7 +18170,11 @@ static void allowFormatViews(GLMContext glm_ctx, Texture *tex, MTLPixelFormat at
         if (computePipelineState.maxTotalThreadsPerThreadgroup < threads)
             MGL_NSERR(@"MGL ERROR: program %u's work group of %lu is more than Metal can run (%lu)", program->name,
                       (unsigned long)threads, (unsigned long)computePipelineState.maxTotalThreadsPerThreadgroup);
-        program->spirv[_COMPUTE_SHADER].mtl_compute_pipeline = (void *)CFBridgingRetain(computePipelineState);
+        if (checked)
+            objc_setAssociatedObject(func, (const void *)_fnVariantKey, computePipelineState,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        else
+            program->spirv[_COMPUTE_SHADER].mtl_compute_pipeline = (void *)CFBridgingRetain(computePipelineState);
     }
 
     [computeCommandEncoder setComputePipelineState:computePipelineState];
@@ -17581,7 +18223,7 @@ static void allowFormatViews(GLMContext glm_ctx, Texture *tex, MTLPixelFormat at
         return;
     }
 
-    RETURN_ON_FAILURE([self processCompute:computeCommandEncoder]);
+    RETURN_ON_STATE_FAILURE([self processCompute:computeCommandEncoder]);
 
     MTLSize numThreadgroups;
     MTLSize threadsPerThreadgroup;
@@ -17779,7 +18421,7 @@ void mtlMemoryBarrier(GLMContext glm_ctx, GLbitfield barriers)
         return;
     }
 
-    RETURN_ON_FAILURE([self processCompute:computeCommandEncoder]);
+    RETURN_ON_STATE_FAILURE([self processCompute:computeCommandEncoder]);
     RETURN_ON_FAILURE([self processBuffer: buf]);
 
     id<MTLBuffer> args = (__bridge id<MTLBuffer>)(buf->data.mtl_data);
@@ -18685,7 +19327,7 @@ static void addSpare(NSMutableArray<id<MTLTexture>> *pool, id<MTLTexture> t)
     if (front == nil || _layer == nil || [self isHeadless] || ctx->present_on_flush)
         return;
 
-    RETURN_ON_FAILURE([self processGLState: false]);
+    RETURN_ON_STATE_FAILURE([self processGLState: false]);
     [self endRenderEncoding];
     [self makePresentPools];
     [self queueFrame: front turnBack: false];
@@ -19225,7 +19867,7 @@ static const char *presentMSL =
     // for a window, so GL_DOUBLEBUFFER holds there too
     if ([self isHeadless])
     {
-        RETURN_ON_FAILURE([self processGLState: false]);
+        RETURN_ON_STATE_FAILURE([self processGLState: false]);
 
         bool turn = false;
         id<MTLTexture> back = [self swapFrame: &turn];
@@ -19244,7 +19886,7 @@ static const char *presentMSL =
     {
         // clear commands rely on processGLState
         // glClear / glSwap / repeat..
-        RETURN_ON_FAILURE([self processGLState: false]);
+        RETURN_ON_STATE_FAILURE([self processGLState: false]);
 
         [self endRenderEncoding];
         [self makePresentPools];
@@ -20627,7 +21269,7 @@ static bool isDepthStencilPixelFormat(MTLPixelFormat f);
 
 -(void)mtlGenerateMipmaps:(GLMContext)glm_ctx forTexture:(Texture *) tex
 {
-    RETURN_ON_FAILURE([self processGLState: false]);
+    RETURN_ON_STATE_FAILURE([self processGLState: false]);
 
     // end encoding on current render encoder
     [self endRenderEncoding];
@@ -21612,7 +22254,7 @@ static bool feedbackRecording(GLMContext ctx)
                                MAX(p->mesh.mesh_size[2], 1u));
 
     _drawTopology = MTLPrimitiveTopologyClassTriangle;
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
     [self bindDrawID: draw];
 
     if (indirect < 0)
@@ -21657,7 +22299,8 @@ void mtlDrawMeshTasks(GLMContext glm_ctx, GLuint x, GLuint y, GLuint z, GLintptr
     [self countDrawnPrimitives: mode count: count instances: 1];
     [self setDrawTopologyForMode: mode];
     if ([self processGLState: true] == false) {
-        MGL_NSERR(@"MGL ERROR: mtlDrawArrays - processGLState failed, aborting");
+        if ([self stateFailedIn: __FUNCTION__ line: __LINE__])
+            MGL_NSERR(@"MGL ERROR: mtlDrawArrays - processGLState failed, aborting");
         return; // Early return instead of continuing with invalid state
     }
 
@@ -21760,7 +22403,7 @@ static bool drawReadsIndices(GLMContext ctx, GLenum mode)
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: 1 basevertex: 0];
     [self countDrawnPrimitives: mode count: count instances: 1];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: 0 instances: 1];
@@ -21814,7 +22457,7 @@ void mtlDrawElements(GLMContext glm_ctx, GLenum mode, GLsizei count, GLenum type
     [self updateTransformFeedbackUniforms: 0 count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: 1 basevertex: 0];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: 0 instances: 1];
@@ -21868,7 +22511,7 @@ void mtlDrawRangeElements(GLMContext glm_ctx, GLenum mode, GLuint start, GLuint 
     [self prepareFeedbackGather: mode count: count instances: instancecount basevertex: first indexed: false];
     [self countDrawnPrimitives: mode count: count instances: instancecount];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: first instances: instancecount];
@@ -21914,7 +22557,7 @@ void mtlDrawArraysInstanced(GLMContext glm_ctx, GLenum mode, GLint first, GLsize
     [self updateTransformFeedbackUniforms: 0 count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: instancecount basevertex: 0];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: 0 instances: instancecount];
@@ -21972,7 +22615,7 @@ void mtlDrawElementsInstanced(GLMContext glm_ctx, GLenum mode, GLsizei count, GL
     [self updateTransformFeedbackUniforms: basevertex count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: 1 basevertex: basevertex];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: basevertex instances: 1];
@@ -22024,7 +22667,7 @@ void mtlDrawElementsBaseVertex(GLMContext glm_ctx, GLenum mode, GLsizei count, G
     [self updateTransformFeedbackUniforms: basevertex count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: 1 basevertex: basevertex];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: basevertex instances: 1];
@@ -22081,7 +22724,7 @@ void mtlDrawRangeElementsBaseVertex(GLMContext glm_ctx, GLenum mode, GLuint star
     [self updateTransformFeedbackUniforms: basevertex count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: instancecount basevertex: basevertex];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: basevertex instances: instancecount];
@@ -22158,7 +22801,7 @@ void mtlDrawElementsInstancedBaseVertex(GLMContext glm_ctx, GLenum mode, GLsizei
     }
 
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
 
@@ -22208,7 +22851,7 @@ void mtlDrawArraysIndirect(GLMContext glm_ctx, GLenum mode, const void *indirect
         return;
 
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
 
@@ -22256,7 +22899,7 @@ void mtlDrawElementsIndirect(GLMContext glm_ctx, GLenum mode, GLenum type, const
     [self updateTransformFeedbackUniforms: first count: count];
     [self prepareFeedbackGather: mode count: count instances: instancecount basevertex: first indexed: false];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: first instances: instancecount];
@@ -22305,7 +22948,7 @@ void mtlDrawArraysInstancedBaseInstance(GLMContext glm_ctx, GLenum mode, GLint f
     [self updateTransformFeedbackUniforms: 0 count: count];
     [self prepareFeedbackGather: mode count: (GLsizei)count instances: instancecount basevertex: 0];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: 0 instances: instancecount];
@@ -22366,7 +23009,7 @@ void mtlDrawElementsInstancedBaseInstance(GLMContext glm_ctx, GLenum mode, GLsiz
     [self updateTransformFeedbackUniforms: basevertex count: count];
     [self prepareFeedbackGather: mode count: count instances: instancecount basevertex: basevertex];
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     {
         GLuint recorded = [self setUpTransformFeedback: mode count: count first: basevertex instances: instancecount];
@@ -22422,7 +23065,7 @@ void mtlDrawElementsInstancedBaseVertexBaseInstance(GLMContext glm_ctx, GLenum m
     }
 
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
 
@@ -22484,7 +23127,7 @@ void mtlMultiDrawArrays(GLMContext glm_ctx, GLenum mode, const GLint *first, con
         return;
 
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
 
@@ -22545,7 +23188,7 @@ void mtlMultiDrawElements(GLMContext glm_ctx, GLenum mode, const GLsizei *count,
         return;
 
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
 
@@ -22603,7 +23246,7 @@ void mtlMultiDrawElementsBaseVertex(GLMContext glm_ctx, GLenum mode, const GLsiz
     }
 
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
 
@@ -22667,7 +23310,7 @@ void mtlMultiDrawArraysIndirect(GLMContext glm_ctx, GLenum mode, const void *ind
         return;
 
     [self setDrawTopologyForMode: mode];
-    RETURN_ON_FAILURE([self processGLState: true]);
+    RETURN_ON_STATE_FAILURE([self processGLState: true]);
 
     primitiveType = getMTLPrimitiveType(mode);
 

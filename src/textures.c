@@ -945,14 +945,23 @@ bool mglTextureSamplingComplete(Texture *tex, const TextureParameter *sampler)
     return true;
 }
 
-// GL 4.6 section 8.26: an image unit whose texture has no usable base level,
-// or which names some other level of a texture whose mipmaps are incomplete,
-// loads zero and drops stores.
-bool mglImageUnitValid(Texture *tex, GLuint level)
+// GL 4.6 section 8.26: an access through iu is invalid, loads zero and drops
+// stores, if its texture is incomplete (filtering aside: images do not
+// filter, and a level other than the base needs the mipmaps complete); if
+// its level is below the texture's base level or past its maximum level, or
+// is not there; or if the texture has layers, one layer is bound, and that
+// layer or face does not exist. glBindImageTexture takes any level and layer
+// that is not negative (8.26 Errors), so these are found here, not there.
+// The base and maximum levels of immutable storage or a view are clamped to
+// the levels it has (8.17).
+bool mglImageUnitValid(const struct ImageUnit_t *iu)
 {
+    Texture *tex = iu->tex;
     TextureParameter p = tex->params;
+    GLuint level = iu->level;
+    GLenum target = tex->target;
 
-    if (tex->target == GL_TEXTURE_BUFFER)
+    if (target == GL_TEXTURE_BUFFER)
         return true;
 
     p.min_filter = GL_NEAREST;
@@ -961,12 +970,47 @@ bool mglImageUnitValid(Texture *tex, GLuint level)
     if (!mglTextureSamplingComplete(tex, &p))
         return false;
 
-    if (level == tex->params.base_level)
-        return true;
+    bool ms = target == GL_TEXTURE_2D_MULTISAMPLE || target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
+    GLuint levels = ms ? 1 : tex->mipmap_levels;
+    GLuint base = tex->params.base_level, top = tex->params.max_level;
 
-    p.min_filter = GL_NEAREST_MIPMAP_NEAREST;
+    if (levels == 0 || level >= levels)
+        return false;
+    if (tex->immutable_storage || tex->view_of)
+    {
+        base = MIN(base, levels - 1);
+        top = MIN(MAX(base, top), levels - 1);
+    }
+    if (!ms && (level < base || level > top))
+        return false;
 
-    return mglTextureSamplingComplete(tex, &p);
+    if (level != base)
+    {
+        p.min_filter = GL_NEAREST_MIPMAP_NEAREST;
+        if (!mglTextureSamplingComplete(tex, &p))
+            return false;
+    }
+
+    // no layers: the whole level is bound, whatever the layer
+    if (!iu->layered && mglImageLayers(tex, level) && (GLuint)iu->layer >= mglImageLayers(tex, level))
+        return false;
+
+    return true;
+}
+
+// The layers (or faces, or layer-faces) an image of tex has at level, which
+// one layer of it bound picks from; 0 for a target without layers
+GLuint mglImageLayers(const Texture *tex, GLuint level)
+{
+    switch (tex->target)
+    {
+        case GL_TEXTURE_1D_ARRAY: return tex->height;
+        case GL_TEXTURE_2D_ARRAY: case GL_TEXTURE_CUBE_MAP_ARRAY: case GL_TEXTURE_2D_MULTISAMPLE_ARRAY:
+            return tex->depth;
+        case GL_TEXTURE_3D: return MAX(1u, level < 32 ? tex->depth >> level : 0);
+        case GL_TEXTURE_CUBE_MAP: return 6;
+        default: return 0;
+    }
 }
 
 GLboolean mglIsTexture(GLMContext ctx, GLuint texture)
