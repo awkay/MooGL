@@ -937,6 +937,70 @@ GPU_TEST(tex_sampler_params, texture_lod_bias_moves_the_level)
     mgl_target_destroy(&target);
 }
 
+// GL 4.6 8.14.3: an immutable-format texture's base level is clamped to its
+// last level, so BASE_LEVEL 10 on a three-level texture samples level 2, with
+// a mipmap filter and without. It was judged incomplete (base level past the
+// levels) and read black.
+GPU_TEST(tex_sampler_params, an_immutable_base_level_past_the_last_level_samples_the_last_level)
+{
+    static const char *VS =
+        "#version 410\n"
+        "layout(location = 0) in vec2 p;\n"
+        "out vec2 uv;\n"
+        "void main() { uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *FS =
+        "#version 410\n"
+        "uniform sampler2D t;\n"
+        "in vec2 uv;\n"
+        "out vec4 o;\n"
+        "void main() { o = texture(t, uv); }\n";
+    static const GLenum filters[2] = { GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST };
+    static GLubyte red[4 * 4 * 4], green[2 * 2 * 4], blue[4] = { 0, 0, 255, 255 };
+    MGLTestTarget target;
+    GLuint prog, tex, vbo, vao;
+    unsigned char *px, c[4];
+    char log[1024];
+
+    for (int i = 0; i < 4 * 4; i++) { red[i * 4] = 255; red[i * 4 + 3] = 255; }
+    for (int i = 0; i < 2 * 2; i++) { green[i * 4 + 1] = 255; green[i * 4 + 3] = 255; }
+
+    prog = mgl_build_program(VS, FS, log, sizeof log);
+    CHECK_MSG(prog != 0, "did not build: %s", log);
+    if (!prog || !mgl_target_create(&target, 8, 8, GL_RGBA8, 0)) return;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 3, GL_RGBA8, 4, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, red);
+    glTexSubImage2D(GL_TEXTURE_2D, 1, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, green);
+    glTexSubImage2D(GL_TEXTURE_2D, 2, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, blue);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 10);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "t"), 0);
+
+    for (int f = 0; f < 2; f++)
+    {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filters[f]);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        px = mgl_read_rgba8(&target);
+        mgl_pixel_at(px, &target, 3, 3, c);
+        free(px);
+        CHECK_MSG(c[0] < 30 && c[1] < 30 && c[2] > 220, "%s: read %d %d %d, want level 2 (blue)",
+                  f ? "NEAREST" : "NEAREST_MIPMAP_NEAREST", c[0], c[1], c[2]);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&target);
+}
+
 // GL_TEXTURE_MIN_LOD keeps a draw at one texel a pixel off level zero
 GPU_TEST(tex_sampler_params, min_lod_keeps_a_draw_off_level_zero)
 {

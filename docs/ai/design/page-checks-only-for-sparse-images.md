@@ -316,9 +316,12 @@ which every tree shares through one checkout, and are left until that work is sc
   with no buffer attached. GL says loads through it read zero and stores do nothing (GL 4.6
   8.26). The fork makes page checks for no buffer image (its page-check and texture-parameter
   code skip `DimBuffer`), so the unit gets a stand-in texture buffer that takes the stores. Each
-  binding gets a zeroed stand-in of its own (`imageBufferStandIn:`), so no other program and no
-  later binding sees them; but until the unit is bound again (a program, unit or texture change),
-  loads through that unit, in the same draw or dispatch or a later one, read back what was stored.
+  bind pass gets a zeroed stand-in no recorded work uses (`imageBufferStandIn:`: a context's own,
+  reused once the command buffer it was bound in is done and zeroed again, or a new one), so no
+  other bind pass, program or context sees the stores. Within one bind pass loads through the unit
+  read back what was stored through it: one dispatch (each dispatch binds anew, so every dispatch
+  starts at zero), or the draws of one render pass between two texture binds (a program, texture
+  or image-unit change, or a new pass, binds anew).
   Fix: buffer-image page checks in the fork, reading the same all-missing map the other stand-ins
   get.
 - **Image handles (ARB_bindless_texture) of a sparse texture, or a view of one, are not
@@ -343,3 +346,11 @@ they follow the function, not the struct. Whichever lane joins second checks tha
 `ctx->state.program` (read by the selectors on entry to the draw and dispatch blocks) is the
 struct the draw binds, and that the selections are worked out again when it changes
 (`DIRTY_PROGRAM` is in every selector's dirty set).
+
+One more for that join: `functionFor:macros:` compiles a variant from `sp->msl_str`, read twice
+(the compile options, then `newLibraryWithSource:`) with no copy, and a relink in another context
+of the share group frees that string meanwhile (found by the coverage lane). A copy alone does not
+close it, since the read races the free. A Program struct swapped in by the relink, with the
+reference taken at bind time, does: the draw's `Spirv` and its MSL then live as long as the draw
+holds the struct. Whoever joins second checks that `functionFor:` is only reached through such a
+reference.

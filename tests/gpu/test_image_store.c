@@ -1371,8 +1371,11 @@ GPU_TEST(image_store, multisampled_images_keep_each_sample)
 // that make such a unit load zero and drop stores (GL 4.6 §8.26) are not
 // made for buffer images, so the stand-in takes the stores; it was one
 // stand-in for every program, and another program's empty unit loaded them.
-// Each binding now gets a zeroed one of its own. (A store is still visible
-// to loads of the same unit until it is bound again: a known limit.)
+// Each binding now gets a zeroed one that no recorded work uses: a stand-in
+// is reused once its command buffer is done, zeroed again. The glFinish
+// between the two programs makes the writer's free for the reader, so this
+// fails without the zeroing too. (A store is still visible to loads of the
+// same unit until it is bound again: a known limit.)
 GPU_TEST(image_store, an_empty_image_buffer_unit_does_not_load_another_programs_stores)
 {
     static const char *writer =
@@ -1405,6 +1408,7 @@ GPU_TEST(image_store, an_empty_image_buffer_unit_does_not_load_another_programs_
     glUseProgram(pw);
     glDispatchCompute(1, 1, 1);
     glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    glFinish();
 
     glGenBuffers(1, &buf);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buf);
@@ -1891,6 +1895,67 @@ GPU_TEST(image_store, a_unit_naming_a_level_or_layer_the_texture_lacks_is_invali
                   texel[0], texel[1], texel[2], texel[3]);
         CHECK_MSG(texel[4] == 255, "layer 1: red %u - want 255 (the valid store)", texel[4]);
     }
+
+    glUseProgram(0);
+    glBindImageTexture(1, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteTextures(1, &tex);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+// GL 4.6 8.14.3: an immutable-format texture's base level is clamped to its
+// last level, so a three-level texture with BASE_LEVEL 10 is complete, and an
+// image unit naming level 2 (the clamped base) is valid. It was judged
+// incomplete before the clamp was reached, and the unit loaded zero.
+GPU_TEST(image_store, an_immutable_base_level_past_the_last_level_is_clamped_for_an_image_unit)
+{
+    static const char *vs =
+        "#version 460 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 460 core\n"
+        "layout(rgba8, binding = 1) uniform image2D a;\n"
+        "out vec4 o;\n"
+        "void main() {\n"
+        "    imageStore(a, ivec2(0), vec4(1.0, 0.0, 0.0, 1.0));\n"
+        "    vec4 l = imageLoad(a, ivec2(0));\n"
+        "    o = vec4(l.r == 0.0 ? 0.0 : 1.0, 1.0, 0.0, 1.0);\n"
+        "}\n";
+    MGLTestTarget t;
+    char log[2048] = "";
+    GLuint prog = mgl_build_program(vs, fs, log, sizeof log), tex, vao, vbo = 0;
+    unsigned char c[4];
+
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    if (!prog)
+        return;
+    if (!mgl_target_create(&t, 4, 4, GL_RGBA8, 0)) { glDeleteProgram(prog); SKIP("no target"); }
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 3, GL_RGBA8, 4, 4);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 10);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    mgl_target_bind(&t);
+    vao = mgl_fullscreen_quad(&vbo);
+    glUseProgram(prog);
+    glBindImageTexture(1, tex, 2, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    unsigned char *px = mgl_read_rgba8(&t);
+
+    if (px)
+    {
+        mgl_pixel_at(px, &t, 2, 2, c);
+        // valid: loads the red texel just stored (yellow); invalid: zero (green)
+        CHECK_MSG(c[0] > 200 && c[1] > 200, "level 2 with BASE_LEVEL 10: %d,%d,%d - want yellow", c[0], c[1], c[2]);
+    }
+    free(px);
 
     glUseProgram(0);
     glBindImageTexture(1, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);

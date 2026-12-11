@@ -860,6 +860,13 @@ bool mglTextureSamplingComplete(Texture *tex, const TextureParameter *sampler)
         tex->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY || tex->view_of || tex->view_count)
         return true;
 
+    // GL 4.6 8.14.3: for immutable-format textures level_base is clamped to
+    // [0, levels - 1] and level_max then to [level_base, levels - 1]; 8.17
+    // judges completeness with those values, so a base level past the last
+    // level is the last level, and the base is never past the maximum
+    if (tex->immutable_storage && tex->mipmap_levels && base >= tex->mipmap_levels)
+        base = tex->mipmap_levels - 1;
+
     if (base >= tex->mipmap_levels || tex->faces[0].levels == NULL)
         return false;
 
@@ -903,11 +910,13 @@ bool mglTextureSamplingComplete(Texture *tex, const TextureParameter *sampler)
     if (minf == GL_NEAREST || minf == GL_LINEAR)
         return true;
 
-    if (base > tex->params.max_level)
-        return false;
-
+    // every level of immutable storage is there (TexStorage*), and its
+    // clamped maximum is at least its base
     if (tex->immutable_storage)
         return true;
+
+    if (base > tex->params.max_level)
+        return false;
 
     // the chain from the base level down to 1x1, or to the max level
     bool layers_in_h = tex->target == GL_TEXTURE_1D_ARRAY;

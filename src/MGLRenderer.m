@@ -518,6 +518,19 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
 - (void) sendTexParams: (const void *) p length: (NSUInteger) n stage: (int) s __attribute__((objc_direct));
 @end
 
+// One stand-in for an empty imageBuffer unit (imageBufferStandIn:): in use
+// until the command buffer it was last bound in has completed (or is gone)
+@interface MGLImageBufferStandIn : NSObject
+{
+@public
+    id<MTLTexture> tex;
+    __weak id<MTLCommandBuffer> cb;
+}
+@end
+
+@implementation MGLImageBufferStandIn
+@end
+
 // One context's variants of one plain function, by macro set; NSNull for a
 // set whose compile failed. Released with the plain function.
 @interface MGLFnVariants : NSObject
@@ -876,6 +889,9 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     id<MTLSamplerState>        _linearBlitSampler;
     // stand-in textures by type, data kind and sampled/image
     id<MTLTexture>             _dummyTextures[8][4][2];
+    // imageBuffer stand-ins by kind (float, int, unsigned), reused once the
+    // command buffer that bound each is done (imageBufferStandIn:)
+    NSMutableArray<MGLImageBufferStandIn *> *_imageBufferStandIns[3];
 
     // the shader blit, for copies Metal's own cannot make
     id<MTLLibrary>             _blitLibrary;
@@ -11060,27 +11076,62 @@ static int blitIntegerKind(MTLPixelFormat f)
 // images have no page checks (the shader compiler makes none for them), so
 // the stand-in takes their stores, and the shared one below would hand them
 // to every other program's empty unit (GL 4.6 §8.26: loads read zero). So
-// each binding gets a zeroed one of its own, like the shared one; the command
-// buffer keeps it while its work runs. Only for an app that left the unit
-// empty, never on an ordinary program's draws. A store is still seen by loads
-// through the unit until it is bound again (a known limit).
+// each binding gets a zeroed one that no work still recorded or running
+// uses: one of this context's, of the kind, whose command buffer has
+// completed, zeroed again on the CPU (shared storage, 64 bytes), or a new one.
+// It is in use until the command buffer it is bound in completes (its status,
+// read here: no handler, so a glFinish frees it at once). Only for
+// an app that left the unit empty, never on an ordinary program's draws.
+// Stores through the unit are seen by its loads until it is bound again (a
+// known limit; see the design note).
 - (id<MTLTexture>) imageBufferStandIn: (GLenum) gl_type
 {
     id<MTLTexture> like = [self dummyTextureForGLType: gl_type];
-    id<MTLBuffer> store = like.buffer ? [_device newBufferWithLength: like.buffer.length
-                                                             options: MTLResourceStorageModeShared] : nil;
+    id<MTLCommandBuffer> cb = _currentCommandBuffer;
+    int kind = like.pixelFormat == MTLPixelFormatR32Sint ? 1 : like.pixelFormat == MTLPixelFormatR32Uint ? 2 : 0;
 
-    if (store == nil)
+    if (like.buffer == nil || cb == nil || cb.status > MTLCommandBufferStatusEnqueued)
         return like;
-    memset(store.contents, 0, store.length);
 
-    MTLTextureDescriptor *desc = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat: like.pixelFormat
-                                                                                        width: like.width
-                                                                              resourceOptions: MTLResourceStorageModeShared
-                                                                                        usage: like.usage];
-    id<MTLTexture> tex = [store newTextureWithDescriptor: desc offset: 0 bytesPerRow: like.bufferBytesPerRow];
+    if (_imageBufferStandIns[kind] == nil)
+        _imageBufferStandIns[kind] = [NSMutableArray array];
 
-    return tex ? tex : like;
+    MGLImageBufferStandIn *use = nil;
+
+    for (MGLImageBufferStandIn *e in _imageBufferStandIns[kind])
+    {
+        id<MTLCommandBuffer> last = e->cb;
+
+        if (last == nil || last.status >= MTLCommandBufferStatusCompleted)
+        {
+            use = e;
+            break;
+        }
+    }
+
+    if (use)
+        memset(use->tex.buffer.contents, 0, use->tex.buffer.length);
+    else
+    {
+        id<MTLBuffer> store = [_device newBufferWithLength: like.buffer.length options: MTLResourceStorageModeShared];
+        MTLTextureDescriptor *desc =
+            [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat: like.pixelFormat width: like.width
+                                                         resourceOptions: MTLResourceStorageModeShared
+                                                                   usage: like.usage];
+        id<MTLTexture> tex = store ? [store newTextureWithDescriptor: desc offset: 0
+                                                         bytesPerRow: like.bufferBytesPerRow] : nil;
+
+        if (tex == nil)
+            return like;
+        memset(store.contents, 0, store.length);
+        use = [MGLImageBufferStandIn new];
+        use->tex = tex;
+        [_imageBufferStandIns[kind] addObject: use];
+    }
+
+    use->cb = cb;
+
+    return use->tex;
 }
 
 // A stand-in for a sampler or image the app declared but left with nothing
@@ -16299,8 +16350,10 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
 // so whoever keys pipelines owes what the key no longer says:
 // - a cache keyed on the function objects needs nothing more (the plain and
 //   the variant pipelines are two entries);
-// - a key that does not hold the functions (the geometry and tessellation
-//   string keys) adds the macro itself;
+// - a key that does not hold the functions adds the macro itself if the
+//   pipeline it caches holds that macro's stage (the geometry key adds
+//   coverage; the tessellation compute key holds no fragment stage, and the
+//   tessellation draw's render pipeline is keyed by its functions);
 // - whoever keys on fn_macros serves every value of the macro itself (the
 //   pipeline memo holds both pipelines in one entry and flips between them
 //   with no lookup);
@@ -16549,7 +16602,7 @@ static bool unitNeedsPageChecks(const ImageUnit *iu)
 // stage of fenced (whose MSL fences the checks) with a storage image on a unit
 // that unitNeedsPageChecks. Reads the program, what the image units hold, and
 // a texture's storage or sparseness: kFnSelectors gives the dirty bits.
-static uint32_t pageCheckScan(GLMContext ctx, Program *p, uint32_t fenced)
+__attribute__((noinline)) static uint32_t pageCheckScan(GLMContext ctx, Program *p, uint32_t fenced)
 {
     uint32_t need = 0;
 
@@ -16628,22 +16681,25 @@ static const MGLFnSelector kFnSelectors[MGL_FN_SELECTORS] = {
 // The stages of p whose MSL fences selector i's macro, once per link. Two
 // contexts of a share group may work it out at once; both write the same
 // word, and neither can see the mask of one link with the serial of another.
-static uint32_t programFencedStages(Program *p, int i)
+// Worked out out of line, once per link; the word is read inline.
+__attribute__((noinline)) static uint32_t programFencedStagesOfLink(Program *p, int i)
+{
+    uint64_t key = (uint64_t)p->link_serial + 1;
+    uint32_t m = 0;
+
+    for (int s = 0; s < _MAX_SHADER_TYPES; s++)
+        if (p->spirv[s].msl_flags & MGL_MSL_FENCES(kFnSelectors[i].macro))
+            m |= 1u << s;
+    __atomic_store_n(&p->fn_stages[i], (key << 32) | m, __ATOMIC_RELAXED);
+    return m;
+}
+
+static inline uint32_t programFencedStages(Program *p, int i)
 {
     uint64_t w = __atomic_load_n(&p->fn_stages[i], __ATOMIC_RELAXED);
-    uint64_t key = (uint64_t)p->link_serial + 1;
 
-    if ((w >> 32) != key)
-    {
-        uint32_t m = 0;
-
-        for (int s = 0; s < _MAX_SHADER_TYPES; s++)
-            if (p->spirv[s].msl_flags & MGL_MSL_FENCES(kFnSelectors[i].macro))
-                m |= 1u << s;
-        w = (key << 32) | m;
-        __atomic_store_n(&p->fn_stages[i], w, __ATOMIC_RELAXED);
-    }
-
+    if (__builtin_expect((w >> 32) != (uint64_t)p->link_serial + 1, 0))
+        return programFencedStagesOfLink(p, i);
     return (uint32_t)w;
 }
 
@@ -16661,7 +16717,10 @@ static inline uint32_t selectedIn(const uint32_t *sel, int stage)
     return m;
 }
 
-static uint32_t selectStages(GLMContext ctx, Program *p, int i)
+// Inline, so a program that fences nothing (an ordinary one) at a state
+// change costs a load and a test here, and no call; the scan, for a program
+// that fences something, is a call (pageCheckScan is kept out of line)
+__attribute__((always_inline)) static inline uint32_t selectStages(GLMContext ctx, Program *p, int i)
 {
     uint32_t fenced = p ? programFencedStages(p, i) : 0;
 
