@@ -28,6 +28,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // the compatibility profile calls this test makes; libmoogl exports them
@@ -597,6 +598,575 @@ static void backBufferFrames(void)
     glfwDestroyWindow(win);
 }
 
+/* ---------- MGL_RENDER_SCALE ---------- */
+
+// The factor the library applies for MGL_RENDER_SCALE, and its rounding
+static float scaleFrom(const char *v)
+{
+    char *end = NULL;
+    double f = v && *v ? strtod(v, &end) : 1.0;
+
+    return v && *v && end != v && *end == 0 && f >= 0.5 && f < 1.0 ? (float)f : 1.0f;
+}
+
+static int scaledSide(int n, float f)
+{
+    int m = (int)((double)n * f + 0.5);
+
+    return f >= 1.0f ? n : m < 1 ? 1 : m;
+}
+
+// the window's size in pixels: what its drawable is
+static void windowPixels(GLFWwindow *win, int *w, int *h)
+{
+    int ww, wh;
+    float xs, ys;
+
+    glfwGetWindowSize(win, &ww, &wh);
+    glfwGetWindowContentScale(win, &xs, &ys);
+    *w = (int)(ww * xs + 0.5f);
+    *h = (int)(wh * ys + 0.5f);
+}
+
+// GLFW_SCALE_FRAMEBUFFER for the windows windowWithScale makes: on (Retina
+// resolution, GLFW's default) unless this is set
+static int g_scaleHintOff;
+// GLFW_TRANSPARENT_FRAMEBUFFER for them, when set
+static int g_transparentHint;
+
+// A window made with MGL_RENDER_SCALE (and MGL_RENDER_SCALE_FILTER) set as
+// given while it is made, and the environment as it was afterwards: the
+// library reads them only as a context is made
+static GLFWwindow *windowWithScale(const char *scale, const char *filter, int w, int h)
+{
+    const char *names[2] = { "MGL_RENDER_SCALE", "MGL_RENDER_SCALE_FILTER" }, *want[2] = { scale, filter };
+    char *was[2];
+    GLFWwindow *win;
+
+    for (int i = 0; i < 2; i++)
+    {
+        const char *v = getenv(names[i]);
+
+        was[i] = v ? strdup(v) : NULL;
+        if (want[i])
+            setenv(names[i], want[i], 1);
+        else
+            unsetenv(names[i]);
+    }
+
+    glfwDefaultWindowHints();
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
+    glfwWindowHint(GLFW_SCALE_FRAMEBUFFER, g_scaleHintOff ? GLFW_FALSE : GLFW_TRUE);
+    glfwWindowHint(GLFW_TRANSPARENT_FRAMEBUFFER, g_transparentHint ? GLFW_TRUE : GLFW_FALSE);
+    win = glfwCreateWindow(w, h, "MooGL render scale", NULL, NULL);
+
+    for (int i = 0; i < 2; i++)
+    {
+        if (was[i])
+            setenv(names[i], was[i], 1);
+        else
+            unsetenv(names[i]);
+        free(was[i]);
+    }
+
+    return win;
+}
+
+// What the window was shown, through MGL_TEST_SHOWN_TEXTURE: the drawable is
+// framebuffer-only and cannot be read, so the library draws each frame shown
+// into this texture too, the same way, at the window's size in pixels
+typedef struct { GLuint tex, fbo; int w, h; } Shown;
+
+static void shownMake(Shown *s, GLFWwindow *win)
+{
+    windowPixels(win, &s->w, &s->h);
+    glGenTextures(1, &s->tex);
+    glBindTexture(GL_TEXTURE_2D, s->tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, s->w, s->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &s->fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, s->fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    MGLset(NULL, MGL_TEST_SHOWN_TEXTURE, s->tex);
+}
+
+static void shownFree(Shown *s)
+{
+    MGLset(NULL, MGL_TEST_SHOWN_TEXTURE, 0);
+    glDeleteFramebuffers(1, &s->fbo);
+    glDeleteTextures(1, &s->tex);
+}
+
+// a pixel of the window as shown, x from its left and y from its TOP
+static void shownPixel(const Shown *s, int x, int y, unsigned char out[4])
+{
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, s->fbo);
+    glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+}
+
+// green in the framebuffer's lower-left quarter, red elsewhere
+static void quarterFrame(int w, int h)
+{
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, w / 2, h / 2);
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+}
+
+// the window shows quarterFrame at its full size: green lower left, to its corner
+static int shownQuarter(const Shown *s)
+{
+    unsigned char ll[4], ul[4], lr[4], ur[4], corner[4], far[4];
+
+    shownPixel(s, s->w / 4, 3 * s->h / 4, ll);
+    shownPixel(s, s->w / 4, s->h / 4, ul);
+    shownPixel(s, 3 * s->w / 4, 3 * s->h / 4, lr);
+    shownPixel(s, 3 * s->w / 4, s->h / 4, ur);
+    shownPixel(s, 0, s->h - 1, corner);
+    shownPixel(s, s->w - 1, 0, far);
+    return green(ll) && red(ul) && red(lr) && red(ur) && green(corner) && red(far);
+}
+
+// across the green-red edge of quarterFrame, the window shows colours between
+// the two: the edge was filtered as it was upscaled, not repeated pixels
+static int shownEdgeFiltered(const Shown *s)
+{
+    unsigned char p[4];
+
+    for (int x = s->w / 2 - 8; x <= s->w / 2 + 8; x++)
+    {
+        shownPixel(s, x, 3 * s->h / 4, p);
+        if (p[0] > 30 && p[0] < 225 && p[1] > 30 && p[1] < 225)
+            return 1;
+    }
+    return 0;
+}
+
+static int g_fbw, g_fbh;
+
+static void onFramebufferSize(GLFWwindow *win, int w, int h)
+{
+    (void)win;
+    g_fbw = w;
+    g_fbh = h;
+}
+
+// Window textures and MetalFX scalers made over six frames of win, after
+// three to settle: a window that keeps its size makes none. A spare made at
+// the wrong size never matches, and then every swap made a new window-sized
+// texture.
+static void steadyFrames(GLFWwindow *win, GLuint *buffers, GLuint *scalers)
+{
+    int w, h;
+    GLuint b0, s0;
+
+    glfwGetFramebufferSize(win, &w, &h);
+    for (int i = 0; i < 3; i++)
+    {
+        quarterFrame(w, h);
+        glfwSwapBuffers(win);
+    }
+    glFinish();
+    b0 = stat(MGL_STAT_DRAW_BUFFERS_MADE);
+    s0 = stat(MGL_STAT_UPSCALERS_MADE);
+    for (int i = 0; i < 6; i++)
+    {
+        quarterFrame(w, h);
+        glfwSwapBuffers(win);
+    }
+    glFinish();
+    *buffers = stat(MGL_STAT_DRAW_BUFFERS_MADE) - b0;
+    *scalers = stat(MGL_STAT_UPSCALERS_MADE) - s0;
+}
+
+// Makes win's layer non-opaque, as it is for a window that asked for a
+// transparent framebuffer: alpha there shows what is behind the window.
+// Through the Objective-C runtime, which every Cocoa process has loaded.
+static int layerNotOpaque(GLFWwindow *win)
+{
+    void *(*cocoaWindow)(GLFWwindow *) = (void *(*)(GLFWwindow *))dlsym(RTLD_DEFAULT, "glfwGetCocoaWindow");
+    void *msg = dlsym(RTLD_DEFAULT, "objc_msgSend");
+    void *(*sel)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "sel_registerName");
+    void *(*send)(void *, void *) = (void *(*)(void *, void *))msg;
+    void (*sendBool)(void *, void *, signed char) = (void (*)(void *, void *, signed char))msg;
+    void *view, *layer;
+
+    if (!cocoaWindow || !msg || !sel)
+        return 0;
+    view = send(cocoaWindow(win), sel("contentView"));
+    layer = view ? send(view, sel("layer")) : NULL;
+    if (!layer)
+        return 0;
+    sendBool(layer, sel("setOpaque:"), 0);
+    return 1;
+}
+
+enum { RS_PASSES, RS_COMMITS, RS_SHOWN, RS_MADE, RS_WAITS, RS_UPSCALED, RS_STATES, RS_N };
+
+// Three frames of a clear and a draw at swap interval 1 in a new window, and
+// what they cost; the counters a frame moves, from the context's start
+static void scaleFrames(GLFWwindow *win, GLuint stats[RS_N], int fb[2], GLint vp[4])
+{
+    static const int which[RS_N] = { MGL_STAT_RENDER_PASSES, MGL_STAT_COMMITS, MGL_STAT_FRAMES_PRESENTED,
+                                     MGL_STAT_DRAW_BUFFERS_MADE, MGL_STAT_GPU_WAITS, MGL_STAT_FRAMES_UPSCALED,
+                                     MGL_STAT_ENCODER_STATE_SETS };
+    GLuint prog, vao;
+
+    glfwMakeContextCurrent(win);
+    glfwSwapInterval(1);
+    glfwGetFramebufferSize(win, &fb[0], &fb[1]);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    prog = program();
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glUseProgram(prog);
+    for (int frame = 0; frame < 3; frame++)
+    {
+        glClearColor(1, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glfwSwapBuffers(win);
+    }
+    glFinish();
+    for (int i = 0; i < RS_N; i++)
+        stats[i] = stat(which[i]);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteProgram(prog);
+}
+
+// MGL_RENDER_SCALE=<f>: the window's default framebuffer is f times the
+// window's size in pixels; everything GL shows of it agrees with the size
+// GLFW reports; each frame is upscaled into the window at its full size.
+// Unset, and at 1, nothing changes.
+static void renderScale(GLFWwindow *main_window)
+{
+    int mw, mh, pw, ph;
+
+    glfwGetFramebufferSize(main_window, &mw, &mh);
+
+    // unset and 1: the window's size, and the same work frame for frame
+    {
+        GLFWwindow *off = windowWithScale(NULL, NULL, 200, 150), *one = windowWithScale("1", NULL, 200, 150);
+        GLuint s0[RS_N] = { 0 }, s1[RS_N] = { 0 };
+        int f0[2] = { 0 }, f1[2] = { 0 };
+        GLint v0[4] = { 0 }, v1[4] = { 0 };
+
+        check(off && one, "windows with MGL_RENDER_SCALE unset and 1");
+        if (off && one)
+        {
+            scaleFrames(off, s0, f0, v0);
+            scaleFrames(one, s1, f1, v1);
+            windowPixels(off, &pw, &ph);
+            check(f0[0] == pw && f0[1] == ph && f1[0] == pw && f1[1] == ph &&
+                  v0[2] == pw && v0[3] == ph && v1[2] == pw && v1[3] == ph,
+                  "unset and at 1, the framebuffer and first viewport are the window's size in pixels");
+            check(!memcmp(s0, s1, sizeof s0) && s0[RS_UPSCALED] == 0 && s0[RS_SHOWN] >= 3,
+                  "unset and at 1, three frames cost the same passes, commits, buffers, waits and state sets");
+            printf("    passes, commits, shown, buffers made, waits, upscaled, state sets: unset");
+            for (int i = 0; i < RS_N; i++)
+                printf(" %u", s0[i]);
+            printf("; at 1");
+            for (int i = 0; i < RS_N; i++)
+                printf(" %u", s1[i]);
+            printf("\n");
+
+            GLuint made = 0, scalers = 0;
+
+            glfwMakeContextCurrent(off);
+            steadyFrames(off, &made, &scalers);
+            check(made == 0 && scalers == 0, "unset, steady frames make no window texture and no scaler");
+            glfwMakeContextCurrent(main_window);
+        }
+        if (off)
+            glfwDestroyWindow(off);
+        if (one)
+            glfwDestroyWindow(one);
+    }
+
+    for (int vsync = 1; vsync >= 0; vsync--)
+    for (int linear = 0; linear < 2; linear++)
+    {
+        GLFWwindow *win = windowWithScale("0.5", linear ? "linear" : NULL, 200, 150);
+        const char *how = linear ? (vsync ? "bilinear, vsync on" : "bilinear, vsync off")
+                                 : (vsync ? "MetalFX, vsync on" : "MetalFX, vsync off");
+        char what[256];
+        int w = 0, h = 0, ok;
+        GLint vp[4] = { 0 }, sc[4] = { 0 };
+        unsigned char a[4], b[4];
+        GLuint up0, up1, prog, vao;
+        Shown shown;
+
+        check(win != NULL, "a window with MGL_RENDER_SCALE=0.5");
+        if (!win)
+            continue;
+
+        glfwMakeContextCurrent(win);
+        glfwSwapInterval(vsync);
+        glfwSetFramebufferSizeCallback(win, onFramebufferSize);
+        glfwGetFramebufferSize(win, &w, &h);
+        windowPixels(win, &pw, &ph);
+        glGetIntegerv(GL_VIEWPORT, vp);
+        glGetIntegerv(GL_SCISSOR_BOX, sc);
+        snprintf(what, sizeof what, "%s: the framebuffer is half the window's %dx%d pixels (%dx%d), and so are the first viewport and scissor box",
+                 how, pw, ph, w, h);
+        check(w == scaledSide(pw, 0.5f) && h == scaledSide(ph, 0.5f) &&
+              vp[2] == w && vp[3] == h && sc[2] == w && sc[3] == h, what);
+
+        // gl_FragCoord and glReadPixels count the smaller framebuffer's pixels
+        prog = programOf(vs, "#version 330 core\nout vec4 o;\n"
+                             "void main() { o = vec4(gl_FragCoord.xy / 255.0, 0.0, 1.0); }\n");
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        glUseProgram(prog);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        pixel(w - 1, h - 1, a);
+        snprintf(what, sizeof what, "%s: a full-window draw ends at gl_FragCoord (%d.5, %d.5), read back there", how, w - 1, h - 1);
+        check(a[0] >= w - 1 && a[0] <= w && a[1] >= h - 1 && a[1] <= h, what);
+        glDeleteVertexArrays(1, &vao);
+        glDeleteProgram(prog);
+
+        // the frame reaches the window upscaled to the window's size
+        shownMake(&shown, win);
+        up0 = stat(MGL_STAT_FRAMES_UPSCALED);
+        quarterFrame(w, h);
+        glfwSwapBuffers(win);
+        glFinish();
+        up1 = stat(MGL_STAT_FRAMES_UPSCALED);
+        snprintf(what, sizeof what, "%s: the window shows the frame at its full %dx%d pixels, edges filtered", how, pw, ph);
+        check(shownQuarter(&shown) && shownEdgeFiltered(&shown), what);
+        snprintf(what, sizeof what, linear ? "%s: no frame went through MetalFX" : "%s: the frame went through MetalFX's spatial scaler", how);
+        check(linear ? up1 == up0 : up1 == up0 + 1, what);
+
+        // the front buffer, and copies out of the window, are the smaller size
+        {
+            GLuint fbo, tex;
+            unsigned char f[2][4], bl[2][4], cp[2][4];
+
+            glReadBuffer(GL_FRONT);
+            pixel(1, 1, f[0]);
+            pixel(w - 1, h - 1, f[1]);
+            glReadBuffer(GL_BACK);
+
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            glGenFramebuffers(1, &fbo);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+            glReadBuffer(GL_FRONT);
+            glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+            pixel(1, 1, bl[0]);
+            pixel(w - 1, h - 1, bl[1]);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+            glReadBuffer(GL_BACK);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+            pixel(1, 1, cp[0]);
+            pixel(w - 1, h - 1, cp[1]);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDeleteFramebuffers(1, &fbo);
+            glDeleteTextures(1, &tex);
+            snprintf(what, sizeof what, "%s: GL_FRONT, a blit and a copy out of the window hold the frame at %dx%d", how, w, h);
+            check(green(f[0]) && red(f[1]) && green(bl[0]) && red(bl[1]) && green(cp[0]) && red(cp[1]) &&
+                  glGetError() == GL_NO_ERROR, what);
+        }
+        shownFree(&shown);
+
+        // a resize: the reported size, the framebuffer and the window follow
+        g_fbw = g_fbh = 0;
+        glfwSetWindowSize(win, 260, 180);
+        for (int i = 0; i < 5; i++)
+            glfwPollEvents();
+        glfwGetFramebufferSize(win, &w, &h);
+        windowPixels(win, &pw, &ph);
+        snprintf(what, sizeof what, "%s: after a resize to %dx%d pixels, GLFW reports and calls back with %dx%d",
+                 how, pw, ph, w, h);
+        check(w == scaledSide(pw, 0.5f) && h == scaledSide(ph, 0.5f) && g_fbw == w && g_fbh == h, what);
+        shownMake(&shown, win);
+        glViewport(0, 0, w, h);
+        quarterFrame(w, h);
+        pixel(w - 1, h - 1, a);
+        pixel(w / 4, h / 4, b);
+        glfwSwapBuffers(win);
+        glFinish();
+        ok = shownQuarter(&shown) && red(a) && green(b);
+        snprintf(what, sizeof what, "%s: and the next frame draws %dx%d and shows at %dx%d", how, w, h, pw, ph);
+        check(ok, what);
+        shownFree(&shown);
+
+        {
+            GLuint made = 0, scalers = 0;
+
+            steadyFrames(win, &made, &scalers);
+            snprintf(what, sizeof what, "%s: six steady frames make no window texture (%u made) and no scaler (%u made)",
+                     how, made, scalers);
+            check(made == 0 && scalers == 0, what);
+        }
+        check(glGetError() == GL_NO_ERROR, "no GL errors with the render scale");
+
+        glfwMakeContextCurrent(main_window);
+        glfwDestroyWindow(win);
+    }
+
+    // MetalFX's scaler cannot be made (MetalFX missing, or the scaler fails):
+    // the frames are upscaled bilinearly, and the scaler is tried once for a
+    // size, not again every frame, until the size changes. The switch acts
+    // when a scaler is next made, so the window takes a new size after it.
+    for (GLuint fails = 1; fails <= 2; fails++)
+    {
+        GLFWwindow *win = windowWithScale("0.5", NULL, 200, 150);
+        const char *how = fails == 1 ? "MetalFX missing" : "the scaler fails";
+        char what[256];
+        GLuint tried0, up0, tried1, up1, tried2, shown0;
+        int w, h;
+        Shown shown;
+
+        check(win != NULL, "a window with MGL_RENDER_SCALE=0.5");
+        if (!win)
+            continue;
+        glfwMakeContextCurrent(win);
+        glfwSwapInterval(1);
+        MGLset(NULL, MGL_TEST_UPSCALER_FAILS, fails);
+        glfwSetWindowSize(win, 240, 170);
+        for (int i = 0; i < 5; i++)
+            glfwPollEvents();
+        glfwGetFramebufferSize(win, &w, &h);
+        glViewport(0, 0, w, h);
+        shownMake(&shown, win);
+        tried0 = stat(MGL_STAT_UPSCALERS_MADE);
+        up0 = stat(MGL_STAT_FRAMES_UPSCALED);
+        shown0 = stat(MGL_STAT_FRAMES_PRESENTED);
+        for (int i = 0; i < 4; i++)
+        {
+            quarterFrame(w, h);
+            glfwSwapBuffers(win);
+        }
+        glFinish();
+        tried1 = stat(MGL_STAT_UPSCALERS_MADE);
+        up1 = stat(MGL_STAT_FRAMES_UPSCALED);
+        snprintf(what, sizeof what, "%s: four frames (%u shown) try the scaler once (%u tries) and show bilinearly at full size",
+                 how, stat(MGL_STAT_FRAMES_PRESENTED) - shown0, tried1 - tried0);
+        check(tried1 - tried0 == 1 && up1 == up0 && shownQuarter(&shown) && shownEdgeFiltered(&shown), what);
+        shownFree(&shown);
+
+        glfwSetWindowSize(win, 260, 180);
+        for (int i = 0; i < 5; i++)
+            glfwPollEvents();
+        glfwGetFramebufferSize(win, &w, &h);
+        glViewport(0, 0, w, h);
+        for (int i = 0; i < 3; i++)
+        {
+            quarterFrame(w, h);
+            glfwSwapBuffers(win);
+        }
+        glFinish();
+        tried2 = stat(MGL_STAT_UPSCALERS_MADE);
+        snprintf(what, sizeof what, "%s: a new size tries it once more (%u tries)", how, tried2 - tried1);
+        check(tried2 - tried1 == 1, what);
+        MGLset(NULL, MGL_TEST_UPSCALER_FAILS, 0);
+        check(glGetError() == GL_NO_ERROR, "no GL errors when the scaler cannot be made");
+        glfwMakeContextCurrent(main_window);
+        glfwDestroyWindow(win);
+    }
+
+    // a layer that is not opaque shows alpha, which MetalFX does not keep (it
+    // writes 1): such a window is upscaled bilinearly, alpha and all
+    {
+        GLFWwindow *win;
+        unsigned char p[4] = { 0 };
+        GLuint up0, up1;
+        int w, h, made;
+        Shown shown;
+
+        g_transparentHint = 1;
+        win = windowWithScale("0.5", NULL, 200, 150);
+        g_transparentHint = 0;
+        check(win != NULL, "a transparent window with MGL_RENDER_SCALE=0.5");
+        if (win)
+        {
+            glfwMakeContextCurrent(win);
+            made = layerNotOpaque(win);
+            check(made, "the window's layer made non-opaque");
+            glfwGetFramebufferSize(win, &w, &h);
+            shownMake(&shown, win);
+            up0 = stat(MGL_STAT_FRAMES_UPSCALED);
+            glClearColor(0.25f, 0.5f, 0.75f, 0.5f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glfwSwapBuffers(win);
+            glFinish();
+            up1 = stat(MGL_STAT_FRAMES_UPSCALED);
+            shownPixel(&shown, shown.w / 2, shown.h / 2, p);
+            {
+                char what[256];
+
+                snprintf(what, sizeof what, "a window whose layer is not opaque shows alpha %u for 0.5 (%u frames through MetalFX)",
+                         p[3], up1 - up0);
+                check(made && p[3] >= 126 && p[3] <= 130 && up1 == up0, what);
+            }
+            shownFree(&shown);
+            glfwMakeContextCurrent(main_window);
+            glfwDestroyWindow(win);
+        }
+    }
+
+    // GLFW_SCALE_FRAMEBUFFER off: the window is drawn at its size in points,
+    // and GLFW reports that size (scaled or not); it reported the Retina
+    // backing size, twice what the library draws, before
+    g_scaleHintOff = 1;
+    for (int scaled = 0; scaled < 2; scaled++)
+    {
+        GLFWwindow *win = windowWithScale(scaled ? "0.5" : NULL, NULL, 160, 120);
+        char what[256];
+        int w = 0, h = 0, ww = 0, wh = 0;
+        GLint vp[4] = { 0 };
+        unsigned char a[4] = { 0 };
+        GLuint prog, vao;
+
+        check(win != NULL, "a window with GLFW_SCALE_FRAMEBUFFER off");
+        if (!win)
+            continue;
+        glfwMakeContextCurrent(win);
+        glfwGetFramebufferSize(win, &w, &h);
+        glfwGetWindowSize(win, &ww, &wh);
+        glGetIntegerv(GL_VIEWPORT, vp);
+        prog = programOf(vs, "#version 330 core\nout vec4 o;\n"
+                             "void main() { o = vec4(gl_FragCoord.xy / 255.0, 0.0, 1.0); }\n");
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        glUseProgram(prog);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        pixel(w - 1, h - 1, a);
+        glDeleteVertexArrays(1, &vao);
+        glDeleteProgram(prog);
+        snprintf(what, sizeof what, "Retina off%s: a %dx%d-point window reports %dx%d, its first viewport is %dx%d, "
+                 "and gl_FragCoord ends at %u,%u", scaled ? ", at 0.5" : "", ww, wh, w, h, vp[2], vp[3], a[0], a[1]);
+        check(w == scaledSide(ww, scaled ? 0.5f : 1.0f) && h == scaledSide(wh, scaled ? 0.5f : 1.0f) &&
+              vp[2] == w && vp[3] == h && a[0] >= w - 1 && a[0] <= w && a[1] >= h - 1 && a[1] <= h, what);
+        glfwMakeContextCurrent(main_window);
+        glfwDestroyWindow(win);
+    }
+    g_scaleHintOff = 0;
+
+    // the first window kept its own size
+    glfwMakeContextCurrent(main_window);
+    {
+        int w, h;
+
+        glfwGetFramebufferSize(main_window, &w, &h);
+        check(w == mw && h == mh, "another window's render scale leaves this one's size alone");
+    }
+}
+
 typedef struct {
     GLFWwindow *window;
     GLuint prog;
@@ -654,6 +1224,20 @@ int main(void)
     glfwGetFramebufferSize(window, &w, &h);
     printf("  framebuffer %dx%d, %s\n", w, h, glGetString(GL_VERSION));
     check(!strncmp((const char *)glGetString(GL_VERSION), "4.6", 3), "and gets 4.6");
+
+    // the window's size in pixels, times MGL_RENDER_SCALE when the
+    // environment sets it, and so is the viewport it starts with
+    {
+        float f = scaleFrom(getenv("MGL_RENDER_SCALE"));
+        int pw, ph;
+        GLint vp[4] = { 0 };
+
+        windowPixels(window, &pw, &ph);
+        glGetIntegerv(GL_VIEWPORT, vp);
+        printf("  window %dx%d pixels, render scale %g\n", pw, ph, f);
+        check(w == scaledSide(pw, f) && h == scaledSide(ph, f) && vp[2] == w && vp[3] == h,
+              "the framebuffer is the window's size in pixels times MGL_RENDER_SCALE, and so is the first viewport");
+    }
 
     GLuint prog = program();
     GLuint vao;
@@ -954,6 +1538,8 @@ int main(void)
         glfwMakeContextCurrent(window);
         glfwDestroyWindow(legacy);
     }
+
+    renderScale(window);
 
 #ifdef MGL_OGL_ES
     // an OpenGL ES window

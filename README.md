@@ -264,6 +264,8 @@ Set these when starting a program. Variables starting `MTL_` are Apple's Metal s
 | `MGL_DEBUG_RESOURCES=1` | Prints each shader resource's SPIR-V binding and Metal index. Needs `MGL_LOG_LEVEL=2` or more. |
 | `MGL_DEBUG_COMPUTE=1` | Traces command-buffer and compute-encoder handling. Needs `MGL_LOG_LEVEL=2` or more. |
 | `MGL_DEBUG_CONTEXT=1` | Read by MooGL's GLFW: prints context creation and every function a loader asked for that MooGL lacks. |
+| `MGL_RENDER_SCALE=f` | Draws a GLFW or raylib window's default framebuffer at `f` (0.5 to 1) of its size and upscales each frame into the window. See [Render scale](#render-scale). |
+| `MGL_RENDER_SCALE_FILTER=linear` | Upscales with bilinear filtering instead of MetalFX's spatial scaler. |
 | `MGL_BUILD_TIMES=1` | Prints at exit how long shader compiles, links, translation, Metal compiles and pipelines took. |
 | `MGL_DEBUG_FRAMES=n` | Prints every n seconds one frame's clears, draws and blits with their state. |
 | `MGL_SHADER_CACHE=0` | Turns the shader cache off. |
@@ -271,6 +273,24 @@ Set these when starting a program. Variables starting `MTL_` are Apple's Metal s
 | `MGL_SHADER_CACHE_MAX_MB=n` | The cache folder's size cap (default 256). |
 | `MGL_SHADER_CACHE_VERIFY=1` | Does the work even on a cache hit and reports anything that differs. |
 | `MGL_DEBUG_TEXTURE_FILL=1` | A debugging aid that fills some textures; it corrupts render targets. Do not leave it on. |
+
+## Render scale
+
+For programs limited by fill rate, `MGL_RENDER_SCALE=0.67` (any factor from 0.5 to 1) makes MooGL draw the window's default framebuffer at that fraction of the window's size in pixels. Each frame is upscaled into the window with MetalFX's spatial scaler. The program is told the smaller size (`glfwGetFramebufferSize` and the framebuffer-size callback), so programs that size their own render targets from the window shrink the whole frame. At 0.67 that is 0.44 times the pixels.
+
+`MGL_RENDER_SCALE_FILTER=linear` upscales with bilinear filtering instead. It is cheaper and softer, and it is also used where MetalFX is missing.
+
+Limits:
+- **Supported windowing layers.** Only programs that open their window through MooGL's GLFW (and raylib) can use it. SDL, SFML, GLUT, CGL and the drop-in framework ignore the variable.
+- **Text and UI.** These are drawn small and upscaled with everything else, so they are softer than at full resolution.
+- **Reading the window.** `glReadPixels`, `glBlitFramebuffer` and `glCopyTexImage` from the window see the smaller framebuffer.
+- **Coordinates.** Window coordinates (cursor position, window size, content scale) stay in points. A program that converts the cursor to framebuffer pixels with the content scale rather than the framebuffer-to-window ratio picks the wrong pixel. A program that sizes its UI from the content scale draws it larger.
+- **Cost.** The scaler costs about 0.8 ms of GPU a frame at 2560x1600 on an M1 Pro. A program whose GPU frame at full size is short gains little or loses.
+- **Exactness and transparency.** MetalFX writes alpha 1 and can shift a saturated colour by 1/255. A window that asked for a transparent surface is upscaled with bilinear filtering instead, which keeps its alpha.
+- **Factor format.** Write the factor with a decimal point whatever the locale (`0.67`, never `0,67`). A value that is refused is reported on stderr, and the window is not scaled.
+- **Games that already scale.** A game with its own resolution scaling or upscaler gains nothing from it.
+
+With the variable unset (or 1), nothing changes.
 
 ## Legacy OpenGL
 
@@ -713,14 +733,15 @@ You need Xcode 26 or later, CMake and git. `tools/build_deps.sh` builds its depe
 
 ## Forked dependencies
 
-Two dependencies carry patches this library needs. Both are submodules, tracked on each fork's `main` branch; `tools/build_deps.sh` fetches them.
+Three dependencies carry patches this library needs. All are submodules, tracked on each fork's `main` branch; `tools/build_deps.sh` fetches them.
 
 | Fork | Forked from | Patches | Licence |
 | --- | --- | --- | --- |
 | [awkay/glslang](https://github.com/awkay/glslang) | BryanHaley/glslang, itself a fork of [KhronosGroup/glslang](https://github.com/KhronosGroup/glslang) | A stage made of several compilation units can be linked more than once. The `ARB_shader_draw_parameters` built-ins are declared from GLSL 1.40, as the extension allows. | Several, listed in its `LICENSE.txt`: BSD-3-Clause for the core; the file also carries BSD-2-Clause, MIT and Apache-2.0 texts, extra NVIDIA terms for the preprocessor, and a GPL-3.0-with-Bison-exception text, though it notes Bison was removed long ago. |
 | [awkay/SPIRV-Cross](https://github.com/awkay/SPIRV-Cross) | BryanHaley/SPIRV-Cross, itself a fork of [KhronosGroup/SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) | Each element of a texture array gets its own `spvTexParam` record in the Metal output, through helper functions too. | Apache-2.0 (its `LICENSE`); its source files are marked `Apache-2.0 OR MIT`. |
+| [awkay/glfw](https://github.com/awkay/glfw) | BryanHaley/glfw, itself a fork of [glfw/glfw](https://github.com/glfw/glfw) with a MooGL context in place of NSOpenGL | A MooGL window's framebuffer size is asked of MooGL, so `MGL_RENDER_SCALE` can report a smaller one, and it is right with the Retina-framebuffer hint off (it was reported at twice the size drawn). The two MooGL functions this needs are looked up at run time, so this GLFW still loads beside an older MooGL. | zlib (its `LICENSE.md`) |
 
-The other forked submodules (GLFW, SDL2, SDL3, SFML, freeglut, IDKEngine, VK-GL-CTS and the demo programs) are still upstream MooGL's forks under BryanHaley, unchanged.
+The other forked submodules (SDL2, SDL3, SFML, freeglut, IDKEngine, VK-GL-CTS and the demo programs) are still upstream MooGL's forks under BryanHaley, unchanged.
 
 ## Credits and licence
 

@@ -539,7 +539,105 @@ void MGLset(GLMContext ctx, GLenum param, GLuint value)
     switch (param)
     {
         case MGL_TEST_POISON_TEX_PARAMS: ctx->test_poison_tex_params = value != 0; break;
+        case MGL_TEST_SHOWN_TEXTURE: ctx->test_shown_texture = value; break;
+        case MGL_TEST_UPSCALER_FAILS: ctx->test_upscaler_fails = value; break;
     }
+}
+
+// MGL_RENDER_SCALE: read when a windowing layer turns it on for a context, so
+// nothing about a context changes unless both the variable and the layer ask
+// A number written as digits with at most one decimal point, read the same in
+// every locale: strtod follows LC_NUMERIC, so in a decimal-comma locale it
+// refused "0.67" and took "0,67". Exactly what strtod gives for such a string
+// in the C locale (one correctly rounded division), for up to 15 digits.
+static bool parseDecimal(const char *s, double *out)
+{
+    uint64_t digits = 0;
+    double scale = 1.0;
+    int count = 0;
+    bool point = false;
+
+    for (; *s; s++)
+    {
+        if (*s >= '0' && *s <= '9')
+        {
+            if (++count > 15)
+                return false;
+            digits = digits * 10 + (uint64_t)(*s - '0');
+            if (point)
+                scale *= 10.0;
+        }
+        else if (*s == '.' && !point)
+            point = true;
+        else
+            return false;
+    }
+
+    if (count == 0)
+        return false;
+
+    *out = (double)digits / scale;
+    return true;
+}
+
+float MGLenableRenderScale(GLMContext ctx)
+{
+    const char *v = getenv("MGL_RENDER_SCALE"), *filter = getenv("MGL_RENDER_SCALE_FILTER");
+    double f;
+
+    if (ctx == NULL)
+        ctx = _ctx;
+
+    if (ctx == NULL)
+        return 1.0f;
+
+    ctx->render_scale = 0.0f;
+    ctx->render_scale_linear = false;
+
+    if (v == NULL || *v == 0)
+        return 1.0f;
+
+    if (!parseDecimal(v, &f))
+    {
+        MGL_ERR("MGL: MGL_RENDER_SCALE=\"%s\" ignored: it is not a decimal number such as 0.67 "
+                "(digits and one point; no comma, sign, exponent or spaces), so the window is not scaled\n", v);
+        return 1.0f;
+    }
+
+    if (!(f >= 0.5 && f <= 1.0))
+    {
+        MGL_ERR("MGL: MGL_RENDER_SCALE=%s ignored: it takes a factor from 0.5 to 1, so the window is not scaled\n", v);
+        return 1.0f;
+    }
+
+    if (f >= 1.0)
+        return 1.0f;
+
+    ctx->render_scale = (float)f;
+    ctx->render_scale_linear = filter && !strcmp(filter, "linear");
+    if (filter && *filter && strcmp(filter, "linear") && strcmp(filter, "metalfx"))
+        MGL_ERR("MGL: MGL_RENDER_SCALE_FILTER=\"%s\" ignored: it takes linear or metalfx; upscaling with metalfx\n", filter);
+
+    return ctx->render_scale;
+}
+
+// One side of the default framebuffer for a window side of n pixels
+int mglRenderScaled(GLMContext ctx, int n)
+{
+    if (ctx == NULL || ctx->render_scale <= 0.0f || n <= 0)
+        return n;
+
+    int m = (int)((double)n * ctx->render_scale + 0.5);
+
+    return m < 1 ? 1 : m;
+}
+
+void MGLscaleFramebufferSize(GLMContext ctx, int *width, int *height)
+{
+    if (width)
+        *width = mglRenderScaled(ctx, *width);
+    if (height)
+        *height = mglRenderScaled(ctx, *height);
 }
 
 void MGLget(GLMContext ctx, GLenum param, GLuint *data)
@@ -605,6 +703,8 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
             }
             *data = param == MGL_STAT_GPU_NS ? ctx->stats.gpu_ns : ctx->stats.gpu_union_ns;
             break;
+        case MGL_STAT_FRAMES_UPSCALED: *data = ctx->stats.frames_upscaled; break;
+        case MGL_STAT_UPSCALERS_MADE: *data = ctx->stats.upscalers_made; break;
 
         default:
             // MGLget is an MGL entry point, not GL, so there is no error to set

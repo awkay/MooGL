@@ -77,6 +77,13 @@ extern const BenchScenario bench_gpu_fill_2560_x4;
 extern const BenchScenario bench_gpu_fill_2560_x16;
 extern const BenchScenario bench_gpu_fill_2560_x64;
 extern const BenchScenario bench_present_vsync;
+extern const BenchScenario bench_upscale_fill_s100;
+extern const BenchScenario bench_upscale_fill_s075;
+extern const BenchScenario bench_upscale_fill_s067;
+extern const BenchScenario bench_upscale_fill_s050;
+extern const BenchScenario bench_upscale_present_s100;
+extern const BenchScenario bench_upscale_present_s050;
+extern const BenchScenario bench_upscale_present_lin050;
 
 static const BenchScenario *const kScenarios[] = {
     &bench_draws_texture_switch,
@@ -111,12 +118,19 @@ static const BenchScenario *const kScenarios[] = {
     &bench_gpu_fill_2560_x16,
     &bench_gpu_fill_2560_x64,
     &bench_present_vsync,
+    &bench_upscale_fill_s100,
+    &bench_upscale_fill_s075,
+    &bench_upscale_fill_s067,
+    &bench_upscale_fill_s050,
+    &bench_upscale_present_s100,
+    &bench_upscale_present_s050,
+    &bench_upscale_present_lin050,
     NULL
 };
 
 /* ---------- counters ---------- */
 
-#define NSTATS 29
+#define NSTATS 31
 
 static const struct { GLenum id; const char *name; } kStats[NSTATS] = {
     { MGL_STAT_PIPELINES_BUILT,    "pipelines_built" },
@@ -146,6 +160,8 @@ static const struct { GLenum id; const char *name; } kStats[NSTATS] = {
     { MGL_STAT_TEXTURE_REFILLS, "texture_refills" },
     { MGL_STAT_RESTART_INDICES_SCANNED, "restart_indices_scanned" },
     { MGL_STAT_GS_INDEX_LISTS, "gs_index_lists" },
+    { MGL_STAT_FRAMES_UPSCALED, "frames_upscaled" },
+    { MGL_STAT_UPSCALERS_MADE, "upscalers_made" },
     { MGL_STAT_GPU_NS, "gpu_ns" },
     { MGL_STAT_GPU_UNION_NS, "gpu_union_ns" },
 };

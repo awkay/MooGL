@@ -2213,6 +2213,13 @@ typedef struct GLMContextRec_t {
 
     int swap_interval;
 
+    // MGL_RENDER_SCALE (MGLenableRenderScale): the default framebuffer of the
+    // window is this much of its size in pixels, and frames are upscaled as
+    // they are shown; 0 when off. render_scale_linear: upscale bilinearly, not
+    // with MetalFX.
+    float render_scale;
+    bool render_scale_linear;
+
     // single buffered, as a CGL pixel format without double buffering asks:
     // glFlush and glFinish show what was drawn
     bool present_on_flush;
@@ -2264,6 +2271,13 @@ typedef struct GLMContextRec_t {
     // MGL_TEST_POISON_TEX_PARAMS (MGLset): what a shader reads past the
     // texture parameters it was sent is 0xFF, not whatever Metal left there
     bool        test_poison_tex_params;
+    // MGL_TEST_SHOWN_TEXTURE (MGLset): a texture each frame shown is also
+    // drawn into, as into the window's drawable, which nothing can read
+    GLuint      test_shown_texture;
+    // MGL_TEST_UPSCALER_FAILS (MGLset): 1, MetalFX is taken to be missing;
+    // 2, making a spatial scaler fails; the paths a machine with MetalFX
+    // never takes
+    GLuint      test_upscaler_fails;
     // A buffer's CPU copy can lag its Metal storage until idle_epoch reaches
     // this: the gpu_epoch of the last staged write, or UINT64_MAX once a
     // shader may write a buffer. Draws skip mglSyncCPUReadsForDraw below it.
@@ -2301,6 +2315,8 @@ typedef struct GLMContextRec_t {
         GLuint gs_index_lists;
         GLuint gpu_ns;              // low 32 bits, filled in by MGLget from the renderer
         GLuint gpu_union_ns;
+        GLuint frames_upscaled;
+        GLuint upscalers_made;
     } stats;
 
     void (* error_func)(GLMContext ctx, const char *func, GLenum type);
@@ -2375,10 +2391,18 @@ enum {
     MGL_STAT_GS_INDEX_LISTS,        // index lists a geometry draw built from its indices on the CPU
     MGL_STAT_GPU_NS,                // GPU time of the committed command buffers, summed, in ns (low 32 bits: take differences as GLuint)
     MGL_STAT_GPU_UNION_NS,          // the same as the union of their GPU intervals: time the GPU was busy, overlaps counted once
+    MGL_STAT_FRAMES_UPSCALED,       // frames shown through MetalFX's spatial scaler (MGL_RENDER_SCALE)
+    MGL_STAT_UPSCALERS_MADE,        // MetalFX spatial scalers made, or tried and failed: one per change of size or format (MGL_RENDER_SCALE)
 
     // test-only switches, for MGLset
-    MGL_TEST_POISON_TEX_PARAMS      // nonzero: the texture parameters a stage is sent are followed by 0xFF bytes
+    MGL_TEST_POISON_TEX_PARAMS,     // nonzero: the texture parameters a stage is sent are followed by 0xFF bytes
+    MGL_TEST_SHOWN_TEXTURE,         // a GL texture name, or 0: each frame the window shows is also drawn into it, as into the drawable
+    MGL_TEST_UPSCALER_FAILS         // 1: MGL_RENDER_SCALE finds MetalFX missing; 2: making its scaler fails; 0: neither
 };
+
+// One side of the default framebuffer of ctx's window for a window side of n
+// pixels: n, or less under MGL_RENDER_SCALE (MGLenableRenderScale)
+int mglRenderScaled(GLMContext ctx, int n);
 
 #define MGL_CONTEXT_ES_PROFILE_BIT 0x00000004
 

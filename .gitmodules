@@ -31,8 +31,8 @@
 	branch = main
 [submodule "submodules/glfw"]
 	path = submodules/glfw
-	url = https://github.com/BryanHaley/glfw.git
-	branch = mgl
+	url = https://github.com/awkay/glfw.git
+	branch = main
 [submodule "submodules/SDL2"]
 	path = submodules/SDL2
 	url = https://github.com/BryanHaley/SDL.git

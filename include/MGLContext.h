@@ -54,9 +54,13 @@ enum {
     MGL_STAT_GS_INDEX_LISTS,        // index lists a geometry draw built from its indices on the CPU
     MGL_STAT_GPU_NS,                // GPU time of the committed command buffers, summed, in ns (low 32 bits: take differences as GLuint)
     MGL_STAT_GPU_UNION_NS,          // the same as the union of their GPU intervals: time the GPU was busy, overlaps counted once
+    MGL_STAT_FRAMES_UPSCALED,       // frames shown through MetalFX's spatial scaler (MGL_RENDER_SCALE)
+    MGL_STAT_UPSCALERS_MADE,        // MetalFX spatial scalers made, or tried and failed: one per change of size or format (MGL_RENDER_SCALE)
 
     // test-only switches, for MGLset
-    MGL_TEST_POISON_TEX_PARAMS      // nonzero: the texture parameters a stage is sent are followed by 0xFF bytes
+    MGL_TEST_POISON_TEX_PARAMS,     // nonzero: the texture parameters a stage is sent are followed by 0xFF bytes
+    MGL_TEST_SHOWN_TEXTURE,         // a GL texture name, or 0: each frame the window shows is also drawn into it, as into the drawable
+    MGL_TEST_UPSCALER_FAILS         // 1: MGL_RENDER_SCALE finds MetalFX missing; 2: making its scaler fails; 0: neither
 };
 
 #ifdef __cplusplus
@@ -113,6 +117,26 @@ void MGLsetContextView(GLMContext ctx, void *view);
 // GL_CONTEXT_FLAGS for the context, such as GL_CONTEXT_FLAG_NO_ERROR_BIT,
 // which stops it recording errors. NULL ctx means the current one.
 void MGLsetContextFlags(GLMContext ctx, GLuint flags);
+
+// Driver-level render scale, for programs limited by fill rate. With
+// MGL_RENDER_SCALE=<f> in the environment (0.5 <= f < 1), the default
+// framebuffer of the context's window is f times the window's size in
+// pixels, and each frame shown is upscaled into the window with MetalFX's
+// spatial scaler (bilinear filtering where MetalFX is missing, or with
+// MGL_RENDER_SCALE_FILTER=linear). Only a windowing layer that reports the
+// framebuffer's size to the application through MGLscaleFramebufferSize may
+// turn it on, for each context, with MGLenableRenderScale before the context
+// is bound to its view; every other context keeps the window's size. Returns
+// the factor in effect: 1 when the variable is unset, 1 or out of range.
+// The factor is written with a decimal point whatever the locale (0.67, never
+// 0,67); anything else is refused, with a message on stderr. NULL ctx means
+// the current context.
+float MGLenableRenderScale(GLMContext ctx);
+
+// The size of the default framebuffer of ctx's window when the window is
+// *width x *height pixels: smaller only for a context MGLenableRenderScale
+// turned the scale on for. NULL ctx leaves the size as it is.
+void MGLscaleFramebufferSize(GLMContext ctx, int *width, int *height);
 
 // MGLget can take NULL for the ctx, in this case it will use the current ctx
 void MGLget(GLMContext ctx, GLenum param, GLuint *data);

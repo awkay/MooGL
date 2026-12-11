@@ -27,6 +27,9 @@
 #import <simd/simd.h>
 #import <MetalKit/MetalKit.h>
 #import <QuartzCore/CATransaction.h>
+// MetalFX is not linked: it is loaded only for MGL_RENDER_SCALE (spatialScalerClass)
+#import <MetalFX/MetalFX.h>
+#include <dlfcn.h>
 
 #include <mach/mach_vm.h>
 #include <mach/mach_init.h>
@@ -588,6 +591,12 @@ static bool bufferShadowable(Program *p)
     // Metal samplers by the GL parameters they were made from
     NSMutableDictionary<NSData *, id<MTLSamplerState>> *_samplerCache;
     bool          _blitFlipY;
+    // MGL_RENDER_SCALE: the spatial scaler for the window's current sizes, and
+    // the texture it upscales each frame shown into
+    id<MTLFXSpatialScaler> _upscaler;
+    id<MTLTexture> _upscaled;
+    NSUInteger _upscaleFailed[6];         // the sizes and formats a scaler could not be made for; all 0 when none
+    bool _upscaleFailLogged;
 
     // Metal allows one encoder at a time on a command buffer, so this and
     // _currentRenderEncoder are never both live. Keeping it open lets a run of
@@ -8361,7 +8370,7 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
 
     // in pixels: the layer's frame is in points, half the size on Retina
     assert(_layer);
-    size = _layer.drawableSize;
+    size = [self defaultFramebufferSize];
 
     tex_desc = [[MTLTextureDescriptor alloc] init];
     tex_desc.width = size.width;
@@ -8423,7 +8432,7 @@ static id<MTLFunction> stageFunction(id<MTLLibrary> library, const char *entry)
     if (_drawBuffers[index].drawbuffer == nil)
         return true;
 
-    size = _layer.drawableSize;
+    size = [self defaultFramebufferSize];
 
     if ((GLuint)size.width != _drawBuffers[index].width)
         return false;
@@ -17757,7 +17766,7 @@ static void addSpare(NSMutableArray<id<MTLTexture>> *pool, id<MTLTexture> t)
 - (void) turnBackToFront: (id<MTLTexture>) back queued: (bool) queued
 {
     // the window's size; with no window, the size it has had
-    CGSize size = _layer && ![self isHeadless] ? _layer.drawableSize : CGSizeMake(back.width, back.height);
+    CGSize size = _layer && ![self isHeadless] ? [self defaultFramebufferSize] : CGSizeMake(back.width, back.height);
     NSUInteger w = (NSUInteger)size.width, h = (NSUInteger)size.height;
     id<MTLTexture> next = nil;
 
@@ -17777,6 +17786,183 @@ static void addSpare(NSMutableArray<id<MTLTexture>> *pool, id<MTLTexture> t)
     _drawBuffers[_BACK].height = (GLuint)next.height;
     _lastDefaultTarget = next;
     _backOwes = true;
+}
+
+// MetalFX's spatial scaler descriptor class, or nil where MetalFX is missing
+// or the GPU lacks it. The library does not link MetalFX: it is loaded the
+// first time a frame is upscaled, so nothing changes without MGL_RENDER_SCALE.
+static Class spatialScalerClass(id<MTLDevice> device)
+{
+    static Class cls;
+    static dispatch_once_t once;
+
+    dispatch_once(&once, ^{
+        if (dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LAZY | RTLD_LOCAL))
+            cls = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
+    });
+
+    return cls && [cls supportsDevice: device] ? cls : nil;
+}
+
+// What the values in a default framebuffer of this format are, for the
+// scaler: an sRGB format reads as linear, a float one may pass 1, and the
+// usual 8-bit and 10-bit window formats hold what goes to the display as is
+// (the layer is not colour matched), which is perceptual
+static MTLFXSpatialScalerColorProcessingMode scalerModeFor(MTLPixelFormat f)
+{
+    switch (f)
+    {
+        case MTLPixelFormatRGBA8Unorm_sRGB:
+        case MTLPixelFormatBGRA8Unorm_sRGB:
+        case MTLPixelFormatBGRA10_XR_sRGB:
+        case MTLPixelFormatBGR10_XR_sRGB:
+            return MTLFXSpatialScalerColorProcessingModeLinear;
+
+        case MTLPixelFormatRGBA16Float:
+        case MTLPixelFormatRGBA32Float:
+        case MTLPixelFormatRG11B10Float:
+        case MTLPixelFormatRGB9E5Float:
+            return MTLFXSpatialScalerColorProcessingModeHDR;
+
+        default:
+            return MTLFXSpatialScalerColorProcessingModePerceptual;
+    }
+}
+
+// MGL_RENDER_SCALE: the frame upscaled with MetalFX into a texture of dst's
+// size and format, encoded on the live command buffer; nil when MetalFX
+// cannot do it, and the caller filters bilinearly instead. The scaler is
+// made for one pair of sizes, so a resize makes another (under a millisecond
+// once the process has made one; the first takes longer, as MetalFX builds
+// its pipelines). A scaler that could not be made is not tried again until
+// the sizes or formats change: the frames in between are filtered
+// bilinearly. Only the GL thread uses it.
+- (id<MTLTexture>) upscale: (id<MTLTexture>) frame to: (id<MTLTexture>) dst
+{
+    id<MTLFXSpatialScaler> s = _upscaler;
+
+    if (s == nil || s.inputWidth != frame.width || s.inputHeight != frame.height ||
+        s.outputWidth != dst.width || s.outputHeight != dst.height ||
+        s.colorTextureFormat != frame.pixelFormat || s.outputTextureFormat != dst.pixelFormat)
+    {
+        NSUInteger key[6] = { frame.width, frame.height, dst.width, dst.height, frame.pixelFormat, dst.pixelFormat };
+        Class cls = ctx->test_upscaler_fails == 1 ? nil : spatialScalerClass(_device);
+        const char *why = NULL;
+
+        if (!memcmp(key, _upscaleFailed, sizeof key))
+            return nil;
+
+        _upscaler = nil;
+        _upscaled = nil;
+        ctx->stats.upscalers_made++;
+
+        if (cls == nil)
+            why = "MetalFX's spatial scaler is not available on this system";
+        else
+        {
+            MTLFXSpatialScalerDescriptor *d = [cls new];
+
+            d.colorTextureFormat = frame.pixelFormat;
+            d.outputTextureFormat = dst.pixelFormat;
+            d.inputWidth = frame.width;
+            d.inputHeight = frame.height;
+            d.outputWidth = dst.width;
+            d.outputHeight = dst.height;
+            d.colorProcessingMode = scalerModeFor(frame.pixelFormat);
+            s = ctx->test_upscaler_fails == 2 ? nil : [d newSpatialScalerWithDevice: _device];
+
+            if (s == nil)
+                why = "MetalFX could not make a spatial scaler";
+            else
+            {
+                // the present copy reads it; MetalFX asks for a private texture
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat: dst.pixelFormat
+                                                                                              width: dst.width
+                                                                                             height: dst.height
+                                                                                          mipmapped: NO];
+                td.usage = s.outputTextureUsage | MTLTextureUsageShaderRead;
+                td.storageMode = MTLStorageModePrivate;
+                _upscaled = [_device newTextureWithDescriptor: td];
+                if (_upscaled == nil)
+                    why = "the texture to upscale into could not be made";
+            }
+        }
+
+        if (why)
+        {
+            memcpy(_upscaleFailed, key, sizeof key);
+            if (!_upscaleFailLogged)
+                MGL_ERR("MGL: MGL_RENDER_SCALE: %s for %lux%lu to %lux%lu; frames are upscaled with bilinear filtering "
+                        "instead (said once)\n", why, (unsigned long)key[0], (unsigned long)key[1],
+                        (unsigned long)key[2], (unsigned long)key[3]);
+            _upscaleFailLogged = true;
+            _upscaled = nil;
+            return nil;
+        }
+
+        memset(_upscaleFailed, 0, sizeof _upscaleFailed);
+        _upscaler = s;
+    }
+
+    // the window's colour buffers are render targets the present reads, which
+    // is all the scaler asks of its input (ShaderRead on this machine)
+    if ((frame.usage & s.colorTextureUsage) != s.colorTextureUsage)
+        return nil;
+
+    s.colorTexture = frame;
+    s.inputContentWidth = frame.width;
+    s.inputContentHeight = frame.height;
+    s.outputTexture = _upscaled;
+    [s encodeToCommandBuffer: [self idleCommandBuffer]];
+    ctx->stats.frames_upscaled++;
+    // the command buffer holds what it encoded; the scaler need not keep the frame
+    s.colorTexture = nil;
+
+    return _upscaled;
+}
+
+// Draws the frame shown, the default framebuffer's image held bottom row
+// first, into dst, the drawable or a staging texture for the present queue,
+// top row first and at the window's size. Under MGL_RENDER_SCALE the frame is
+// smaller than dst and is upscaled first (upscale:to:), or drawn with
+// bilinear filtering; otherwise this is the plain flipped copy.
+- (void) showFrame: (id<MTLTexture>) frame in: (id<MTLTexture>) dst
+{
+    id<MTLTexture> src = frame;
+    bool linear = false;
+
+    if (ctx->render_scale > 0.0f && (frame.width != dst.width || frame.height != dst.height))
+    {
+        // MetalFX writes alpha 1 (and can move a saturated colour by 1/255):
+        // where the layer is not opaque, alpha shows the desktop through, so
+        // bilinear filtering, which keeps alpha, upscales instead
+        bool keepAlpha = _layer == nil || !_layer.opaque;
+        id<MTLTexture> up = ctx->render_scale_linear || keepAlpha ? nil : [self upscale: frame to: dst];
+
+        src = up ?: frame;
+        linear = up == nil;
+    }
+
+    float rect[4] = { 0.0f, 0.0f, (float)src.width, (float)src.height };
+
+    _blitFlipY = true;
+    [self shaderBlitFrom: src rect: rect to: dst origin: MTLOriginMake(0, 0, 0)
+                    size: MTLSizeMake(dst.width, dst.height, 1) linear: linear];
+
+    // MGL_TEST_SHOWN_TEXTURE: the same draw into a texture a test can read
+    if (ctx->test_shown_texture)
+    {
+        Texture *tex = findTexture(ctx, ctx->test_shown_texture);
+
+        if (tex && [self bindMTLTexture: tex] && tex->mtl_data)
+        {
+            id<MTLTexture> t = (__bridge id<MTLTexture>)tex->mtl_data;
+
+            [self shaderBlitFrom: src rect: rect to: t origin: MTLOriginMake(0, 0, 0)
+                            size: MTLSizeMake(t.width, t.height, 1) linear: linear];
+        }
+    }
+    _blitFlipY = false;
 }
 
 // A window hands its drawables back only once the screen has shown them, so
@@ -17809,8 +17995,9 @@ static void addSpare(NSMutableArray<id<MTLTexture>> *pool, id<MTLTexture> t)
         return true;
     }
 
-    // anything else -- the frame shown again, FRONT's, or one from before a
-    // resize -- is copied, scaled, into a staging texture for the queue
+    // anything else -- the frame shown again, FRONT's, one from before a
+    // resize, or any frame under MGL_RENDER_SCALE -- is copied, scaled, into a
+    // staging texture for the queue
     id<MTLTexture> staging = nil;
 
     os_unfair_lock_lock(&_presentLock);
@@ -17839,11 +18026,7 @@ static void addSpare(NSMutableArray<id<MTLTexture>> *pool, id<MTLTexture> t)
     }
 
     // the frame is held bottom row first; the window wants it top first
-    _blitFlipY = true;
-    [self shaderBlitFrom: frame origin: MTLOriginMake(0, 0, 0)
-                    size: MTLSizeMake(frame.width, frame.height, 1)
-                      to: staging origin: MTLOriginMake(0, 0, 0) size: MTLSizeMake(w, h, 1)];
-    _blitFlipY = false;
+    [self showFrame: frame in: staging];
     [self endRenderEncoding];
     [self handFrameToPresent: staging flip: false];
     if (turn)
@@ -18116,14 +18299,7 @@ static const char *presentMSL =
             // the frame is held bottom row first; the window wants it top first,
             // and in pixels where the frame is in points
             if (frame != nil)
-            {
-                _blitFlipY = true;
-                [self shaderBlitFrom: frame origin: MTLOriginMake(0, 0, 0)
-                                size: MTLSizeMake(frame.width, frame.height, 1)
-                                  to: _drawable.texture origin: MTLOriginMake(0, 0, 0)
-                                size: MTLSizeMake(_drawable.texture.width, _drawable.texture.height, 1)];
-                _blitFlipY = false;
-            }
+                [self showFrame: frame in: _drawable.texture];
 
             // Present the drawable with proper error handling
             [_currentCommandBuffer presentDrawable: _drawable];
@@ -21586,6 +21762,20 @@ static CGFloat viewScale(NSView *view)
     [self syncLayerSize];
 }
 
+// The default framebuffer's size in pixels: the drawable's, or less under
+// MGL_RENDER_SCALE, where the frame is upscaled into the drawable as it is
+// shown (showFrame:in:). The windowing layer reports the same size to the
+// application (MGLscaleFramebufferSize).
+static CGSize framebufferSizeFor(GLMContext c, CGSize drawable)
+{
+    return CGSizeMake(mglRenderScaled(c, (int)drawable.width), mglRenderScaled(c, (int)drawable.height));
+}
+
+- (CGSize) defaultFramebufferSize
+{
+    return framebufferSizeFor(ctx, _layer.drawableSize);
+}
+
 // setting drawableSize by hand stops CAMetalLayer tracking the view, so do it here
 - (void) syncLayerSize
 {
@@ -21887,13 +22077,15 @@ static CGFloat viewScale(NSView *view)
                                      bounds.size.height * scaleFactor);
 
     // GL sizes the viewport and scissor box to the window when a context is
-    // first attached to one, in pixels
+    // first attached to one, in pixels: the default framebuffer's size
+    CGSize fb = framebufferSizeFor(glm_ctx, _layer.drawableSize);
+
     for (int i = 0; i < MAX_VIEWPORTS; i++)
     {
-        glm_ctx->state.scissor[i].width = _layer.drawableSize.width;
-        glm_ctx->state.scissor[i].height = _layer.drawableSize.height;
-        glm_ctx->state.viewport[i].w = _layer.drawableSize.width;
-        glm_ctx->state.viewport[i].h = _layer.drawableSize.height;
+        glm_ctx->state.scissor[i].width = fb.width;
+        glm_ctx->state.scissor[i].height = fb.height;
+        glm_ctx->state.viewport[i].w = fb.width;
+        glm_ctx->state.viewport[i].h = fb.height;
     }
 
     // host the layer rather than adding a sublayer, so it tracks the view

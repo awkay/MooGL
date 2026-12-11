@@ -11,6 +11,7 @@
 #include "MGLContext.h"
 
 #include <dlfcn.h>
+#include <locale.h>
 #include <mach-o/dyld.h>
 #include <spawn.h>
 #include <stdlib.h>
@@ -4282,4 +4283,142 @@ GPU_TEST(framebuffer, a_swap_makes_backs_frame_the_front_buffer)
     glReadBuffer(GL_BACK);
     glDrawBuffer(GL_BACK);
     glClearColor(0, 0, 0, 0);
+}
+
+/* ---------- MGL_RENDER_SCALE ---------- */
+
+extern void *CppCreateMGLRendererHeadlessSize(void *glm_ctx, int width, int height);
+
+static GLMContext scaleContext(const char *scale, int asks, int w, int h, float *factor)
+{
+    GLMContext c = createGLMContext(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV,
+                                    GL_DEPTH_COMPONENT, GL_FLOAT, GL_STENCIL_INDEX8, GL_UNSIGNED_BYTE);
+
+    if (scale)
+        setenv("MGL_RENDER_SCALE", scale, 1);
+    else
+        unsetenv("MGL_RENDER_SCALE");
+    *factor = asks ? MGLenableRenderScale(c) : 1.0f;
+    unsetenv("MGL_RENDER_SCALE");
+
+    MGLsetCurrentContext(c);
+    CppCreateMGLRendererHeadlessSize(c, w, h);
+    return c;
+}
+
+// MGL_RENDER_SCALE: a context whose windowing layer turns the scale on
+// (MGLenableRenderScale) has a default framebuffer that much of its view's
+// size, and everything GL shows of that framebuffer agrees: the viewport and
+// scissor box it starts with (GL 4.6 13.6.1, 14.9.2: the window's size when
+// first made current), gl_FragCoord, glReadPixels, and the front buffer after
+// a swap. A context that does not ask keeps the view's size with the variable
+// set; one that asks with it unset, 1 or out of range keeps it too. Without
+// the renderer's part, the first viewport and the framebuffer were the view's
+// size while the windowing layer reported half of it.
+GPU_TEST(framebuffer, render_scale_sizes_the_default_framebuffer_of_a_context_that_asks)
+{
+    static const char *vs =
+        "#version 330 core\n"
+        "void main() {\n"
+        "    vec2 p = vec2((gl_VertexID & 1) * 4.0 - 1.0, (gl_VertexID & 2) * 2.0 - 1.0);\n"
+        "    gl_Position = vec4(p, 0.0, 1.0);\n"
+        "}\n";
+    static const char *fs =
+        "#version 330 core\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(gl_FragCoord.xy / 255.0, 0.0, 1.0); }\n";
+    GLMContext mine = MGLgetCurrentContext();
+    const char *outer = getenv("MGL_RENDER_SCALE");
+    char *saved = outer ? strdup(outer) : NULL;
+    float f = 0.0f;
+    GLint vp[4] = { 0 }, sc[4] = { 0 };
+    int w = 200, h = 100;
+
+    // asks, with 0.5: 100x50
+    GLMContext a = scaleContext("0.5", 1, 200, 100, &f);
+    CHECK_MSG(f == 0.5f, "factor %g", f);
+    MGLscaleFramebufferSize(a, &w, &h);
+    CHECK_MSG(w == 100 && h == 50, "a 200x100 view reports %dx%d", w, h);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    glGetIntegerv(GL_SCISSOR_BOX, sc);
+    CHECK_MSG(vp[2] == 100 && vp[3] == 50 && sc[2] == 100 && sc[3] == 50,
+              "viewport %dx%d, scissor box %dx%d", vp[2], vp[3], sc[2], sc[3]);
+    {
+        char log[1024];
+        GLuint prog = mgl_build_program(vs, fs, log, sizeof log), vao;
+        GLubyte top[4] = { 0 }, low[4] = { 0 }, front[4] = { 0 };
+
+        CHECK_MSG(prog != 0, "did not build: %s", log);
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        glUseProgram(prog);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        // gl_FragCoord of the far corner is (99.5, 49.5): the draw covered 100x50
+        glReadPixels(99, 49, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, top);
+        glReadPixels(10, 5, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, low);
+        CHECK_MSG(top[0] >= 99 && top[0] <= 100 && top[1] >= 49 && top[1] <= 50 && low[0] >= 10 && low[0] <= 11,
+                  "read %u,%u at the far corner and %u at (10,5)", top[0], top[1], low[0]);
+        MGLswapBuffers(a);
+        glReadBuffer(GL_FRONT);
+        glReadPixels(99, 49, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, front);
+        glReadBuffer(GL_BACK);
+        CHECK_MSG(front[0] == top[0] && front[1] == top[1], "the front buffer read %u,%u after the swap", front[0], front[1]);
+        CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+        glDeleteVertexArrays(1, &vao);
+        glDeleteProgram(prog);
+    }
+    destroyGLMContext(a);
+
+    // does not ask, with the variable set
+    GLMContext b = scaleContext("0.5", 0, 200, 100, &f);
+    w = 200, h = 100;
+    MGLscaleFramebufferSize(b, &w, &h);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    CHECK_MSG(w == 200 && h == 100 && vp[2] == 200 && vp[3] == 100,
+              "a context that did not ask reports %dx%d, viewport %dx%d", w, h, vp[2], vp[3]);
+    destroyGLMContext(b);
+
+    // asks with it unset, 1, or out of range
+    const char *values[] = { NULL, "1", "1.0", "0.3", "2", "abc", "0.5x", "", "0,5", " 0.5", "0.5 ", "5e-1",
+                             "0x0.8p0", "+0.5", ".", "nan", "inf", "0.5.5" };
+
+    for (size_t i = 0; i < sizeof values / sizeof values[0]; i++)
+    {
+        GLMContext c = scaleContext(values[i], 1, 200, 100, &f);
+
+        w = 200, h = 100;
+        MGLscaleFramebufferSize(c, &w, &h);
+        glGetIntegerv(GL_VIEWPORT, vp);
+        CHECK_MSG(f == 1.0f && w == 200 && h == 100 && vp[2] == 200 && vp[3] == 100,
+                  "MGL_RENDER_SCALE=%s: factor %g, reports %dx%d, viewport %dx%d",
+                  values[i] ? values[i] : "(unset)", f, w, h, vp[2], vp[3]);
+        destroyGLMContext(c);
+    }
+
+    // in a decimal-comma locale the factor is still written with a point:
+    // strtod followed LC_NUMERIC, and refused 0.5 there while taking 0,5
+    {
+        const char *loc = setlocale(LC_NUMERIC, NULL);
+        char *was = loc ? strdup(loc) : NULL;
+
+        if (setlocale(LC_NUMERIC, "de_DE.UTF-8") || setlocale(LC_NUMERIC, "de_DE"))
+        {
+            GLMContext c = scaleContext("0.5", 1, 200, 100, &f);
+
+            CHECK_MSG(f == 0.5f, "under de_DE, MGL_RENDER_SCALE=0.5 gives factor %g", f);
+            destroyGLMContext(c);
+            c = scaleContext("0,5", 1, 200, 100, &f);
+            CHECK_MSG(f == 1.0f, "under de_DE, MGL_RENDER_SCALE=0,5 gives factor %g", f);
+            destroyGLMContext(c);
+        }
+        else
+            CHECK_MSG(0, "no de_DE locale to test with");
+        setlocale(LC_NUMERIC, was ? was : "C");
+        free(was);
+    }
+
+    MGLsetCurrentContext(mine);
+    if (saved)
+        setenv("MGL_RENDER_SCALE", saved, 1);
+    free(saved);
 }

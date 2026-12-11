@@ -864,3 +864,167 @@ const BenchScenario bench_present_vsync = {
     "640x400 window, swap interval 1, 300 full-window draws of a slow fragment shader (only with --filter)",
     pv_setup, pv_frame, pv_verify, pv_teardown, NULL, pv_present
 };
+
+/* =====================================================================
+ * upscale_*: MGL_RENDER_SCALE in a 1280x800-point window (2560x1600 pixels
+ * on a Retina display) at swap interval 0 (vsync off). gpu_ms is the GPU
+ * time of the whole timed loop per frame (mgl_bench's windowed runs): the
+ * scaler, on the frame's command buffer, and the present queue's copies into
+ * the drawable. Open windows, so they run only when --filter names them.
+ *   upscale_fill_sNNN: one full-window draw of a slow fragment shader
+ *     (MGL_BENCH_UPSCALE_ITERS, default 224) at render scale 1.00, 0.75,
+ *     0.67 and 0.50: what a fill-bound program gains. Each frame ends in
+ *     glFinish, so frame_ms is the GPU-bound frame too; at 0.5 a frame is
+ *     still over 4 ms of GPU, where GPU time repeats well.
+ *   upscale_present_*: a clear only, so the frame is little more than the
+ *     present: the scaler's cost against the plain present, with MetalFX
+ *     (s050) and bilinear (lin050). No glFinish: frames queue back to back
+ *     and keep the GPU busy, since a GPU only partly busy times unsteadily.
+ * ===================================================================== */
+
+#define UP_W 1280
+#define UP_H 800
+
+typedef struct {
+    const char *scale, *filter;
+    int draws;
+} UpParam;
+
+typedef struct {
+    GLFWwindow *win;
+    GLuint prog, vao;
+    GLint iters;
+    int n, w, h, draws;
+} UpState;
+
+static void up_frame(void *vst, int frame)
+{
+    UpState *st = vst;
+
+    (void)frame;
+    glViewport(0, 0, st->w, st->h);
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (st->draws)
+    {
+        glUseProgram(st->prog);
+        glBindVertexArray(st->vao);
+        glUniform1i(st->iters, st->n);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+}
+
+static void up_present(void *vst)
+{
+    glfwSwapBuffers(((UpState *)vst)->win);
+    if (((UpState *)vst)->draws)
+        glFinish();
+    glfwPollEvents();
+}
+
+static void *up_setup(const void *param)
+{
+    const UpParam *p = param;
+    UpState *st = calloc(1, sizeof *st);
+    const char *it = getenv("MGL_BENCH_UPSCALE_ITERS");
+    const char *was = getenv("MGL_RENDER_SCALE"), *wasf = getenv("MGL_RENDER_SCALE_FILTER");
+    char *saved = was ? strdup(was) : NULL, *savedf = wasf ? strdup(wasf) : NULL;
+
+    st->n = it ? atoi(it) : 224;
+    st->draws = p->draws;
+
+    if (!glfwInit())
+    {
+        bench_fail("glfwInit failed");
+        free(st);
+        return NULL;
+    }
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
+    // the library reads these as the window's context is made
+    setenv("MGL_RENDER_SCALE", p->scale, 1);
+    if (p->filter)
+        setenv("MGL_RENDER_SCALE_FILTER", p->filter, 1);
+    else
+        unsetenv("MGL_RENDER_SCALE_FILTER");
+    st->win = glfwCreateWindow(UP_W, UP_H, "mgl_bench upscale", NULL, NULL);
+    if (saved) setenv("MGL_RENDER_SCALE", saved, 1); else unsetenv("MGL_RENDER_SCALE");
+    if (savedf) setenv("MGL_RENDER_SCALE_FILTER", savedf, 1); else unsetenv("MGL_RENDER_SCALE_FILTER");
+    free(saved);
+    free(savedf);
+    if (!st->win)
+    {
+        bench_fail("no window");
+        glfwTerminate();
+        free(st);
+        return NULL;
+    }
+    glfwMakeContextCurrent(st->win);
+    glfwSwapInterval(0);
+    glfwGetFramebufferSize(st->win, &st->w, &st->h);
+
+    st->prog = bench_program(pv_vs, pv_fs, "upscale");
+    if (!st->prog)
+    {
+        glfwDestroyWindow(st->win);
+        glfwTerminate();
+        free(st);
+        return NULL;
+    }
+    st->iters = glGetUniformLocation(st->prog, "iters");
+    glUseProgram(st->prog);
+    glUniform4f(glGetUniformLocation(st->prog, "tint"), 0, 1, 0, 1);
+    glGenVertexArrays(1, &st->vao);
+    {
+        int ww, wh;
+        float xs, ys;
+
+        glfwGetWindowSize(st->win, &ww, &wh);
+        glfwGetWindowContentScale(st->win, &xs, &ys);
+        fprintf(stderr, "upscale: window %dx%d pixels, framebuffer %dx%d, scale %s%s, %d iterations\n",
+                (int)(ww * xs), (int)(wh * ys), st->w, st->h, p->scale, p->filter ? " (linear)" : "", st->n);
+    }
+    return st;
+}
+
+static int up_verify(void *vst, char *msg, size_t n)
+{
+    UpState *st = vst;
+    unsigned char got[4] = { 0 };
+    const unsigned char green[4] = { 0, 255, 0, 255 }, red[4] = { 255, 0, 0, 255 };
+
+    glReadPixels(st->w / 2, st->h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    if (!bench_near(got, st->draws ? green : red, 2))
+    {
+        snprintf(msg, n, "window centre is %d,%d,%d,%d", got[0], got[1], got[2], got[3]);
+        return 0;
+    }
+    return 1;
+}
+
+static const UpParam up_fill_100 = { "1", NULL, 1 }, up_fill_075 = { "0.75", NULL, 1 },
+                     up_fill_067 = { "0.67", NULL, 1 }, up_fill_050 = { "0.5", NULL, 1 },
+                     up_present_100 = { "1", NULL, 0 }, up_present_050 = { "0.5", NULL, 0 },
+                     up_present_lin050 = { "0.5", "linear", 0 };
+
+#define UP_SCENARIO(id, param, text) \
+    const BenchScenario bench_##id = { #id, text, up_setup, up_frame, up_verify, pv_teardown_up, &param, up_present };
+
+static void pv_teardown_up(void *vst)
+{
+    UpState *st = vst;
+
+    glfwDestroyWindow(st->win);
+    glfwTerminate();
+    free(st);
+}
+
+UP_SCENARIO(upscale_fill_s100, up_fill_100, "2560x1600 window, render scale 1: one full-window slow-shader draw, swap, finish (only with --filter)")
+UP_SCENARIO(upscale_fill_s075, up_fill_075, "the same at MGL_RENDER_SCALE=0.75 (only with --filter)")
+UP_SCENARIO(upscale_fill_s067, up_fill_067, "the same at MGL_RENDER_SCALE=0.67 (only with --filter)")
+UP_SCENARIO(upscale_fill_s050, up_fill_050, "the same at MGL_RENDER_SCALE=0.5 (only with --filter)")
+UP_SCENARIO(upscale_present_s100, up_present_100, "2560x1600 window, a clear and a swap, frames back to back: the plain present (only with --filter)")
+UP_SCENARIO(upscale_present_s050, up_present_050, "the same at MGL_RENDER_SCALE=0.5: MetalFX's scaler (only with --filter)")
+UP_SCENARIO(upscale_present_lin050, up_present_lin050, "the same at 0.5 with MGL_RENDER_SCALE_FILTER=linear (only with --filter)")
