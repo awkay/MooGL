@@ -1592,3 +1592,447 @@ const BenchScenario bench_invalidate_depth_then_switch = {
     "10x (2560x1600 RGBA8+D24S8: clear, 3 depth-tested full-screen layers, invalidate depth-stencil, a post pass elsewhere)",
     ids_setup, ids_frame, ids_verify, pc_teardown, NULL
 };
+
+
+/* =====================================================================
+ * gbuffer_reentry: a deferred renderer's G-buffer (2560x1600, 4 colour
+ * targets RGBA8, RGBA16F, RGBA8, RG16F plus a DEPTH24_STENCIL8 texture),
+ * 300 depth-tested draws covering it once, interrupted by small passes on
+ * other framebuffers that neither read nor write anything of it: a 512x512
+ * atlas update (11 scissored clears and a 32x32 draw) and a 1024x1024
+ * blended draw, then later a 128x72 draw. The game's FBO 77 is entered three
+ * times a frame this way (77, 114-116, 77, 117, 77). Each re-entry stores
+ * every attachment of the G-buffer and loads it again.
+ *
+ * Three orders of the same work, so the difference in gpu_ms is what
+ * keeping the G-buffer's pass open could save at most:
+ * - gbuffer_reentry:         G 0-99, side 1+2, G 100-199, side 3, G 200-299
+ * - gbuffer_reentry_once:    side 3 first; G 0-149, side 1+2, G 150-299
+ *                            (the game: its second interruption reads the
+ *                            G-buffer's depth, so only the first can go)
+ * - gbuffer_reentry_hoisted: side 1+2+3 first, then the G-buffer in one pass
+ * The same three orders with 60 draws (one commit each, _60) and after
+ * unrelated full-screen work (_warm), and gbuffer_commits_{2,3,6}: the _60
+ * frame split into more command buffers. docs/ai/design/
+ * g3-keep-the-gbuffer-pass-open.md has the results.
+ * ===================================================================== */
+
+#define GBR_W 2560
+#define GBR_H 1600
+#define GBR_COLS 20
+#define GBR_ROWS 15
+#define GBR_SIDE_CLEARS 11
+
+typedef struct {
+    GLuint fbo, color[4], depth;
+    BenchTarget atlas, art, small, warm;
+    BenchGrid g, quad;
+    GLuint gprog, sprog, white, art_tex;
+    int mode, flush_mask, warm_layers, last_frame;
+} GBufferReentry;
+
+enum { GBR_TWICE = 0, GBR_ONCE = 1, GBR_HOISTED = 2 };
+
+// order, and the grid of the G-buffer's draws
+// flush_mask (the three-entry order only): glFlush after the pass a bit names,
+// 1 G-buffer part 1, 2 atlas, 4 art, 8 G-buffer part 2, 16 small pass; the
+// passes stay the same, only the command buffers they are split into change
+// warm_layers: that many unrelated full-screen blended layers into a target of
+// its own before the G-buffer, so the GPU is busy (and clocked up) as in a
+// GPU-bound game frame rather than idle between short frames
+typedef struct { int mode, cols, rows, flush_mask, warm_layers; } GBufferReentryParam;
+
+static const char *gbr_fs =
+    "#version 460 core\n"
+    "uniform sampler2D t0;\n"
+    "in vec2 v_uv;\n"
+    "in vec4 v_col;\n"
+    "layout(location = 0) out vec4 albedo;\n"
+    "layout(location = 1) out vec4 normal;\n"
+    "layout(location = 2) out vec4 light;\n"
+    "layout(location = 3) out vec2 velocity;\n"
+    "void main()\n"
+    "{\n"
+    "    vec4 t = texture(t0, v_uv);\n"
+    "    albedo = t * v_col;\n"
+    "    normal = vec4(normalize(vec3(v_uv * 2.0 - 1.0, 1.0)), 1.0);\n"
+    "    light = vec4(v_col.rgb * 0.5 + t.rgb * 0.25, 1.0);\n"
+    "    velocity = v_uv - vec2(0.5);\n"
+    "}\n";
+
+static GLuint gbr_tex(GLenum internal, GLenum format, GLenum type)
+{
+    GLuint t;
+
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    glTexImage2D(GL_TEXTURE_2D, 0, internal, GBR_W, GBR_H, 0, format, type, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return t;
+}
+
+static void *gbr_setup(const void *param)
+{
+    GBufferReentry *s = calloc(1, sizeof *s);
+    static const unsigned char w[4] = { 255, 255, 255, 255 };
+    static const unsigned char art[4] = { 40, 160, 220, 128 };
+    static const GLenum bufs[4] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1,
+                                    GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3 };
+    GLenum status;
+
+    const GBufferReentryParam *prm = param;
+
+    s->mode = prm->mode;
+    s->flush_mask = prm->flush_mask;
+    s->warm_layers = prm->warm_layers;
+
+    s->color[0] = gbr_tex(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
+    s->color[1] = gbr_tex(GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT);
+    s->color[2] = gbr_tex(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
+    s->color[3] = gbr_tex(GL_RG16F, GL_RG, GL_HALF_FLOAT);
+    s->depth = gbr_tex(GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8);
+
+    glGenFramebuffers(1, &s->fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, s->fbo);
+    for (int i = 0; i < 4; i++)
+        glFramebufferTexture2D(GL_FRAMEBUFFER, bufs[i], GL_TEXTURE_2D, s->color[i], 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, s->depth, 0);
+    glDrawBuffers(4, bufs);
+    status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE)
+    {
+        bench_fail("G-buffer incomplete: 0x%x", status);
+        goto fail;
+    }
+
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    if (!bench_target(&s->atlas, 512, 512, 1)) goto fail;
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    if (!bench_target(&s->art, 1024, 1024, 0)) goto fail;
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (!bench_target(&s->small, 128, 72, 0)) goto fail;
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (s->warm_layers && !bench_target(&s->warm, GBR_W, GBR_H, 0)) goto fail;
+
+    if (!bench_grid(&s->g, prm->cols, prm->rows, 77, 0)) goto fail;
+    if (!bench_grid(&s->quad, 1, 1, 114, 0)) goto fail;
+    if (!(s->gprog = bench_program(BENCH_VS, gbr_fs, "gbuffer"))) goto fail;
+    if (!(s->sprog = bench_program(BENCH_VS, BENCH_FS_TEX_COL, "tex_col"))) goto fail;
+    s->white = bench_solid_texture(64, w);
+    s->art_tex = bench_solid_texture(256, art);
+
+    glUseProgram(s->gprog);
+    glUniform1i(glGetUniformLocation(s->gprog, "t0"), 0);
+    glUseProgram(s->sprog);
+    glUniform1i(glGetUniformLocation(s->sprog, "t0"), 0);
+    glDepthFunc(GL_LEQUAL);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    return s;
+
+fail:
+    free(s);
+    return NULL;
+}
+
+// the tiles move every frame, so stale content shows
+static int gbr_tile(const GBufferReentry *s, int k, int frame)
+{
+    return (k + frame * 7) % s->g.tiles;
+}
+
+static void gbr_gbuffer(GBufferReentry *s, int from, int to, int frame)
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, s->fbo);
+    glViewport(0, 0, GBR_W, GBR_H);
+    if (from == 0)
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+    glUseProgram(s->gprog);
+    glBindVertexArray(s->g.vao);
+    bench_bind_tex(0, s->white, 0);
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+
+    for (int k = from; k < to; k++)
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(gbr_tile(s, k, frame)));
+}
+
+// the 32x32 cell of the 16x16 atlas a frame's side draw goes to
+static void gbr_cell(int frame, int *x, int *y)
+{
+    *x = (frame * 5 % 16) * 32;
+    *y = (frame * 3 % 16) * 32;
+}
+
+static void gbr_flush_after(GBufferReentry *s, int bit)
+{
+    if (s->flush_mask & bit)
+        glFlush();
+}
+
+// the game's 114 and 115: an atlas cell update, then a blended art pass
+static void gbr_side_12(GBufferReentry *s, int frame)
+{
+    int cx, cy;
+
+    glUseProgram(s->sprog);
+    glBindVertexArray(s->quad.vao);
+
+    bench_bind_target(&s->atlas);
+    glEnable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    gbr_cell(frame, &cx, &cy);
+    glViewport(cx, cy, 32, 32);
+    bench_bind_tex(0, s->art_tex, 0);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(0));
+    glEnable(GL_SCISSOR_TEST);
+    for (int i = 0; i < GBR_SIDE_CLEARS; i++)
+    {
+        int x, y;
+
+        gbr_cell(frame + 1 + i, &x, &y);
+        if (x == cx && y == cy)
+            continue;
+        glScissor(x, y, 32, 32);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    glDisable(GL_SCISSOR_TEST);
+    gbr_flush_after(s, 2);
+
+    bench_bind_target(&s->art);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(0));
+    glDisable(GL_BLEND);
+}
+
+// the game's 117, here not reading the G-buffer
+static void gbr_side_3(GBufferReentry *s)
+{
+    glUseProgram(s->sprog);
+    glBindVertexArray(s->quad.vao);
+    bench_bind_target(&s->small);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_BLEND);
+    bench_bind_tex(0, s->white, 0);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(0));
+}
+
+static void gbr_once(GBufferReentry *s, int frame)
+{
+    int n = s->g.tiles;
+
+    switch (s->mode)
+    {
+    case GBR_TWICE:
+        gbr_gbuffer(s, 0, n / 3, frame);
+        gbr_flush_after(s, 1);
+        gbr_side_12(s, frame);
+        gbr_flush_after(s, 4);
+        gbr_gbuffer(s, n / 3, 2 * n / 3, frame);
+        gbr_flush_after(s, 8);
+        gbr_side_3(s);
+        gbr_flush_after(s, 16);
+        gbr_gbuffer(s, 2 * n / 3, n, frame);
+        break;
+    case GBR_ONCE:
+        gbr_side_3(s);
+        gbr_gbuffer(s, 0, n / 2, frame);
+        gbr_side_12(s, frame);
+        gbr_gbuffer(s, n / 2, n, frame);
+        break;
+    default:
+        gbr_side_12(s, frame);
+        gbr_side_3(s);
+        gbr_gbuffer(s, 0, n, frame);
+        break;
+    }
+}
+
+static void gbr_frame(void *st, int frame)
+{
+    GBufferReentry *s = st;
+
+    s->last_frame = frame;
+    if (s->warm_layers)
+    {
+        glUseProgram(s->sprog);
+        glBindVertexArray(s->quad.vao);
+        bench_bind_target(&s->warm);
+        glDisable(GL_DEPTH_TEST);
+        glClear(GL_COLOR_BUFFER_BIT);
+        bench_bind_tex(0, s->white, 0);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_ONE, GL_ONE);
+        for (int i = 0; i < s->warm_layers; i++)
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, BENCH_TILE_OFFSET(0));
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDisable(GL_BLEND);
+    }
+    gbr_once(s, frame);
+}
+
+static int gbr_px(const BenchTarget *t, int x, int y, const unsigned char e[4], int tol,
+                  const char *what, char *msg, size_t n)
+{
+    unsigned char got[4];
+
+    bench_read(t, x, y, got);
+    if (!bench_near(got, e, tol))
+    {
+        snprintf(msg, n, "%s: (%d,%d) is %d,%d,%d,%d, expected %d,%d,%d,%d", what, x, y,
+                 got[0], got[1], got[2], got[3], e[0], e[1], e[2], e[3]);
+        return 0;
+    }
+    return 1;
+}
+
+static int gbr_verify(void *st, char *msg, size_t n)
+{
+    GBufferReentry *s = st;
+    BenchTarget gb = { s->fbo, s->color[0], s->depth, GBR_W, GBR_H };
+    static const unsigned char art[4] = { 40, 160, 220, 128 };
+    static const unsigned char cleared[4] = { 0, 0, 0, 255 };
+    unsigned char tile_px[4], blended[4], small[4];
+    int cx, cy, kx, ky;
+
+    glFinish();
+
+    // the G-buffer holds this frame's draws: the first, the last, and the
+    // ones on each side of an interruption
+    for (int k = 0; k < s->g.tiles; k += s->g.tiles / 6 - 1)
+    {
+        int tile = gbr_tile(s, k, s->last_frame);
+
+        if (!check_px(&gb, &s->g, tile, s->g.rgba[tile], 1, "G-buffer albedo", msg, n))
+            return 0;
+    }
+
+    // the atlas cell drawn this frame (opaque), and one it cleared
+    for (int c = 0; c < 4; c++)
+    {
+        tile_px[c] = bench_mul8(s->quad.rgba[0][c], art[c]);
+        small[c] = s->quad.rgba[0][c];
+    }
+    gbr_cell(s->last_frame, &cx, &cy);
+    if (!gbr_px(&s->atlas, cx + 16, cy + 16, tile_px, 2, "atlas cell drawn", msg, n))
+        return 0;
+    gbr_cell(s->last_frame + 1, &kx, &ky);
+    if ((kx != cx || ky != cy) && !gbr_px(&s->atlas, kx + 16, ky + 16, cleared, 0, "atlas cell cleared", msg, n))
+        return 0;
+
+    // blended over the clear (0,0,0,1): rgb = src * a, alpha = a * a + (1 - a)
+    for (int c = 0; c < 3; c++)
+        blended[c] = bench_mul8(tile_px[c], tile_px[3]);
+    blended[3] = (unsigned char)(bench_mul8(tile_px[3], tile_px[3]) + 255 - tile_px[3]);
+    if (!gbr_px(&s->art, 512, 512, blended, 2, "art pass", msg, n))
+        return 0;
+
+    return gbr_px(&s->small, 64, 36, small, 1, "small pass", msg, n);
+}
+
+static void gbr_teardown(void *st)
+{
+    GBufferReentry *s = st;
+
+    bench_grid_free(&s->g);
+    bench_grid_free(&s->quad);
+    free(s);
+}
+
+// 300 draws (20x15) as the game's G-buffer: a framebuffer switch after 100 or
+// 150 of them commits (MGL_COMMIT_WORK_BUDGET), so the three orders commit 3,
+// 2 and 1 times. The _60 forms draw 60 larger tiles (10x6), under the budget,
+// so every order commits once and only the passes differ. The _warm forms run
+// that after unrelated full-screen work, so the GPU is busy as in a GPU-bound
+// frame; gbuffer_commits_N splits the _60 frame into N command buffers.
+static const GBufferReentryParam GBR_P_TWICE = { GBR_TWICE, GBR_COLS, GBR_ROWS };
+static const GBufferReentryParam GBR_P_ONCE = { GBR_ONCE, GBR_COLS, GBR_ROWS };
+static const GBufferReentryParam GBR_P_HOISTED = { GBR_HOISTED, GBR_COLS, GBR_ROWS };
+static const GBufferReentryParam GBR_P_TWICE_60 = { GBR_TWICE, 10, 6 };
+static const GBufferReentryParam GBR_P_ONCE_60 = { GBR_ONCE, 10, 6 };
+static const GBufferReentryParam GBR_P_HOISTED_60 = { GBR_HOISTED, 10, 6 };
+static const GBufferReentryParam GBR_P_COMMITS_2 = { GBR_TWICE, 10, 6, 1 };
+static const GBufferReentryParam GBR_P_COMMITS_3 = { GBR_TWICE, 10, 6, 1 | 8 };
+static const GBufferReentryParam GBR_P_COMMITS_6 = { GBR_TWICE, 10, 6, 1 | 2 | 4 | 8 | 16 };
+static const GBufferReentryParam GBR_P_TWICE_WARM = { GBR_TWICE, 10, 6, 0, 16 };
+static const GBufferReentryParam GBR_P_ONCE_WARM = { GBR_ONCE, 10, 6, 0, 16 };
+static const GBufferReentryParam GBR_P_HOISTED_WARM = { GBR_HOISTED, 10, 6, 0, 16 };
+
+const BenchScenario bench_gbuffer_reentry = {
+    "gbuffer_reentry",
+    "2560x1600 G-buffer (4 MRT + D24S8), 300 draws, entered three times around small unrelated passes",
+    gbr_setup, gbr_frame, gbr_verify, gbr_teardown, &GBR_P_TWICE
+};
+
+const BenchScenario bench_gbuffer_reentry_once = {
+    "gbuffer_reentry_once",
+    "the same, entered twice: one interruption moved before the G-buffer",
+    gbr_setup, gbr_frame, gbr_verify, gbr_teardown, &GBR_P_ONCE
+};
+
+const BenchScenario bench_gbuffer_reentry_hoisted = {
+    "gbuffer_reentry_hoisted",
+    "the same, entered once: every small pass moved before the G-buffer (the upper bound of keeping it open)",
+    gbr_setup, gbr_frame, gbr_verify, gbr_teardown, &GBR_P_HOISTED
+};
+
+const BenchScenario bench_gbuffer_reentry_60 = {
+    "gbuffer_reentry_60",
+    "gbuffer_reentry with 60 larger draws, under the commit budget: one commit in every order",
+    gbr_setup, gbr_frame, gbr_verify, gbr_teardown, &GBR_P_TWICE_60
+};
+
+const BenchScenario bench_gbuffer_reentry_once_60 = {
+    "gbuffer_reentry_once_60",
+    "gbuffer_reentry_once with 60 larger draws, one commit",
+    gbr_setup, gbr_frame, gbr_verify, gbr_teardown, &GBR_P_ONCE_60
+};
+
+const BenchScenario bench_gbuffer_reentry_hoisted_60 = {
+    "gbuffer_reentry_hoisted_60",
+    "gbuffer_reentry_hoisted with 60 larger draws, one commit",
+    gbr_setup, gbr_frame, gbr_verify, gbr_teardown, &GBR_P_HOISTED_60
+};
+
+const BenchScenario bench_gbuffer_commits_2 = {
+    "gbuffer_commits_2",
+    "gbuffer_reentry_60's six passes split into 2 command buffers by a glFlush",
+    gbr_setup, gbr_frame, gbr_verify, gbr_teardown, &GBR_P_COMMITS_2
+};
+
+const BenchScenario bench_gbuffer_commits_3 = {
+    "gbuffer_commits_3",
+    "gbuffer_reentry_60's six passes split into 3 command buffers by glFlush",
+    gbr_setup, gbr_frame, gbr_verify, gbr_teardown, &GBR_P_COMMITS_3
+};
+
+const BenchScenario bench_gbuffer_commits_6 = {
+    "gbuffer_commits_6",
+    "gbuffer_reentry_60's six passes, one command buffer each (glFlush after every pass)",
+    gbr_setup, gbr_frame, gbr_verify, gbr_teardown, &GBR_P_COMMITS_6
+};
+
+const BenchScenario bench_gbuffer_reentry_warm = {
+    "gbuffer_reentry_warm",
+    "gbuffer_reentry_60 after 16 unrelated full-screen 2560x1600 layers, so the GPU is busy as in a GPU-bound frame",
+    gbr_setup, gbr_frame, gbr_verify, gbr_teardown, &GBR_P_TWICE_WARM
+};
+
+const BenchScenario bench_gbuffer_reentry_once_warm = {
+    "gbuffer_reentry_once_warm",
+    "gbuffer_reentry_once_60 after the same 16 layers",
+    gbr_setup, gbr_frame, gbr_verify, gbr_teardown, &GBR_P_ONCE_WARM
+};
+
+const BenchScenario bench_gbuffer_reentry_hoisted_warm = {
+    "gbuffer_reentry_hoisted_warm",
+    "gbuffer_reentry_hoisted_60 after the same 16 layers",
+    gbr_setup, gbr_frame, gbr_verify, gbr_teardown, &GBR_P_HOISTED_WARM
+};
+
+
+

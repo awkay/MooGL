@@ -783,6 +783,16 @@ static void raiseLostSignal(id<MTLSharedEvent> e, uint64_t v)
     int           _renderWaited;
     int           _computeWaited;
 
+    // Image atomics are missed by what comes after them unless an event orders
+    // it (orderAfterAtomics): a blit out of the texture, and after a draw's
+    // atomics even a shader read. A buffer that recorded atomics signals
+    // _atomicEvent; what must follow them waits for the last value signalled.
+    id<MTLSharedEvent> _atomicEvent;
+    uint64_t      _atomicValue;          // the last value encoded as a signal
+    bool          _atomicsUnsignalled;   // atomics recorded on the live buffer since its last signal
+    uint64_t      _atomicsEpoch;         // gpu_epoch at the last draw or dispatch doing image atomics
+    uint64_t      _atomicsOrderedEpoch;  // gpu_epoch at the last orderAfterAtomics
+
     GLuint _blitOperationComplete;
 
     id<MTLSharedEvent> _currentEvent;
@@ -7041,6 +7051,9 @@ static MTLColorWriteMask writeMaskFor(MTLPixelFormat f, MTLColorWriteMask m)
     if (tex == NULL || ![self bindMTLTexture: tex] || tex->mtl_data == NULL)
         return nil;
 
+    // glBlitFramebuffer's attachments
+    [self settleAtomicsOf: tex];
+
     return [self attachmentView: a texture: tex plane: plane];
 }
 
@@ -8238,6 +8251,10 @@ static MTLTextureType viewTextureType(GLenum target)
 // that the CPU copy has nothing newer for, copied across on the GPU
 - (void) keepLevels:(Texture *)tex from:(id<MTLTexture>)old
 {
+    // the copies below read the old texture, which image atomics may have
+    // written: they lose the atomics for good otherwise
+    [self settleAtomicsOf: tex];
+
     id<MTLTexture> now = (__bridge id<MTLTexture>)tex->mtl_data;
     bool convert = old.pixelFormat != now.pixelFormat;
 
@@ -10108,7 +10125,12 @@ static MTLPixelFormat drawFormat(GLMContext ctx, MTLPixelFormat f)
         // ending them can copy image shadows back, which asks for this
         // buffer and may already have made the fresh one
         if (_currentCommandBuffer == nil || _currentCommandBuffer.status >= MTLCommandBufferStatusCommitted)
+        {
+            // promises left are a dropped buffer's (a commit takes them)
+            if (_promises.count)
+                [self resendDroppedSignals];
             _currentCommandBuffer = [[self workQueue] commandBuffer];
+        }
     }
 
     // every encoder, event, fence and scratch tie on the live buffer comes
@@ -10730,31 +10752,39 @@ static char clearColorKind(MTLPixelFormat f)
     // commit takes them.
     if ((_pendingSignalValue && _currentEvent) || _promises.count)
     {
-        id<MTLCommandBuffer> s = [[self workQueue] commandBuffer];
-
         if (_pendingSignalValue && _currentEvent)
             [self promise: _currentEvent value: _pendingSignalValue];
         _pendingSignalValue = 0;
-
-        NSArray<NSArray *> *promises = _promises;
-
-        _promises = nil;
-        for (NSArray *p in promises)
-            [s encodeSignalEvent: p[0] value: [p[1] unsignedLongLongValue]];
-        [s addCompletedHandler: ^(id<MTLCommandBuffer> done) {
-            if (done.error)
-                for (NSArray *p in promises)
-                    raiseLostSignal(p[0], [p[1] unsignedLongLongValue]);
-        }];
-        ctx->stats.commits++;
-        [self commitSide: s];
-        _lastCommitted = s;
+        [self resendDroppedSignals];
     }
 
     _currentEvent = NULL;
     _currentSyncName = 0;
 
     return true;
+}
+
+// The promises of a command buffer dropped uncommitted, sent again on a buffer
+// of their own after everything already on the queue, whose handler raises
+// them if it fails too. From newCommandBuffer, and from liveCommandBuffer when
+// it replaces a buffer dropped without its commit (whose promises would
+// otherwise ride on the next commit and be raised only if that one failed).
+- (void) resendDroppedSignals
+{
+    id<MTLCommandBuffer> s = [[self workQueue] commandBuffer];
+    NSArray<NSArray *> *promises = _promises;
+
+    _promises = nil;
+    for (NSArray *p in promises)
+        [s encodeSignalEvent: p[0] value: [p[1] unsignedLongLongValue]];
+    [s addCompletedHandler: ^(id<MTLCommandBuffer> done) {
+        if (done.error)
+            for (NSArray *p in promises)
+                raiseLostSignal(p[0], [p[1] unsignedLongLongValue]);
+    }];
+    ctx->stats.commits++;
+    [self commitSide: s];
+    _lastCommitted = s;
 }
 
 - (bool) newCommandBufferAndRenderEncoder
@@ -15434,6 +15464,28 @@ static int formatKind(MTLPixelFormat f)
     return s;
 }
 
+// Whether any stage of the program does image atomics, worked out once per
+// link: it is the one test a draw or dispatch pays for atomicsWereDone
+static bool programImageAtomics(Program *program)
+{
+    if (program->image_atomics_for == program->link_serial && program->link_serial)
+        return program->image_atomics;
+
+    GLboolean any = GL_FALSE;
+
+    for (int stage = 0; stage < _MAX_SHADER_TYPES && !any; stage++)
+    {
+        SpirvResourceList *images = &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_STORAGE_IMAGE];
+
+        for (GLuint i = 0; i < images->count && !any; i++)
+            any = images->list[i].atomic;
+    }
+
+    program->image_atomics = any;
+    program->image_atomics_for = program->link_serial;
+    return any;
+}
+
 // whether the current program does atomics on an image unit
 static bool unitTakesAtomics(GLMContext ctx, int unit)
 {
@@ -15504,6 +15556,14 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
             if (s == nil || [s[@"pending"] boolValue])
                 continue;
 
+            // the copy in reads the texture, which image atomics may have written
+            if ([self atomicsPendingOn: iu->tex])
+            {
+                [blit endEncoding];
+                blit = nil;
+                [self settleAtomicsOf: iu->tex];
+            }
+
             if (blit == nil)
                 blit = [self newBlitEncoder];
 
@@ -15547,6 +15607,14 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
             if (s == nil || [s[@"pending"] boolValue])
                 continue;
 
+            // the copy in reads the texture, which image atomics may have written
+            if ([self atomicsPendingOn: iu->tex])
+            {
+                [blit endEncoding];
+                blit = nil;
+                [self settleAtomicsOf: iu->tex];
+            }
+
             // closing an open encoder puts back what the last draw wrote; this
             // encoder is its own, so closing it puts back nothing
             [blit endEncoding];
@@ -15578,6 +15646,14 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
         if (s == nil)
             continue;
 
+        // the copy in reads the texture, which image atomics may have written
+        if ([self atomicsPendingOn: iu->tex])
+        {
+            [blit endEncoding];
+            blit = nil;
+            [self settleAtomicsOf: iu->tex];
+        }
+
         if (blit == nil)
             blit = [self newBlitEncoder];
 
@@ -15596,6 +15672,16 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
 - (void) copyBackImageShadows
 {
     id<MTLBlitCommandEncoder> blit = nil;
+
+    // image atomics on a shadow: the copy back, a blit or a draw reading it,
+    // would miss them, and they would be lost for good
+    if (_atomicsUnsignalled)
+        for (NSMutableDictionary *s in _imageShadows)
+            if ([s[@"pending"] boolValue])
+            {
+                [self orderAfterAtomics: true];
+                break;
+            }
 
     for (NSMutableDictionary *s in _imageShadows)
     {
@@ -16312,7 +16398,12 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
 
         ctx->gpu_epoch++;
         ctx->work_since_commit++;
+        // stamped after the shadows' copy in, which would otherwise order
+        // after this draw's own stamp: one GPU event pair per such draw, no
+        // data or CPU wait at stake, so nothing a test can see
         [self prepareImageShadows];
+        if (__builtin_expect(ctx->state.program && programImageAtomics(ctx->state.program), 0))
+            [self atomicsWereDone];
         [self prepareShortStorage: false];
     }
 
@@ -17116,6 +17207,162 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
 // exists.
 static void allowFormatViews(GLMContext glm_ctx, Texture *tex, MTLPixelFormat atomic);
 
+// Image atomics are missed by later GPU work that Metal's hazard tracking
+// alone orders after them (Metal alone, M1 Pro; atomic-readback/mtl_atomic.m
+// in the performance pass's notes):
+//   - a blit out of the texture misses compute or fragment atomics on it in
+//     the same command buffer or the next (923 of 3000 copies, 16 of 3000
+//     across a commit), and misses texture-buffer atomics (7 of 3000);
+//   - after FRAGMENT-stage atomics, even a shader read misses them, in the
+//     same buffer or the next (283 of 300). After compute atomics shader
+//     reads see them.
+//   - after compute atomics, a render pass reading the texture misses them
+//     (2968 of 3000 across a commit; 36 of 3000 with a draw in between).
+// An MTLEvent signalled after the atomics and waited for before the work
+// orders it: 0 wrong in every shape. So atomicsWereDone notes each draw or
+// dispatch that does image atomics, stamping every texture an atomic image
+// unit names (its original: a view shares its storage); orderAfterAtomics
+// places the signal and the wait; settleAtomicsOf: does that before a blit
+// out of a stamped texture, and mtlMemoryBarrier after any atomics.
+// Device-buffer atomics (SSBOs, atomic counters) are not affected (0 of 3000).
+// The design: docs/ai/design/g4-image-atomics-ordering.md.
+- (void) atomicsWereDone
+{
+    Program *program = ctx->state.program;
+
+    // made before the first atomics, so the buffer holding them signals it
+    if (_atomicEvent == nil)
+        _atomicEvent = [_device newSharedEvent];
+    _atomicsUnsignalled = true;
+    _atomicsEpoch = ctx->gpu_epoch;
+
+    for (int stage = 0; stage < _MAX_SHADER_TYPES; stage++)
+    {
+        SpirvResourceList *images = &program->spirv_resources_list[stage][SPVC_RESOURCE_TYPE_STORAGE_IMAGE];
+
+        for (GLuint i = 0; i < images->count; i++)
+        {
+            if (!images->list[i].atomic)
+                continue;
+
+            for (GLint e = 0; e < (images->list[i].array_size > 1 ? images->list[i].array_size : 1); e++)
+            {
+                GLint unit = mglResourceUnit(&images->list[i], e);
+                Texture *tex = unit >= 0 && unit < TEXTURE_UNITS ? STATE(image_units[unit].tex) : NULL;
+
+                if (tex && tex->view_of)
+                    tex = tex->view_of;
+                if (tex)
+                {
+                    tex->atomic_epoch = ctx->gpu_epoch;
+                    tex->atomic_ctx = ctx;
+                }
+            }
+        }
+    }
+}
+
+// Signals the next value of _atomicEvent on the live buffer, after everything
+// recorded on it so far (it has no open encoder). Through signal:value:, so
+// whatever becomes of the buffer the value is reached: a buffer that fails,
+// is ignored, is dropped or whose commit throws has it raised from the CPU,
+// and a GPU wait for it (orderAfterAtomics) goes on instead of holding the
+// queue until the system kills the waiter after 5 s.
+- (void) signalAtomics
+{
+    [self signal: _atomicEvent value: ++_atomicValue];
+    _atomicsUnsignalled = false;
+}
+
+// A draw or dispatch is stamped (atomicsWereDone) before it is encoded, and
+// its own setup can come in between:
+//   - a commit, whose done epoch then passes the stamp before the atomics are
+//     even encoded: a texture first used as an image is made again, which
+//     commits (atomics.fragment_image_add_on_first_use_*: 113 to 120 of 120
+//     rounds lost without this, or with it and no gpu_epoch++);
+//   - an ordering point, which marks everything up to its epoch ordered. No
+//     shape tried puts one after the stamp: setup ends encoders and makes
+//     textures again before it (five shapes traced, none lost data without
+//     this). It stays because nothing holds setup to that order (a
+//     tessellation or geometry stage opens encoders after processGLState),
+//     and it costs nothing on the draw path.
+// So after either, while a program with image atomics is current, its
+// textures are stamped again at a later epoch. The cost falls on commits and
+// ordering points, not on draws. glMemoryBarrier is never inside a setup and
+// does not restamp: if it did, every barrier after it would order again.
+- (void) restampAtomics
+{
+    if (ctx->state.program && programImageAtomics(ctx->state.program))
+    {
+        ctx->gpu_epoch++;
+        [self atomicsWereDone];
+    }
+}
+
+// Everything recorded after this runs after every image atomic recorded before
+// it, in this command buffer and in those already sent: the live buffer
+// signals if it holds atomics not yet signalled, then waits for the last value
+// signalled. A wait at the end of a buffer orders the buffers after it too (a
+// blit in the next buffer: 0 of 3000 wrong). No wait on this thread.
+// inSetup: it may run inside a draw's or dispatch's setup, after its stamp
+// (restampAtomics). glMemoryBarrier never does, and restamping there would
+// make every later barrier order again while the program is current.
+- (void) orderAfterAtomics: (bool) inSetup
+{
+    id<MTLCommandBuffer> cb = [self idleCommandBuffer];
+
+    ctx->stats.atomic_orderings++;
+    if (_atomicEvent == nil || cb == nil)
+    {
+        // no event to order with: wait for the work instead
+        [self flushCommandBuffer: true];
+        mglNoteIdleEpoch(ctx, ctx->gpu_epoch);
+        return;
+    }
+
+    if (_atomicsUnsignalled)
+        [self signalAtomics];
+    [cb encodeWaitForEvent: _atomicEvent value: _atomicValue];
+    _atomicsOrderedEpoch = ctx->gpu_epoch;
+
+    // a draw or dispatch being set up has its atomics after this wait
+    if (inSetup)
+        [self restampAtomics];
+}
+
+// Whether a blit out of tex has to be ordered after image atomics on it
+- (bool) atomicsPendingOn: (Texture *) tex
+{
+    if (tex && tex->view_of)
+        tex = tex->view_of;
+
+    if (tex == NULL || tex->atomic_ctx != (void *)ctx)
+        return false;
+
+    uint64_t idle = __atomic_load_n(&ctx->idle_epoch, __ATOMIC_ACQUIRE);
+
+    if (tex->atomic_epoch <= MAX(idle, _atomicsOrderedEpoch))
+    {
+        // done or ordered: the stamp is spent
+        tex->atomic_ctx = NULL;
+        return false;
+    }
+    return true;
+}
+
+// Before a blit copies out of tex (atomicsWereDone). Only a texture stamped by
+// this context and neither seen idle nor ordered yet pays: a signal and a wait
+// on the GPU, no wait on this thread. The stamp is cleared once ordered, so a
+// context made later at the same address cannot inherit it.
+- (void) settleAtomicsOf: (Texture *) tex
+{
+    if (![self atomicsPendingOn: tex])
+        return;
+
+    (tex->view_of ? tex->view_of : tex)->atomic_ctx = NULL;
+    [self orderAfterAtomics: true];
+}
+
 // A texture bound to an image unit as another format of its size has to be
 // remade before Metal will view it that way, which retires any open encoder,
 // so it happens before a draw or dispatch starts one. Atomics go to the
@@ -17322,6 +17569,8 @@ static void allowFormatViews(GLMContext glm_ctx, Texture *tex, MTLPixelFormat at
     ctx->gpu_epoch++;
     ctx->work_since_commit++;
     [self prepareImageShadows];
+    if (ctx->state.program && programImageAtomics(ctx->state.program))
+        [self atomicsWereDone];
     [self prepareShortStorage: true];
     id <MTLComputeCommandEncoder> computeCommandEncoder = [self liveComputeEncoder];
 
@@ -17450,6 +17699,18 @@ void mtlDispatchCompute(GLMContext glm_ctx, GLuint num_groups_x, GLuint num_grou
         [self endRenderEncoding];
     }
 
+    // Image atomics are missed even by shader reads after them unless an event
+    // orders the reads (orderAfterAtomics): a fragment shader's by any shader
+    // read, in the same command buffer or the next; a compute shader's by a
+    // render pass. The fences above order only the encoder open now. Any bit
+    // can stand for a read of what the atomics wrote (§7.13.2: image loads,
+    // texture fetches, the copies, framebuffer reads; buffer reads for an
+    // image buffer), so any barrier orders. A context that has done no image
+    // atomics since its last ordering, or whose atomics are done, pays the test.
+    if (barriers && __builtin_expect(_atomicsEpoch > MAX(__atomic_load_n(&ctx->idle_epoch, __ATOMIC_ACQUIRE),
+                                                             _atomicsOrderedEpoch), 0))
+        [self orderAfterAtomics: false];
+
     if (!_currentComputeEncoder)
         return;
 
@@ -17506,6 +17767,8 @@ void mtlMemoryBarrier(GLMContext glm_ctx, GLbitfield barriers)
     ctx->gpu_epoch++;
     ctx->work_since_commit++;
     [self prepareImageShadows];
+    if (ctx->state.program && programImageAtomics(ctx->state.program))
+        [self atomicsWereDone];
     [self prepareShortStorage: true];
     id <MTLComputeCommandEncoder> computeCommandEncoder = [self liveComputeEncoder];
 
@@ -19759,6 +20022,9 @@ static MGLNativeFormat nativeFormatForMTL(MTLPixelFormat f)
             return nil;
         }
 
+        // glReadPixels, into memory or a pack buffer, and glCopyTex(Sub)Image
+        [self settleAtomicsOf: tex];
+
         return [self attachmentView: att texture: tex plane: &_readPlane];
     }
 
@@ -20194,8 +20460,12 @@ static bool isCombinedDepthStencil(MTLPixelFormat f)
     // A cast texture is a view, and shaders write the storage under it.
     // Metal orders work by the object it names, so a copy out of the view
     // does not wait for them; everything queued has to finish first.
+    // A copy out of a texture after image atomics on it is ordered after them
+    // (settleAtomicsOf:); the wait above covers that too.
     if (texture.parentTexture)
         [self flushCommandBuffer: true];
+    else
+        [self settleAtomicsOf: tex];
 
     NSUInteger w = region.size.width;
     NSUInteger h = region.size.height;
@@ -23664,6 +23934,11 @@ static void mglCaptureAtExit(void)
     if (_pendingSignalValue && _currentEvent)
         [self signal: _currentEvent value: _pendingSignalValue];
 
+    // image atomics on it: what follows in later buffers may have to wait for
+    // them (orderAfterAtomics)
+    if (_atomicsUnsignalled && _atomicEvent)
+        [self signalAtomics];
+
     _pendingSignalValue = 0;
     _sealCount++;
     ctx->work_since_commit = 0;
@@ -23826,6 +24101,10 @@ static void mglCaptureAtExit(void)
 
     __block typeof(self) blockSelf = self;
     uint64_t doneEpoch = ctx->gpu_epoch;
+
+    // the buffer's completion stands for everything up to doneEpoch; a draw
+    // or dispatch whose setup committed it is encoded after
+    [self restampAtomics];
     // the handler and a failed commit each let go of the count, whichever
     // comes first; the other does nothing
     __block int released = 0;

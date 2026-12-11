@@ -39,6 +39,7 @@
 - (void) applyPendingClears;
 - (bool) bindMTLTexture:(Texture *)tex;
 - (void) flushCommandBuffer: (bool) finish;
+- (void) settleAtomicsOf: (Texture *) tex;
 - (bool) shaderBlitFrom: (id<MTLTexture>) src origin: (MTLOrigin) srcOrigin size: (MTLSize) srcSize
                      to: (id<MTLTexture>) dst origin: (MTLOrigin) dstOrigin size: (MTLSize) dstSize;
 - (bool) fillMultisample: (id<MTLTexture>) dst from: (id<MTLTexture>) src
@@ -448,6 +449,9 @@ void mtlCopyImageSubData(GLMContext glm_ctx,
 
         if (![renderer bindMTLTexture:srcTex] || !srcTex->mtl_data) return;
         if (![renderer bindMTLTexture:dstTex] || !dstTex->mtl_data) return;
+
+        // a blit out of a texture image atomics wrote waits for them
+        [renderer settleAtomicsOf:srcTex];
 
         id<MTLTexture> srcMetal = (__bridge id<MTLTexture>)(srcTex->mtl_data);
         id<MTLTexture> dstMetal = (__bridge id<MTLTexture>)(dstTex->mtl_data);

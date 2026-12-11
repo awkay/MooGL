@@ -81,6 +81,18 @@ extern const BenchScenario bench_gpu_fill_2560_x4;
 extern const BenchScenario bench_gpu_fill_2560_x16;
 extern const BenchScenario bench_gpu_fill_2560_x64;
 extern const BenchScenario bench_viewpoint_like_2560;
+extern const BenchScenario bench_gbuffer_reentry;
+extern const BenchScenario bench_gbuffer_reentry_once;
+extern const BenchScenario bench_gbuffer_reentry_hoisted;
+extern const BenchScenario bench_gbuffer_reentry_60;
+extern const BenchScenario bench_gbuffer_reentry_once_60;
+extern const BenchScenario bench_gbuffer_reentry_hoisted_60;
+extern const BenchScenario bench_gbuffer_commits_2;
+extern const BenchScenario bench_gbuffer_commits_3;
+extern const BenchScenario bench_gbuffer_commits_6;
+extern const BenchScenario bench_gbuffer_reentry_warm;
+extern const BenchScenario bench_gbuffer_reentry_once_warm;
+extern const BenchScenario bench_gbuffer_reentry_hoisted_warm;
 extern const BenchScenario bench_present_vsync;
 extern const BenchScenario bench_upscale_fill_s100;
 extern const BenchScenario bench_upscale_fill_s075;
@@ -136,6 +148,18 @@ static const BenchScenario *const kScenarios[] = {
     &bench_swap_full_redraw_invalidate,
     &bench_swap_full_redraw_blit,
     &bench_viewpoint_like_2560,
+    &bench_gbuffer_reentry,
+    &bench_gbuffer_reentry_once,
+    &bench_gbuffer_reentry_hoisted,
+    &bench_gbuffer_reentry_60,
+    &bench_gbuffer_reentry_once_60,
+    &bench_gbuffer_reentry_hoisted_60,
+    &bench_gbuffer_commits_2,
+    &bench_gbuffer_commits_3,
+    &bench_gbuffer_commits_6,
+    &bench_gbuffer_reentry_warm,
+    &bench_gbuffer_reentry_once_warm,
+    &bench_gbuffer_reentry_hoisted_warm,
     &bench_present_vsync,
     &bench_upscale_fill_s100,
     &bench_upscale_fill_s075,
@@ -182,6 +206,7 @@ static const struct { GLenum id; const char *name; } kStats[] = {
     { MGL_STAT_INVALIDATED_LOADS, "invalidated_loads" },
     { MGL_STAT_QUEUE_RESETS, "queue_resets" },
     { MGL_STAT_IGNORED_QUEUE_COMMITS, "ignored_queue_commits" },
+    { MGL_STAT_ATOMIC_ORDERINGS, "atomic_orderings" },
     { MGL_STAT_GPU_UNION_NS, "gpu_union_ns" },
 };
 

@@ -645,6 +645,14 @@ typedef struct Texture_t {
 
     // GL 1.4's GL_GENERATE_MIPMAP: an upload to the base level remakes the rest
     GLboolean generate_mipmap;
+
+    // On an original: the gpu_epoch of atomic_ctx after the last draw or
+    // dispatch whose program does image atomics on a unit bound to it or to a
+    // view of it. A Metal blit out of the texture can miss those atomics until
+    // an event orders it after them (settleAtomicsOf: in MGLRenderer.m), which
+    // clears atomic_ctx.
+    uint64_t atomic_epoch;
+    void    *atomic_ctx;
 } Texture;
 
 // A level the Metal texture has no room for: in a mutable texture, one of a
@@ -1478,6 +1486,10 @@ typedef struct Program_t {
     struct MglTwinSet *twins;
     // on a twin: the geometry stage it links with, made by MGL
     char *wide_line_gs;
+    // whether any stage does image atomics, worked out for the link whose
+    // link_serial is image_atomics_for (programImageAtomics in MGLRenderer.m)
+    GLuint  image_atomics_for;
+    GLboolean image_atomics;
 } Program;
 
 // the storage buffer binding a wireframe's edge masks are read from, the last
@@ -2351,6 +2363,7 @@ typedef struct GLMContextRec_t {
         GLuint invalidated_loads;
         GLuint queue_resets;
         GLuint ignored_queue_commits;
+        GLuint atomic_orderings;
     } stats;
 
 
@@ -2465,6 +2478,7 @@ enum {
     MGL_STAT_INVALIDATED_LOADS,     // render-pass attachments not loaded because glInvalidate*Framebuffer named them
     MGL_STAT_QUEUE_RESETS,          // command queues replaced after Metal stopped taking work from one
     MGL_STAT_IGNORED_QUEUE_COMMITS, // command buffers committed to a queue already reported ignored, or replaced: lost
+    MGL_STAT_ATOMIC_ORDERINGS,      // orderings inserted after image atomics (an event wait, or a GPU wait where there is no event)
 
     // test-only switches, for MGLset. A fixed base, so that a counter added
     // above does not move them: a test or tool built against an older header

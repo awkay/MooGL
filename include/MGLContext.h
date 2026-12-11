@@ -65,6 +65,7 @@ enum {
     MGL_STAT_INVALIDATED_LOADS,     // render-pass attachments not loaded because glInvalidate*Framebuffer named them
     MGL_STAT_QUEUE_RESETS,          // command queues replaced after Metal stopped taking work from one
     MGL_STAT_IGNORED_QUEUE_COMMITS, // command buffers committed to a queue already reported ignored, or replaced: lost
+    MGL_STAT_ATOMIC_ORDERINGS,      // orderings inserted after image atomics (an event wait, or a GPU wait where there is no event)
 
     // test-only switches, for MGLset. A fixed base, so that a counter added
     // above does not move them: a test or tool built against an older header

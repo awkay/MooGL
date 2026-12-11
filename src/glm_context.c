@@ -766,6 +766,7 @@ void MGLget(GLMContext ctx, GLenum param, GLuint *data)
         case MGL_STAT_INVALIDATED_LOADS: *data = ctx->stats.invalidated_loads; break;
         case MGL_STAT_QUEUE_RESETS: *data = ctx->stats.queue_resets; break;
         case MGL_STAT_IGNORED_QUEUE_COMMITS: *data = ctx->stats.ignored_queue_commits; break;
+        case MGL_STAT_ATOMIC_ORDERINGS: *data = ctx->stats.atomic_orderings; break;
 
         default:
             // MGLget is an MGL entry point, not GL, so there is no error to set

@@ -23,6 +23,8 @@ The form that worked: goal and why; what depends on what; the files it touches (
 | `b9-front-and-back-draws.md` | Draws under `GL_FRONT_AND_BACK` / `GL_LEFT` write both window buffers (GL 4.6 §17.4.1) |
 | `w1-window-buffers.md` | What the window costs the GPU each frame: the back buffer after a swap (`MGL_SWAP_UNDEFINED`, invalidation and whole-window blits skip the copy of the frame shown), layer opacity, and why the present copy stays |
 | `g1-store-actions.md` | Store actions decided at pass end: built, measured, removed (DontCare contents are undefined; no gain on M1 Pro); fixes to `glInvalidateFramebuffer`'s next-pass DontCare load (draw buffers vs attachments, the binding vs the open pass, MGL's own passes, new attachments; the window and the sub forms); image stores into attachments (pre-existing, unfixed) |
+| `g3-keep-the-gbuffer-pass-open.md` | Killed, not built: keeping a G-buffer pass open across small unrelated passes (a second command buffer committed ahead). The game's frame, the `gbuffer_reentry*` measurements, why commits cost no GPU time, and the hazards that made it unsafe |
+| `g4-image-atomics-ordering.md` | Written after the code: Metal misses image atomics in work only its hazard tracking orders (blits, and shader reads after fragment atomics); an event orders it. The stamp, the readers and copies that order, `glMemoryBarrier`, and lost signals through the renderer's promise list |
 
 ## What later changes superseded
 
