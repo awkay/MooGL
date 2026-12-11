@@ -3194,8 +3194,9 @@ void mglGetShaderiv(GLMContext ctx, GLuint shader, GLenum pname, GLint *params)
             *params = mglShaderCompiled(ptr) ? GL_TRUE : GL_FALSE;
             break;
 
+        // GL 4.6 7.14: an empty log is 0, as after glShaderBinary
         case GL_INFO_LOG_LENGTH:
-            *params = ptr->log ? (GLint)strlen(ptr->log) + 1 : 0;
+            *params = ptr->log && ptr->log[0] ? (GLint)strlen(ptr->log) + 1 : 0;
             break;
 
         // the null at the end counts
@@ -3305,7 +3306,7 @@ void mglShaderBinary(GLMContext ctx, GLsizei count, const GLuint *shaders, GLenu
 
     // check every name before touching any of them
     for (GLsizei i = 0; i < count; i++)
-        ERROR_CHECK_RETURN(findShader(ctx, shaders[i]), GL_INVALID_VALUE);
+        ERROR_CHECK_RETURN(findShader(ctx, shaders[i]), mglShaderNameError(ctx, shaders[i]));
 
     for (GLsizei i = 0; i < count; i++)
     {
@@ -3326,6 +3327,15 @@ void mglShaderBinary(GLMContext ctx, GLsizei count, const GLuint *shaders, GLenu
         free(ptr->app_src);
         ptr->app_src = NULL;
         ptr->app_src_len = 0;
+
+        // GL 4.6 7.2: COMPILE_STATUS becomes FALSE and any information about
+        // a previous compile is lost. An empty log is how a shader says its
+        // last compile did not succeed with nothing to report: the status
+        // reads FALSE, a link refuses the shader as it does any shader that
+        // did not compile, and only glCompileShader or glSpecializeShader
+        // clears it (a later glShaderSource leaves the status alone, 7.1).
+        free(ptr->log);
+        ptr->log = strdup("");
     }
 }
 

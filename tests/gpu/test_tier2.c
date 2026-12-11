@@ -1017,6 +1017,111 @@ GPU_TEST(spirv, a_module_leaves_the_shader_with_no_source)
     glDeleteShader(s);
 }
 
+// GL 4.6 7.2: a module loaded by glShaderBinary sets COMPILE_STATUS to FALSE
+// and loses any information about a previous compile, so the info log is empty
+// (INFO_LOG_LENGTH 0, 7.14) until glSpecializeShader sets the status (7.2.1).
+// Before the fix a shader compiled from GLSL kept COMPILE_STATUS TRUE, and one
+// whose compile had failed kept its log.
+GPU_TEST(spirv, a_module_drops_the_previous_compile)
+{
+    static const char *good = "#version 460\nvoid main() { gl_Position = vec4(0.0); }\n";
+    static const char *bad = "#version 460\nvoid main() { nonsense; }\n";
+    GLuint s[2] = { glCreateShader(GL_VERTEX_SHADER), glCreateShader(GL_VERTEX_SHADER) };
+    char log[64];
+    GLint v = -1;
+
+    glShaderSource(s[0], 1, &good, NULL);
+    glCompileShader(s[0]);
+    glGetShaderiv(s[0], GL_COMPILE_STATUS, &v);
+    CHECK_EQ_INT(v, GL_TRUE);
+    glShaderSource(s[1], 1, &bad, NULL);
+    glCompileShader(s[1]);
+    glGetShaderiv(s[1], GL_INFO_LOG_LENGTH, &v);
+    CHECK(v > 1);
+
+    glShaderBinary(2, s, GL_SHADER_BINARY_FORMAT_SPIR_V, SPIRV_STUB, sizeof SPIRV_STUB);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    for (int i = 0; i < 2; i++)
+    {
+        glGetShaderiv(s[i], GL_SPIR_V_BINARY, &v);
+        CHECK_EQ_INT(v, GL_TRUE);
+        glGetShaderiv(s[i], GL_COMPILE_STATUS, &v);
+        CHECK_EQ_INT(v, GL_FALSE);
+        glGetShaderiv(s[i], GL_INFO_LOG_LENGTH, &v);
+        CHECK_EQ_INT(v, 0);
+        memset(log, 'x', sizeof log);
+        glGetShaderInfoLog(s[i], sizeof log, NULL, log);
+        CHECK_STR_EQ(log, "");
+
+        glSpecializeShader(s[i], "main", 0, NULL, NULL);
+        glGetShaderiv(s[i], GL_COMPILE_STATUS, &v);
+        CHECK_EQ_INT(v, GL_TRUE);
+    }
+
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteShader(s[0]);
+    glDeleteShader(s[1]);
+}
+
+// GL 4.6 7.1: glShaderSource after glShaderBinary breaks the association
+// (SPIR_V_BINARY FALSE) and does not change the compile status, which the
+// module left FALSE; a link needs a compile first, also when the program was
+// linked with the shader's old GLSL before. Before the fix the status stayed
+// TRUE from the old compile and both links succeeded on the old code.
+GPU_TEST(spirv, source_after_a_module_needs_a_compile)
+{
+    static const char *vs = "#version 460\nvoid main() { gl_Position = vec4(0.0); }\n";
+    static const char *fs =
+        "#version 460\nlayout(location = 0) out vec4 o;\nvoid main() { o = vec4(1.0); }\n";
+    GLuint v = glCreateShader(GL_VERTEX_SHADER), f = glCreateShader(GL_FRAGMENT_SHADER);
+    GLuint old = glCreateProgram(), fresh = glCreateProgram();
+    GLint st = -1;
+
+    glShaderSource(v, 1, &vs, NULL);
+    glCompileShader(v);
+    glShaderSource(f, 1, &fs, NULL);
+    glCompileShader(f);
+    glAttachShader(old, v);
+    glAttachShader(old, f);
+    glLinkProgram(old);
+    glGetProgramiv(old, GL_LINK_STATUS, &st);
+    CHECK_EQ_INT(st, GL_TRUE);
+
+    glShaderBinary(1, &v, GL_SHADER_BINARY_FORMAT_SPIR_V, SPIRV_STUB, sizeof SPIRV_STUB);
+    glShaderSource(v, 1, &vs, NULL);
+    glGetShaderiv(v, GL_SPIR_V_BINARY, &st);
+    CHECK_EQ_INT(st, GL_FALSE);
+    glGetShaderiv(v, GL_COMPILE_STATUS, &st);
+    CHECK_EQ_INT(st, GL_FALSE);
+    glGetShaderiv(v, GL_SHADER_SOURCE_LENGTH, &st);
+    CHECK_EQ_INT(st, (GLint)strlen(vs) + 1);
+
+    glLinkProgram(old);
+    glGetProgramiv(old, GL_LINK_STATUS, &st);
+    CHECK_EQ_INT(st, GL_FALSE);
+    glAttachShader(fresh, v);
+    glAttachShader(fresh, f);
+    glLinkProgram(fresh);
+    glGetProgramiv(fresh, GL_LINK_STATUS, &st);
+    CHECK_EQ_INT(st, GL_FALSE);
+
+    // a source shader again: it compiles, and then links
+    glCompileShader(v);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glGetShaderiv(v, GL_COMPILE_STATUS, &st);
+    CHECK_EQ_INT(st, GL_TRUE);
+    glLinkProgram(fresh);
+    glGetProgramiv(fresh, GL_LINK_STATUS, &st);
+    CHECK_EQ_INT(st, GL_TRUE);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glDeleteProgram(old);
+    glDeleteProgram(fresh);
+    glDeleteShader(v);
+    glDeleteShader(f);
+}
+
 GPU_TEST(spirv, shader_binary_rejects_bad_input)
 {
     GLuint s = glCreateShader(GL_VERTEX_SHADER);
@@ -1042,6 +1147,13 @@ GPU_TEST(spirv, shader_binary_rejects_bad_input)
     // a zero length buffer must not be read
     glShaderBinary(1, &s, GL_SHADER_BINARY_FORMAT_SPIR_V, SPIRV_STUB, 0);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_VALUE);
+
+    // GL 4.6 7.2: a program's name is INVALID_OPERATION, not INVALID_VALUE
+    // (it was INVALID_VALUE before the fix)
+    GLuint p = glCreateProgram();
+    glShaderBinary(1, &p, GL_SHADER_BINARY_FORMAT_SPIR_V, SPIRV_STUB, sizeof SPIRV_STUB);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glDeleteProgram(p);
 
     glDeleteShader(s);
 }
