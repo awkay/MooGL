@@ -1603,6 +1603,10 @@ typedef struct Program_t {
     // (publishRelink), so none waits on another in between
     struct Program_t *replaced;  // @struct
     struct Program_t *replaced_next;  // @struct
+    // the transform feedback objects, in any context, recording with this
+    // struct between Begin and End, paused or not (mglHoldFeedbackProgram);
+    // while there are any, no context may link the program (GL 4.6 13.3.2)
+    GLuint xfb_users;  // @struct
 } Program;
 
 // Program's per-draw block (above): each field directly after the one before
@@ -1835,6 +1839,9 @@ typedef struct TransformFeedback_t {
     // glGen only reserves the name; the object itself starts existing when
     // something binds it, or when glCreate makes it outright
     GLboolean created;
+    // the program whose outputs it records, held from Begin to End
+    // (mglHoldFeedbackProgram, program.c)
+    struct Program_t *program;
 } TransformFeedback;
 
 typedef struct Renderbuffer_t {
@@ -2030,6 +2037,11 @@ void mglAssignDriverStorage(Program *pptr);
 struct Buffer_t **mglUniformStorageSlot(struct GLMContextRec_t *ctx, Program *pptr, GLint location);
 bool mglMakeDriverStore(struct GLMContextRec_t *ctx);
 void mglFreeDriverStore(struct GLMContextRec_t *ctx);
+// a transform feedback object's program, held from Begin to End (program.c)
+pthread_mutex_t *mglFeedbackBeginLock(struct GLMContextRec_t *ctx);
+void mglFeedbackBeginUnlock(pthread_mutex_t *held);
+void mglHoldFeedbackProgram(struct GLMContextRec_t *ctx, struct TransformFeedback_t *tf, Program *p);
+void mglReleaseFeedbackProgram(struct GLMContextRec_t *ctx, struct TransformFeedback_t *tf);
 bool mglUniformIsActive(Program *p, const char *name);
 GLint mglArrayOfArraysElement(const char *subs, const GLint *dims, GLint dim_count);
 void mglWriteNumSamples(GLMContext ctx, Program *pptr, GLint samples);

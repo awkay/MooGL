@@ -69,7 +69,10 @@ void mglBeginTransformFeedback(GLMContext ctx, GLenum primitiveMode)
 
 	// GL 4.6 section 13.2.2: capture needs somewhere to go. With no program,
 	// no recorded varyings, or no buffer on a binding point it would use,
-	// there is nothing to begin.
+	// there is nothing to begin. The program is held from here to End, so no
+	// context relinks it meanwhile (13.3.2); the share group's lock is held
+	// from looking it up to holding it (mglHoldFeedbackProgram).
+	pthread_mutex_t *held = mglFeedbackBeginLock(ctx);
 	{
 		TransformFeedback *xfb = STATE(transform_feedback);
 		// With a pipeline bound instead of a program, the varyings belong to
@@ -110,6 +113,7 @@ void mglBeginTransformFeedback(GLMContext ctx, GLenum primitiveMode)
 
 		if (prog == NULL || needed == 0)
 		{
+			mglFeedbackBeginUnlock(held);
 			STATE(error) = GL_INVALID_OPERATION;
 			return;
 		}
@@ -122,10 +126,14 @@ void mglBeginTransformFeedback(GLMContext ctx, GLenum primitiveMode)
 		for (GLuint i = 0; i < MAX_TF_BUFFERS; i++)
 			if ((needed >> i) & 1u && xfb->buffers[i].buf == NULL && bound[i].buf == NULL)
 			{
+				mglFeedbackBeginUnlock(held);
 				STATE(error) = GL_INVALID_OPERATION;
 				return;
 			}
+
+		mglHoldFeedbackProgram(ctx, xfb, prog);
 	}
+	mglFeedbackBeginUnlock(held);
 
 	STATE(transform_feedback)->active = GL_TRUE;
 	STATE(transform_feedback)->paused = GL_FALSE;
@@ -614,6 +622,7 @@ void mglEndTransformFeedback(GLMContext ctx)
 
 	STATE(transform_feedback)->active = GL_FALSE;
 	STATE(transform_feedback)->paused = GL_FALSE;
+	mglReleaseFeedbackProgram(ctx, STATE(transform_feedback));
 
 	// a replay draws what this capture came to, and the next Begin is about
 	// to reset the cursor

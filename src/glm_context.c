@@ -984,6 +984,16 @@ void destroyGLMContext(GLMContext ctx)
     // these held goes now
     mglReleasePipelineStages(ctx);
 
+    // feedback still recording lets go of its program, while the group's
+    // tables still hold it
+    for (size_t k = 0; k < ctx->state.transform_feedback_table.size; k++)
+    {
+        TransformFeedback *tf = (TransformFeedback *)ctx->state.transform_feedback_table.keys[k].data;
+
+        if (tf)
+            mglReleaseFeedbackProgram(ctx, tf);
+    }
+
     // the storage of the uniforms the driver writes is this context's own
     mglFreeDriverStore(ctx);
     free(ctx->compat_written);
