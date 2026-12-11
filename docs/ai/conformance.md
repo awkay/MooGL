@@ -28,7 +28,7 @@ cat <out>/main/results.tsv <out>/cube/results.tsv | LC_ALL=C sort > <out>/all.ts
 python3 tools/cts/compare.py tests/conformance/khr-gl46-baseline.tsv <out>/all.tsv
 ```
 
-A CTS run loads the GPU but is not a measurement: when more than one agent or tree is active, run it under the shared machine lock, `tools/perf/machine-lock.py shared -- tools/cts/run-list.sh ...` (or `... shared -- make cts`), so no benchmark starts while it runs. An exclusive holder also waits for any `glcts` started outside the lock.
+A CTS run loads the GPU but is not a measurement: when more than one agent or tree is active, run it through the machine lock as a pausable job, `tools/perf/machine-lock.py pausable -- tools/cts/run-list.sh ...` (or `... pausable -- make cts`). It then runs beside builds and tests and is frozen while a benchmark holds the machine, so a long run neither spoils a timing nor keeps one waiting (a 14-minute group run under the shared lock once held up every queued benchmark and build). An exclusive holder also waits for any `glcts` started outside the lock.
 
 For one area, write the cases to a file and run that list:
 

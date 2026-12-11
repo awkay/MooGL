@@ -42,6 +42,7 @@ When more than one agent or tree is active on this machine, make a tree of your 
 ```bash
 tools/perf/machine-lock.py shared -- make -j8 build/libmoogl.dylib build/libglfw.dylib tests bench
 tools/perf/machine-lock.py shared -- build/mgl_tests
+tools/perf/machine-lock.py pausable -- tools/cts/run-list.sh build/libmoogl.dylib <caselist> <out-dir>   # frozen while a benchmark runs
 tools/perf/machine-lock.py exclusive -- tools/perf/bench-ab.sh <before-dir> <after-dir> <out-dir>
 tools/perf/machine-lock.py status                     # who holds it, who waits
 ```
@@ -54,7 +55,7 @@ tools/perf/machine-lock.py status                     # who holds it, who waits
 4. **A test for a change goes in the EXISTING test file for the code that changed** (`tests/gpu/test_<area>.c`). Never a new file for existing code. Every test must be seen FAILING without its fix; if it cannot be made to fail, its comment says it is a guard and why.
 5. **Tests that must observe a Metal abort, a validation assertion or a use-after-free run in a child process** (`mgl_run_in_child`, `mgl_open_work_child`, `mgl_metal_validation_env` in `tests/mgl_test.h`), never in the main test process, which would die and take the run with it.
 6. **The whole suite must pass both plainly and with `MTL_DEBUG_LAYER=1` before anything is pushed.** Validation catches short buffer arguments and texture-type mismatches that plain runs draw through silently.
-7. **Never run the conformance suite, the test suite or a build while timing a benchmark, and never benchmark at background priority** (`taskpolicy -b` confines work to the efficiency cores). Both make the numbers meaningless. When more than one agent or tree is active, run every measurement through `tools/perf/machine-lock.py exclusive -- ...` and every build, test and CTS run through `tools/perf/machine-lock.py shared -- ...`, so they cannot overlap.
+7. **Never run the conformance suite, the test suite or a build while timing a benchmark, and never benchmark at background priority** (`taskpolicy -b` confines work to the efficiency cores). Both make the numbers meaningless. When more than one agent or tree is active, run every measurement through `tools/perf/machine-lock.py exclusive -- ...`, every build and test through `tools/perf/machine-lock.py shared -- ...`, and long jobs that can be frozen (a CTS run) through `tools/perf/machine-lock.py pausable -- ...`, so they cannot overlap a measurement.
 8. **Do not relax or special-case a GL error to make a test pass; find what the spec says.** Where the library deliberately departs from the letter of the spec, the check carries a comment citing the section and the reason, and the README's "Known limits" has an entry.
 9. **Objects the driver makes for itself** (twins of a program for culling or wide lines, merged pipeline programs, stand-in resources) are never reachable through application-visible names, are built from what was LINKED (captured, preprocessed sources and link-time state), hold no application objects, and are safe when two contexts of a share group use the same object. Each of these was a crash or wrong output once.
 10. **Nothing new on the per-draw path of an ordinary program** (no geometry shader, no cull distances, correctly sized blocks) without a benchmark showing its cost. Correctness fixes have twice added a CPU scan or a GPU wait to every draw.
