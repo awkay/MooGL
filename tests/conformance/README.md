@@ -46,4 +46,4 @@ Run with no config, no case differed from the library as it was before the perfo
 
 ## A caution about the cube group
 
-On a machine busy with other builds, 3 of 6 runs of the `texture_cube_map_array` group failed in an `image_op_*` case or ran out of GPU memory; on a quiet machine it passes. `docs/ai/conformance.md` has the detail. Take the baseline's cube results as the quiet-machine result.
+On a machine busy with other work, two cases of the `texture_cube_map_array` group can be killed by macOS as a GPU hang (a long copy loop in one vertex invocation), and the GPU restart that follows also discards other processes' GPU work. On a quiet machine the group passes. `docs/ai/conformance.md` has the detail and the rules for running it. Take the baseline's cube results as the quiet-machine result.
