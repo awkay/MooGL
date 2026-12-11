@@ -11,6 +11,9 @@
  */
 
 #include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -3169,6 +3172,627 @@ GPU_TEST(compat_profile, wide_lines_from_a_vertex_stage_of_two_shader_objects)
     }
 
     glDeleteProgram(prog);
+    closeCompat(c, &t);
+}
+
+// --- multi-draws: one call to the backend unless the layer rewrites the draws ---
+
+// Four triangles, one a quadrant, every vertex its own colour
+typedef struct {
+    GLfloat x, y;
+    GLubyte c[4];
+} MdVertex;
+
+static const MdVertex MD_TRIS[12] = {
+    { -0.9f, -0.9f, { 255, 0, 0, 255 } },   { -0.1f, -0.9f, { 0, 255, 0, 255 } },   { -0.9f, -0.1f, { 0, 0, 255, 255 } },
+    { 0.1f, -0.9f, { 255, 255, 0, 255 } },  { 0.9f, -0.9f, { 0, 255, 255, 255 } },  { 0.1f, -0.1f, { 255, 0, 255, 255 } },
+    { -0.9f, 0.1f, { 128, 0, 0, 255 } },    { -0.1f, 0.1f, { 0, 128, 0, 255 } },    { -0.9f, 0.9f, { 0, 0, 128, 255 } },
+    { 0.1f, 0.1f, { 255, 128, 0, 255 } },   { 0.9f, 0.1f, { 0, 128, 255, 255 } },   { 0.1f, 0.9f, { 128, 0, 255, 255 } },
+};
+static const GLint MD_FIRST[4] = { 0, 3, 6, 9 };
+static const GLsizei MD_COUNT[4] = { 3, 3, 3, 3 };
+static const GLushort MD_INDEX[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+
+// The vertices in a buffer, through the fixed-function arrays
+static GLuint mdBuffer(const void *data, GLsizeiptr size)
+{
+    GLuint b;
+
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_ARRAY_BUFFER, b);
+    glBufferData(GL_ARRAY_BUFFER, size, data, GL_STATIC_DRAW);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glVertexPointer(2, GL_FLOAT, sizeof(MdVertex), (const void *)offsetof(MdVertex, x));
+    glEnableClientState(GL_COLOR_ARRAY);
+    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(MdVertex), (const void *)offsetof(MdVertex, c));
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    return b;
+}
+
+// The same four index lists in an element buffer: byte offsets
+static GLuint mdIndexBuffer(const void *indices[4])
+{
+    GLuint b;
+
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof MD_INDEX, MD_INDEX, GL_STATIC_DRAW);
+    for (int i = 0; i < 4; i++)
+        indices[i] = (const void *)(uintptr_t)(MD_FIRST[i] * sizeof(GLushort));
+    return b;
+}
+
+// The whole frame drawn by the multi-draw is the one its draws make one by one
+static void mdSame(unsigned char *whole, unsigned char *single, const char *what)
+{
+    int lit = 0, differ = 0;
+
+    CHECK(whole != NULL && single != NULL);
+    if (whole && single)
+        for (int i = 0; i < W * H; i++)
+        {
+            lit += single[i * 4] || single[i * 4 + 1] || single[i * 4 + 2];
+            differ += memcmp(whole + i * 4, single + i * 4, 4) != 0;
+        }
+    CHECK_MSG(lit > 0, "%s: the single draws drew nothing", what);
+    CHECK_MSG(differ == 0, "%s: %d of %d pixels differ from the single draws", what, differ, W * H);
+    free(whole);
+    free(single);
+}
+
+static void mdArrays(const MGLTestTarget *t, GLenum mode, const GLint *first, const GLsizei *count, int n,
+                     const char *what)
+{
+    unsigned char *whole, *single;
+
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glMultiDrawArrays(mode, first, count, n);
+    whole = mgl_read_rgba8(t);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    for (int i = 0; i < n; i++)
+        glDrawArrays(mode, first[i], count[i]);
+    single = mgl_read_rgba8(t);
+    mdSame(whole, single, what);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+}
+
+static void mdElements(const MGLTestTarget *t, GLenum mode, const GLsizei *count, const void *const *indices, int n,
+                       const char *what)
+{
+    unsigned char *whole, *single;
+
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glMultiDrawElements(mode, count, GL_UNSIGNED_SHORT, indices, n);
+    whole = mgl_read_rgba8(t);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    for (int i = 0; i < n; i++)
+        glDrawElements(mode, count[i], GL_UNSIGNED_SHORT, indices[i]);
+    single = mgl_read_rgba8(t);
+    mdSame(whole, single, what);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+}
+
+static GLuint mdProgram(const char *vs, const char *fs)
+{
+    GLuint p = glCreateProgram();
+    const char *src[2] = { vs, fs };
+    const GLenum type[2] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+    GLint ok = 0;
+
+    for (int i = 0; i < 2; i++)
+    {
+        GLuint s = glCreateShader(type[i]);
+
+        glShaderSource(s, 1, &src[i], NULL);
+        glCompileShader(s);
+        glAttachShader(p, s);
+        glDeleteShader(s);
+    }
+    glBindAttribLocation(p, 0, "pos");
+    glLinkProgram(p);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    CHECK(ok);
+    return p;
+}
+
+// A multi-draw of an ordinary program reaches the backend as one call, which
+// numbers its draws: split into single draws, every one saw gl_DrawID 0. The
+// counters cannot tell the two apart (nothing changes between the draws).
+GPU_TEST(compat_profile, a_multi_draw_of_a_program_reaches_the_backend_whole)
+{
+    static const char *vs = "#version 460\n"
+                            "layout(location = 0) in vec2 pos;\n"
+                            "out vec4 col;\n"
+                            "void main() {\n"
+                            "    col = vec4(gl_DrawID == 0 || gl_DrawID == 3, gl_DrawID == 1 || gl_DrawID == 3,\n"
+                            "               gl_DrawID == 2 || gl_DrawID == 3, 1.0);\n"
+                            "    gl_Position = vec4(pos, 0.0, 1.0);\n"
+                            "}\n";
+    static const char *fs = "#version 460\n"
+                            "in vec4 col;\n"
+                            "layout(location = 0) out vec4 o;\n"
+                            "void main() { o = col; }\n";
+    static const int at[4][2] = { { 6, 6 }, { 22, 6 }, { 6, 22 }, { 22, 22 } };
+    static const unsigned char want[4][3] = { { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 }, { 255, 255, 255 } };
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    GLuint vao, vbo, ibo, prog;
+    unsigned char p[4];
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof MD_TRIS, MD_TRIS, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(MdVertex), (const void *)offsetof(MdVertex, x));
+    ibo = mdIndexBuffer(indices);
+    prog = mdProgram(vs, fs);
+    glUseProgram(prog);
+
+    for (int form = 0; form < 2; form++)
+    {
+        // a fifth draw of no vertices draws nothing
+        static const GLint first[5] = { 0, 3, 6, 9, 0 };
+        static const GLsizei count[5] = { 3, 3, 3, 3, 0 };
+        const void *ix[5] = { indices[0], indices[1], indices[2], indices[3], indices[0] };
+
+        glClear(GL_COLOR_BUFFER_BIT);
+        if (form == 0)
+            glMultiDrawArrays(GL_TRIANGLES, first, count, 5);
+        else
+            glMultiDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_SHORT, ix, 5);
+
+        for (int d = 0; d < 4; d++)
+        {
+            pixel(&t, at[d][0], at[d][1], p);
+            CHECK_MSG(IS(p, want[d][0], want[d][1], want[d][2]), "%s draw %d: %d %d %d",
+                      form ? "elements" : "arrays", d, p[0], p[1], p[2]);
+        }
+    }
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &ibo);
+    glDeleteVertexArrays(1, &vao);
+    closeCompat(c, &t);
+}
+
+// The multi-draws the layer still splits, because it rewrites each draw, and
+// the fixed-function ones it does not need to: each draws what its draws make
+// one at a time. Fixed function and the alpha test go to the backend whole
+// (their state is the same for every draw of the call); those two are guards.
+
+GPU_TEST(compat_profile, a_multi_draw_from_client_arrays_draws_its_draws)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glVertexPointer(2, GL_FLOAT, sizeof(MdVertex), &MD_TRIS[0].x);
+    glEnableClientState(GL_COLOR_ARRAY);
+    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(MdVertex), MD_TRIS[0].c);
+    for (int i = 0; i < 4; i++)
+        indices[i] = MD_INDEX + MD_FIRST[i];
+
+    mdArrays(&t, GL_TRIANGLES, MD_FIRST, MD_COUNT, 4, "client arrays");
+    mdElements(&t, GL_TRIANGLES, MD_COUNT, indices, 4, "client arrays and indices");
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, a_multi_draw_with_indices_in_client_memory_draws_its_draws)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    GLuint vbo;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    vbo = mdBuffer(MD_TRIS, sizeof MD_TRIS);
+    for (int i = 0; i < 4; i++)
+        indices[i] = MD_INDEX + MD_FIRST[i];
+
+    mdElements(&t, GL_TRIANGLES, MD_COUNT, indices, 4, "client indices");
+    glDeleteBuffers(1, &vbo);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, a_multi_draw_of_quads_draws_its_draws)
+{
+    static const GLint first[2] = { 0, 4 };
+    static const GLsizei count[2] = { 4, 4 };
+    MdVertex quads[8];
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[2] = { (const void *)0, (const void *)(4 * sizeof(GLushort)) };
+    GLuint vbo, ibo;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    // the first two triangles' corners and a fourth, as two quads
+    for (int q = 0; q < 2; q++)
+    {
+        quads[q * 4 + 0] = MD_TRIS[q * 3 + 0];
+        quads[q * 4 + 1] = MD_TRIS[q * 3 + 1];
+        quads[q * 4 + 2] = MD_TRIS[q * 3 + 1];
+        quads[q * 4 + 2].y = MD_TRIS[q * 3 + 2].y;
+        quads[q * 4 + 3] = MD_TRIS[q * 3 + 2];
+    }
+    vbo = mdBuffer(quads, sizeof quads);
+    glGenBuffers(1, &ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof MD_INDEX, MD_INDEX, GL_STATIC_DRAW);
+
+    mdArrays(&t, GL_QUADS, first, count, 2, "quads");
+    mdElements(&t, GL_QUADS, count, indices, 2, "indexed quads");
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &ibo);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, a_multi_draw_through_fixed_function_and_the_alpha_test_draws_its_draws)
+{
+    MdVertex tris[12];
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    GLuint vbo, ibo;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    // the alpha test cuts each triangle short of its third corner
+    memcpy(tris, MD_TRIS, sizeof tris);
+    for (int i = 2; i < 12; i += 3)
+        tris[i].c[3] = 0;
+    vbo = mdBuffer(tris, sizeof tris);
+    ibo = mdIndexBuffer(indices);
+
+    mdArrays(&t, GL_TRIANGLES, MD_FIRST, MD_COUNT, 4, "fixed function");
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, 0.5f);
+    mdArrays(&t, GL_TRIANGLES, MD_FIRST, MD_COUNT, 4, "alpha test");
+    mdElements(&t, GL_TRIANGLES, MD_COUNT, indices, 4, "alpha test, indexed");
+    glDisable(GL_ALPHA_TEST);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &ibo);
+    closeCompat(c, &t);
+}
+
+// Metal takes a flat input from a primitive's first vertex, GL from its last:
+// the layer rotates each draw's indices
+GPU_TEST(compat_profile, a_multi_draw_with_a_flat_input_takes_each_triangles_last_vertex)
+{
+    static const char *vs = "#version 460\n"
+                            "layout(location = 0) in vec2 pos;\n"
+                            "layout(location = 1) in vec4 colour;\n"
+                            "flat out vec4 col;\n"
+                            "void main() { col = colour; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char *fs = "#version 460\n"
+                            "flat in vec4 col;\n"
+                            "layout(location = 0) out vec4 o;\n"
+                            "void main() { o = col; }\n";
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    GLuint vao, vbo, ibo, prog;
+    unsigned char p[4];
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof MD_TRIS, MD_TRIS, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(MdVertex), (const void *)offsetof(MdVertex, x));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(MdVertex), (const void *)offsetof(MdVertex, c));
+    ibo = mdIndexBuffer(indices);
+    prog = mdProgram(vs, fs);
+    glUseProgram(prog);
+
+    mdArrays(&t, GL_TRIANGLES, MD_FIRST, MD_COUNT, 4, "flat");
+    mdElements(&t, GL_TRIANGLES, MD_COUNT, indices, 4, "flat, indexed");
+
+    // the first triangle's last vertex is blue
+    glClear(GL_COLOR_BUFFER_BIT);
+    glMultiDrawArrays(GL_TRIANGLES, MD_FIRST, MD_COUNT, 4);
+    pixel(&t, 6, 6, p);
+    CHECK_MSG(IS(p, 0, 0, 255), "first triangle %d %d %d", p[0], p[1], p[2]);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &ibo);
+    glDeleteVertexArrays(1, &vao);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, a_multi_draw_in_a_display_list_draws_its_draws)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    unsigned char *listed, *single;
+    GLuint vbo, list;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    vbo = mdBuffer(MD_TRIS, sizeof MD_TRIS);
+    list = glGenLists(1);
+
+    // compiling draws nothing
+    glClear(GL_COLOR_BUFFER_BIT);
+    glNewList(list, GL_COMPILE);
+    glMultiDrawArrays(GL_TRIANGLES, MD_FIRST, MD_COUNT, 4);
+    glEndList();
+    {
+        unsigned char *none = mgl_read_rgba8(&t);
+        int lit = 0;
+
+        for (int i = 0; none && i < W * H * 4; i += 4)
+            lit += none[i] || none[i + 1] || none[i + 2];
+        CHECK_EQ_INT(lit, 0);
+        free(none);
+    }
+
+    glCallList(list);
+    listed = mgl_read_rgba8(&t);
+    glClear(GL_COLOR_BUFFER_BIT);
+    for (int i = 0; i < 4; i++)
+        glDrawArrays(GL_TRIANGLES, MD_FIRST[i], MD_COUNT[i]);
+    single = mgl_read_rgba8(&t);
+    mdSame(listed, single, "display list");
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+
+    glDeleteLists(list, 1);
+    glDeleteBuffers(1, &vbo);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, a_multi_draw_with_a_polygon_mode_a_face_draws_its_draws)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    MdVertex tris[12];
+    GLuint vbo, ibo;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    // the second and fourth triangles wound the other way: back faces
+    memcpy(tris, MD_TRIS, sizeof tris);
+    for (int i = 3; i < 12; i += 6)
+    {
+        MdVertex v = tris[i + 1];
+
+        tris[i + 1] = tris[i + 2];
+        tris[i + 2] = v;
+    }
+    vbo = mdBuffer(tris, sizeof tris);
+    ibo = mdIndexBuffer(indices);
+    glPolygonMode(GL_FRONT, GL_LINE);
+    glPolygonMode(GL_BACK, GL_FILL);
+
+    mdArrays(&t, GL_TRIANGLES, MD_FIRST, MD_COUNT, 4, "front lines");
+    mdElements(&t, GL_TRIANGLES, MD_COUNT, indices, 4, "front lines, indexed");
+
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &ibo);
+    closeCompat(c, &t);
+}
+
+GPU_TEST(compat_profile, a_wireframe_multi_draw_leaves_out_the_edges_flagged_off)
+{
+    static GLboolean flags[12];
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    GLuint vbo;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    // every triangle's edge from its second vertex, the diagonal, left out
+    for (int i = 0; i < 12; i++)
+        flags[i] = i % 3 != 1;
+    vbo = mdBuffer(MD_TRIS, sizeof MD_TRIS);
+    glEnableClientState(GL_EDGE_FLAG_ARRAY);
+    glEdgeFlagPointer(0, flags);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+
+    mdArrays(&t, GL_TRIANGLES, MD_FIRST, MD_COUNT, 4, "edge flags");
+
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    glDisableClientState(GL_EDGE_FLAG_ARRAY);
+    glDeleteBuffers(1, &vbo);
+    closeCompat(c, &t);
+}
+
+// A guard: the layer drops the restart index from points itself, and so does
+// the backend, so the whole call draws the same.
+GPU_TEST(compat_profile, a_multi_draw_of_points_with_restart_draws_its_draws)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    GLuint vbo, ibo;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    vbo = mdBuffer(MD_TRIS, sizeof MD_TRIS);
+    ibo = mdIndexBuffer(indices);
+    glPointSize(3.0f);
+    glEnable(GL_PRIMITIVE_RESTART);
+    glPrimitiveRestartIndex(4);
+
+    mdElements(&t, GL_POINTS, MD_COUNT, indices, 4, "points with a restart");
+
+    // vertex 4, the restart index, is no point
+    {
+        unsigned char p[4];
+
+        glClear(GL_COLOR_BUFFER_BIT);
+        glMultiDrawElements(GL_POINTS, MD_COUNT, GL_UNSIGNED_SHORT, indices, 4);
+        pixel(&t, 30, 1, p);
+        CHECK_MSG(IS(p, 0, 0, 0), "restart vertex drawn: %d %d %d", p[0], p[1], p[2]);
+        pixel(&t, 1, 1, p);
+        CHECK_MSG(!IS(p, 0, 0, 0), "vertex 0 not drawn");
+    }
+
+    glDisable(GL_PRIMITIVE_RESTART);
+    glPointSize(1.0f);
+    glDeleteBuffers(1, &vbo);
+    glDeleteBuffers(1, &ibo);
+    closeCompat(c, &t);
+}
+
+// Nothing drawn: no pixel of the frame differs from the clear (black)
+static int mdLit(const MGLTestTarget *t)
+{
+    unsigned char *px = mgl_read_rgba8(t);
+    int lit = 0;
+
+    for (int i = 0; px && i < W * H; i++)
+        lit += px[i * 4] || px[i * 4 + 1] || px[i * 4 + 2];
+    free(px);
+    return lit;
+}
+
+// Between glBegin and glEnd a multi-draw is INVALID_OPERATION and draws
+// nothing (compatibility 10.7.5); the backend knows nothing of glBegin.
+GPU_TEST(compat_profile, a_multi_draw_inside_begin_and_end_is_an_error_and_draws_nothing)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    GLuint vbo, ibo;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    vbo = mdBuffer(MD_TRIS, sizeof MD_TRIS);
+    ibo = mdIndexBuffer(indices);
+    for (int i = 0; i < 2; i++)
+    {
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBegin(GL_TRIANGLES);
+        if (i)
+            glMultiDrawElements(GL_TRIANGLES, MD_COUNT, GL_UNSIGNED_SHORT, indices, 4);
+        else
+            glMultiDrawArrays(GL_TRIANGLES, MD_FIRST, MD_COUNT, 4);
+        glEnd();
+        CHECK_MSG(glGetError() == GL_INVALID_OPERATION, "%s inside glBegin raised no INVALID_OPERATION",
+                  i ? "glMultiDrawElements" : "glMultiDrawArrays");
+        CHECK_MSG(mdLit(&t) == 0, "%s inside glBegin drew", i ? "glMultiDrawElements" : "glMultiDrawArrays");
+        mgl_drain_errors();
+    }
+    glDeleteBuffers(1, &ibo);
+    glDeleteBuffers(1, &vbo);
+    closeCompat(c, &t);
+}
+
+// In selection mode a multi-draw records a hit for each draw's name and
+// draws no pixels (compatibility 21.2)
+GPU_TEST(compat_profile, a_multi_draw_in_selection_mode_records_a_hit_and_draws_nothing)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    GLuint vbo, ibo, buf[64];
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    vbo = mdBuffer(MD_TRIS, sizeof MD_TRIS);
+    ibo = mdIndexBuffer(indices);
+    for (int i = 0; i < 2; i++)
+    {
+        GLint hits;
+
+        memset(buf, 0, sizeof buf);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glSelectBuffer(64, buf);
+        glRenderMode(GL_SELECT);
+        glInitNames();
+        glPushName(5 + i);
+        if (i)
+            glMultiDrawElements(GL_TRIANGLES, MD_COUNT, GL_UNSIGNED_SHORT, indices, 4);
+        else
+            glMultiDrawArrays(GL_TRIANGLES, MD_FIRST, MD_COUNT, 4);
+        hits = glRenderMode(GL_RENDER);
+        CHECK_MSG(hits == 1 && buf[0] == 1 && buf[3] == (GLuint)(5 + i), "%s: %d hits, name %u, want 1 hit of %d",
+                  i ? "glMultiDrawElements" : "glMultiDrawArrays", hits, buf[3], 5 + i);
+        CHECK_MSG(mdLit(&t) == 0, "%s in selection mode drew", i ? "glMultiDrawElements" : "glMultiDrawArrays");
+    }
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDeleteBuffers(1, &ibo);
+    glDeleteBuffers(1, &vbo);
+    closeCompat(c, &t);
+}
+
+// In feedback mode a multi-draw draws no pixels (compatibility 21.3). What it
+// returns is not checked: feedback mode returns nothing for any draw (README,
+// "Known limits").
+GPU_TEST(compat_profile, a_multi_draw_in_feedback_mode_draws_nothing)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    const void *indices[4];
+    GLuint vbo, ibo;
+    GLfloat fb[64];
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    vbo = mdBuffer(MD_TRIS, sizeof MD_TRIS);
+    ibo = mdIndexBuffer(indices);
+    for (int i = 0; i < 2; i++)
+    {
+        glClear(GL_COLOR_BUFFER_BIT);
+        glFeedbackBuffer(64, GL_2D, fb);
+        glRenderMode(GL_FEEDBACK);
+        if (i)
+            glMultiDrawElements(GL_TRIANGLES, MD_COUNT, GL_UNSIGNED_SHORT, indices, 4);
+        else
+            glMultiDrawArrays(GL_TRIANGLES, MD_FIRST, MD_COUNT, 4);
+        glRenderMode(GL_RENDER);
+        CHECK_MSG(mdLit(&t) == 0, "%s in feedback mode drew", i ? "glMultiDrawElements" : "glMultiDrawArrays");
+    }
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    glDeleteBuffers(1, &ibo);
+    glDeleteBuffers(1, &vbo);
     closeCompat(c, &t);
 }
 

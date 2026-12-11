@@ -23317,6 +23317,8 @@ void mtlDrawElementsInstancedBaseVertexBaseInstance(GLMContext glm_ctx, GLenum m
     {
         for (GLsizei i = 0; i < drawcount; i++)
         {
+            if (count[i] <= 0)
+                continue;
             _multiDrawIndex = (uint32_t)i;
             [self mtlDrawArrays: glm_ctx mode: mode first: first[i] count: count[i]];
         }
@@ -23331,6 +23333,10 @@ void mtlDrawElementsInstancedBaseVertexBaseInstance(GLMContext glm_ctx, GLenum m
 
     for(int i=0; i<drawcount; i++)
     {
+        // a draw of no vertices draws nothing, and Metal refuses a count of 0
+        if (count[i] <= 0)
+            continue;
+
         [self bindDrawID: (uint32_t)i];
 
          if ([self expandDraw:mode count:count[i] type:0 indices:NULL instanceCount:1 baseVertex:first[i] baseInstance:0])
@@ -23373,6 +23379,8 @@ void mtlMultiDrawArrays(GLMContext glm_ctx, GLenum mode, const GLint *first, con
         _gsBatchPipelinesBuilt = false;
         for (GLsizei i = 0; i < drawcount; i++)
         {
+            if (count[i] <= 0)
+                continue;
             _multiDrawIndex = (uint32_t)i;
             [self mtlDrawElements: glm_ctx mode: mode count: count[i] type: type indices: indices[i]];
         }
@@ -23396,6 +23404,10 @@ void mtlMultiDrawArrays(GLMContext glm_ctx, GLenum mode, const GLint *first, con
 
     for(int i=0; i<drawcount; i++)
     {
+        // a draw of no vertices draws nothing, and Metal refuses a count of 0
+        if (count[i] <= 0)
+            continue;
+
         [self bindDrawID: (uint32_t)i];
 
         size_t offset;
@@ -23433,6 +23445,8 @@ void mtlMultiDrawElements(GLMContext glm_ctx, GLenum mode, const GLsizei *count,
         _gsBatchPipelinesBuilt = false;
         for (GLsizei i = 0; i < drawcount; i++)
         {
+            if (count[i] <= 0)
+                continue;
             _multiDrawIndex = (uint32_t)i;
             [self mtlDrawElementsBaseVertex: glm_ctx mode: mode count: count[i] type: type indices: indices[i]
                                  basevertex: basevertex ? basevertex[i] : 0];
@@ -23458,6 +23472,10 @@ void mtlMultiDrawElements(GLMContext glm_ctx, GLenum mode, const GLsizei *count,
 
     for(int i=0; i<drawcount; i++)
     {
+        // a draw of no vertices draws nothing, and Metal refuses a count of 0
+        if (count[i] <= 0)
+            continue;
+
         [self bindDrawID: (uint32_t)i];
 
         size_t offset;

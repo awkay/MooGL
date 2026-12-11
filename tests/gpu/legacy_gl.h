@@ -78,6 +78,7 @@ void glDeleteLists(GLuint list, GLsizei range);
 GLboolean glIsList(GLuint list);
 GLint glRenderMode(GLenum mode);
 void glSelectBuffer(GLsizei size, GLuint *buffer);
+void glFeedbackBuffer(GLsizei size, GLenum type, GLfloat *buffer);
 void glInitNames(void);
 void glPushName(GLuint name);
 void glPopName(void);

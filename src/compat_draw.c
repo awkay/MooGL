@@ -522,8 +522,9 @@ static void issue(GLMContext ctx, GLenum mode, GLint first, GLsizei count, GLenu
     }
 }
 
-// Whether flat inputs need GL's last-vertex rule, which Metal does not have
-static bool wantsLastProvoking(GLMContext ctx, GLenum mode)
+// Whether flat inputs need GL's last-vertex rule, which Metal does not have.
+// Inline in every draw, as it was before drawsWhole called it too.
+static inline __attribute__((always_inline)) bool wantsLastProvoking(GLMContext ctx, GLenum mode)
 {
     Program *p = ctx->state.program;
     bool flat = false;
@@ -1087,9 +1088,55 @@ static void cDrawElementsInstancedBaseVertexBaseInstance(GLMContext ctx, GLenum 
     mglCompatDrawFull(ctx, mode, 0, count, type, indices, instances, basevertex, baseinstance);
 }
 
+// Whether a multi-draw can go to the backend whole, decided once for the call:
+// nothing in it that mglCompatDrawFull and drawOnce rewrite per draw. They
+// raise the glBegin error, select or record, expand quads and polygons, stage
+// client arrays and client-memory indices, rotate indices for the last
+// provoking vertex, drop restarts from points, draw each face in its own
+// polygon mode, and leave out the edges whose flags are off.
+static bool drawsWhole(GLMContext ctx, GLenum mode, GLenum type)
+{
+    if (C->in_begin || C->render_mode != GL_RENDER || mglCompatRecording(ctx))
+        return false;
+
+    if (isLegacyMode(mode) || hasClientArrays(ctx))
+        return false;
+
+    if (type && (STATE(vao) == NULL || STATE(vao)->element_array.buffer == NULL))
+        return false;
+
+    if (wantsLastProvoking(ctx, mode))
+        return false;
+
+    if (mode == GL_POINTS && type && (ctx->state.caps.primitive_restart_fixed_index || ctx->state.caps.primitive_restart))
+        return false;
+
+    if (isPolygonMode(mode) && C->polygon_mode[0] != C->polygon_mode[1])
+        return false;
+
+    if (mode == GL_TRIANGLES && STATE_VAR(polygon_mode) == GL_LINE && C->edge_flag_array && C->edge_flag_pointer)
+        return false;
+
+    return true;
+}
+
+// The fixed-function program, when no program is bound, for the whole call
+#define DRAW_WHOLE(call)                \
+    do {                                \
+        ProgramSwap ps;                 \
+        if (!enterProgram(ctx, mode, &ps)) \
+            return;                     \
+        call;                           \
+        leaveProgram(ctx, &ps);         \
+        return;                         \
+    } while (0)
+
 static void cMultiDrawArrays(GLMContext ctx, GLenum mode, const GLint *first, const GLsizei *count, GLsizei drawcount)
 {
     ERROR_CHECK_RETURN(drawcount >= 0, GL_INVALID_VALUE);
+
+    if (drawsWhole(ctx, mode, 0))
+        DRAW_WHOLE(C->next.multi_draw_arrays(ctx, mode, first, count, drawcount));
 
     for (GLsizei i = 0; i < drawcount; i++)
         mglCompatDrawFull(ctx, mode, first[i], count[i], 0, NULL, 1, 0, 0);
@@ -1100,6 +1147,9 @@ static void cMultiDrawElements(GLMContext ctx, GLenum mode, const GLsizei *count
 {
     ERROR_CHECK_RETURN(drawcount >= 0, GL_INVALID_VALUE);
 
+    if (drawsWhole(ctx, mode, type))
+        DRAW_WHOLE(C->next.multi_draw_elements(ctx, mode, count, type, indices, drawcount));
+
     for (GLsizei i = 0; i < drawcount; i++)
         mglCompatDrawFull(ctx, mode, 0, count[i], type, indices[i], 1, 0, 0);
 }
@@ -1108,6 +1158,9 @@ static void cMultiDrawElementsBaseVertex(GLMContext ctx, GLenum mode, const GLsi
                                          const void *const *indices, GLsizei drawcount, const GLint *basevertex)
 {
     ERROR_CHECK_RETURN(drawcount >= 0, GL_INVALID_VALUE);
+
+    if (drawsWhole(ctx, mode, type))
+        DRAW_WHOLE(C->next.multi_draw_elements_base_vertex(ctx, mode, count, type, indices, drawcount, basevertex));
 
     for (GLsizei i = 0; i < drawcount; i++)
         mglCompatDrawFull(ctx, mode, 0, count[i], type, indices[i], 1, basevertex[i], 0);

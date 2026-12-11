@@ -10,6 +10,8 @@
  * small quads from a 40x38 grid in one VAO/VBO/IBO.
  */
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1101,6 +1103,202 @@ const BenchScenario bench_draws_geometry_images = {
     "draws_geometry with the geometry stage reading a bound (plain) storage image",
     geometry_setup, geometry_frame, geometry_verify, geometry_teardown, &GEOMETRY_WITH_IMAGES
 };
+
+/* ---------- multidraw_* ---------- */
+
+// One ordinary program drawing n tiles, as n single draws or as one
+// multi-draw (direct or indirect, indexed or not), nothing changed between
+// draws. In a compatibility context a multi-draw reaches the backend whole
+// when the compatibility layer has nothing to emulate for it.
+enum { MD_ELEMENTS, MD_MULTI_ELEMENTS, MD_ELEMENTS_INDIRECT, MD_ARRAYS, MD_MULTI_ARRAYS, MD_ARRAYS_INDIRECT };
+
+typedef struct {
+    int form, n;
+} MultiDrawParam;
+
+typedef struct {
+    MultiDrawParam p;
+    BenchTarget t;
+    BenchGrid g;
+    GLuint prog, white, arrays_vao, arrays_vbo, indirect;
+    GLsizei *count;
+    GLint *first;
+    const void **indices;
+} MultiDraws;
+
+static void *multidraw_setup(const void *param)
+{
+    static const unsigned char white[4] = { 255, 255, 255, 255 };
+    MultiDraws *s = calloc(1, sizeof *s);
+    int n;
+
+    s->p = *(const MultiDrawParam *)param;
+    n = s->p.n;
+    if (!bench_target(&s->t, TW, TH, 0) || !bench_grid(&s->g, GRID_COLS, GRID_ROWS, 42, 0))
+        goto fail;
+    if (!(s->prog = bench_program(BENCH_VS, BENCH_FS_TEX_COL, "multidraw")))
+        goto fail;
+    glUseProgram(s->prog);
+    glUniform1i(glGetUniformLocation(s->prog, "t0"), 0);
+    s->white = bench_solid_texture(16, white);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, s->white);
+
+    // the grid without its indices: six vertices a tile
+    {
+        BenchVertex *v = malloc((size_t)s->g.tiles * 6 * sizeof *v);
+
+        for (int i = 0; i < s->g.tiles * 6; i++)
+            v[i] = s->g.verts[s->g.idx[i]];
+        glGenVertexArrays(1, &s->arrays_vao);
+        glBindVertexArray(s->arrays_vao);
+        glGenBuffers(1, &s->arrays_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, s->arrays_vbo);
+        glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)s->g.tiles * 6 * sizeof *v), v, GL_STATIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(BenchVertex), (const void *)offsetof(BenchVertex, x));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(BenchVertex), (const void *)offsetof(BenchVertex, u));
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(BenchVertex), (const void *)offsetof(BenchVertex, c));
+        glBindVertexArray(0);
+        free(v);
+    }
+
+    s->count = malloc((size_t)n * sizeof *s->count);
+    s->first = malloc((size_t)n * sizeof *s->first);
+    s->indices = malloc((size_t)n * sizeof *s->indices);
+    for (int d = 0; d < n; d++)
+    {
+        int tile = d % s->g.tiles;
+
+        s->count[d] = 6;
+        s->first[d] = tile * 6;
+        s->indices[d] = BENCH_TILE_OFFSET(tile);
+    }
+
+    if (s->p.form == MD_ELEMENTS_INDIRECT || s->p.form == MD_ARRAYS_INDIRECT)
+    {
+        GLuint *cmd = calloc((size_t)n * 5, sizeof *cmd);
+
+        for (int d = 0; d < n; d++)
+        {
+            GLuint *c = cmd + (size_t)d * 5;
+
+            c[0] = 6;
+            c[1] = 1;
+            c[2] = (GLuint)s->first[d];     // first index or first vertex: six a tile either way
+        }
+        glGenBuffers(1, &s->indirect);
+        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, s->indirect);
+        glBufferData(GL_DRAW_INDIRECT_BUFFER, (GLsizeiptr)((size_t)n * 5 * sizeof *cmd), cmd, GL_STATIC_DRAW);
+        free(cmd);
+    }
+
+    glDisable(GL_DEPTH_TEST);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    return s;
+
+fail:
+    bench_grid_free(&s->g);
+    free(s);
+    return NULL;
+}
+
+static void multidraw_frame(void *st, int frame)
+{
+    MultiDraws *s = st;
+    int n = s->p.n;
+    bool arrays = s->p.form >= MD_ARRAYS;
+
+    (void)frame;
+    bench_bind_target(&s->t);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBindVertexArray(arrays ? s->arrays_vao : s->g.vao);
+    glUseProgram(s->prog);
+
+    switch (s->p.form)
+    {
+        case MD_ELEMENTS:
+            for (int d = 0; d < n; d++)
+                glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, s->indices[d]);
+            break;
+        case MD_MULTI_ELEMENTS:
+            glMultiDrawElements(GL_TRIANGLES, s->count, GL_UNSIGNED_SHORT, s->indices, n);
+            break;
+        case MD_ELEMENTS_INDIRECT:
+            glBindBuffer(GL_DRAW_INDIRECT_BUFFER, s->indirect);
+            glMultiDrawElementsIndirect(GL_TRIANGLES, GL_UNSIGNED_SHORT, NULL, n, 0);
+            break;
+        case MD_ARRAYS:
+            for (int d = 0; d < n; d++)
+                glDrawArrays(GL_TRIANGLES, s->first[d], 6);
+            break;
+        case MD_MULTI_ARRAYS:
+            glMultiDrawArrays(GL_TRIANGLES, s->first, s->count, n);
+            break;
+        case MD_ARRAYS_INDIRECT:
+            glBindBuffer(GL_DRAW_INDIRECT_BUFFER, s->indirect);
+            glMultiDrawArraysIndirect(GL_TRIANGLES, NULL, n, 5 * sizeof(GLuint));
+            break;
+    }
+}
+
+static int multidraw_verify(void *st, char *msg, size_t n)
+{
+    MultiDraws *s = st;
+    int last = (s->p.n < s->g.tiles ? s->p.n : s->g.tiles) - 1;
+    int tiles[] = { 0, last / 2, last };
+
+    glFinish();
+    for (int i = 0; i < 3; i++)
+    {
+        int x, y;
+        unsigned char got[4];
+
+        bench_tile_centre(&s->g, tiles[i], TW, TH, &x, &y);
+        bench_read(&s->t, x, y, got);
+        if (!bench_near(got, s->g.rgba[tiles[i]], 2))
+        {
+            snprintf(msg, n, "tile %d: %d,%d,%d,%d, want %d,%d,%d,%d", tiles[i], got[0], got[1], got[2], got[3],
+                     s->g.rgba[tiles[i]][0], s->g.rgba[tiles[i]][1], s->g.rgba[tiles[i]][2], s->g.rgba[tiles[i]][3]);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void multidraw_teardown(void *st)
+{
+    MultiDraws *s = st;
+
+    glDeleteBuffers(1, &s->indirect);
+    glDeleteBuffers(1, &s->arrays_vbo);
+    glDeleteVertexArrays(1, &s->arrays_vao);
+    bench_grid_free(&s->g);
+    free(s->count);
+    free(s->first);
+    free(s->indices);
+    free(s);
+}
+
+#define MULTIDRAW(name, form, n, desc)                                                  \
+    static const MultiDrawParam name##_param = { form, n };                            \
+    const BenchScenario bench_##name = { #name, desc, multidraw_setup, multidraw_frame, \
+                                         multidraw_verify, multidraw_teardown, &name##_param };
+
+MULTIDRAW(multidraw_elements_300, MD_ELEMENTS, 300, "300 glDrawElements of one tile each, nothing changed between them")
+MULTIDRAW(multidraw_multi_elements_300, MD_MULTI_ELEMENTS, 300, "multidraw_elements_300 as one glMultiDrawElements")
+MULTIDRAW(multidraw_elements_indirect_300, MD_ELEMENTS_INDIRECT, 300, "multidraw_elements_300 as one glMultiDrawElementsIndirect")
+MULTIDRAW(multidraw_arrays_300, MD_ARRAYS, 300, "300 glDrawArrays of one tile each, nothing changed between them")
+MULTIDRAW(multidraw_multi_arrays_300, MD_MULTI_ARRAYS, 300, "multidraw_arrays_300 as one glMultiDrawArrays")
+MULTIDRAW(multidraw_arrays_indirect_300, MD_ARRAYS_INDIRECT, 300, "multidraw_arrays_300 as one glMultiDrawArraysIndirect")
+MULTIDRAW(multidraw_elements_3000, MD_ELEMENTS, 3000, "3000 glDrawElements of one tile each, nothing changed between them")
+MULTIDRAW(multidraw_multi_elements_3000, MD_MULTI_ELEMENTS, 3000, "multidraw_elements_3000 as one glMultiDrawElements")
+MULTIDRAW(multidraw_elements_indirect_3000, MD_ELEMENTS_INDIRECT, 3000, "multidraw_elements_3000 as one glMultiDrawElementsIndirect")
+MULTIDRAW(multidraw_arrays_3000, MD_ARRAYS, 3000, "3000 glDrawArrays of one tile each, nothing changed between them")
+MULTIDRAW(multidraw_multi_arrays_3000, MD_MULTI_ARRAYS, 3000, "multidraw_arrays_3000 as one glMultiDrawArrays")
+MULTIDRAW(multidraw_arrays_indirect_3000, MD_ARRAYS_INDIRECT, 3000, "multidraw_arrays_3000 as one glMultiDrawArraysIndirect")
 
 /* ---------- the texture wrapper chosen per draw ---------- */
 

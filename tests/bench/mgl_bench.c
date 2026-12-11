@@ -65,6 +65,18 @@ extern const BenchScenario bench_draws_uniform_table;
 extern const BenchScenario bench_draws_image_units;
 extern const BenchScenario bench_draws_geometry;
 extern const BenchScenario bench_draws_geometry_images;
+extern const BenchScenario bench_multidraw_elements_300;
+extern const BenchScenario bench_multidraw_multi_elements_300;
+extern const BenchScenario bench_multidraw_elements_indirect_300;
+extern const BenchScenario bench_multidraw_arrays_300;
+extern const BenchScenario bench_multidraw_multi_arrays_300;
+extern const BenchScenario bench_multidraw_arrays_indirect_300;
+extern const BenchScenario bench_multidraw_elements_3000;
+extern const BenchScenario bench_multidraw_multi_elements_3000;
+extern const BenchScenario bench_multidraw_elements_indirect_3000;
+extern const BenchScenario bench_multidraw_arrays_3000;
+extern const BenchScenario bench_multidraw_multi_arrays_3000;
+extern const BenchScenario bench_multidraw_arrays_indirect_3000;
 extern const BenchScenario bench_tex_wrap_rotate_steady;
 extern const BenchScenario bench_tex_wrap_rotate_toggle;
 extern const BenchScenario bench_vao_switch_same_program;
@@ -136,6 +148,18 @@ static const BenchScenario *const kScenarios[] = {
     &bench_draws_image_units,
     &bench_draws_geometry,
     &bench_draws_geometry_images,
+    &bench_multidraw_elements_300,
+    &bench_multidraw_multi_elements_300,
+    &bench_multidraw_elements_indirect_300,
+    &bench_multidraw_arrays_300,
+    &bench_multidraw_multi_arrays_300,
+    &bench_multidraw_arrays_indirect_300,
+    &bench_multidraw_elements_3000,
+    &bench_multidraw_multi_elements_3000,
+    &bench_multidraw_elements_indirect_3000,
+    &bench_multidraw_arrays_3000,
+    &bench_multidraw_multi_arrays_3000,
+    &bench_multidraw_arrays_indirect_3000,
     &bench_tex_wrap_rotate_steady,
     &bench_tex_wrap_rotate_toggle,
     &bench_vao_switch_same_program,
