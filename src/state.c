@@ -742,6 +742,13 @@ int mglCapState(GLMContext ctx, GLenum cap)
 #ifdef MGL_COMPAT_PROFILE
         case GL_ALPHA_TEST: RET_CAP(alpha_test);
 #endif
+        // glEnable takes these and does nothing (above), so they read back
+        // off rather than as an unknown capability. A compatibility context
+        // answers them itself (cIsEnabled), with the state they really have.
+        case GL_TEXTURE_2D:
+        case GL_TEXTURE_3D:
+        case GL_TEXTURE_CUBE_MAP:
+            return 0;
         case GL_BLEND: RET_CAP(blend);
         case GL_COLOR_LOGIC_OP: RET_CAP(color_logic_op);
         case GL_CULL_FACE: RET_CAP(cull_face);

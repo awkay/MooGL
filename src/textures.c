@@ -1573,6 +1573,13 @@ bool verifyInternalFormatAndFormatType(GLMContext ctx, GLint internalformat, GLe
 {
     switch(internalformat)
     {
+        // GL 4.6 8.5: an internal format that is none of the valid values is
+        // INVALID_VALUE, and core E.2.2 took 1 to 4 off that list. A
+        // compatibility context, where they are legal, has already turned
+        // them into base formats (legacyComponents); only core and ES get here.
+        case 1: case 2: case 3: case 4:
+            ERROR_RETURN_VALUE(GL_INVALID_VALUE, false);
+
         // unsized formats
         case GL_DEPTH_COMPONENT:
         case GL_DEPTH_STENCIL:

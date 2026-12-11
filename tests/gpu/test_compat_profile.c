@@ -62,6 +62,341 @@ GPU_TEST(compat_profile, core_clear_refuses_the_accumulation_buffer_bit)
     CHECK_EQ_UINT(glGetError(), GL_INVALID_VALUE);
 }
 
+// GL 4.6 core E.2.2 took the component counts 1 to 4 off the internal formats,
+// and 8.5 makes an internal format that is none of the valid ones
+// INVALID_VALUE. It was INVALID_OPERATION.
+GPU_TEST(compat_profile, core_context_refuses_component_count_internal_formats)
+{
+    unsigned char px[16] = {0};
+    GLuint tex;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    mgl_drain_errors();
+
+    for (GLint n = 1; n <= 4; n++)
+    {
+        glTexImage2D(GL_TEXTURE_2D, 0, n, 1, 1, 0, GL_RED, GL_UNSIGNED_BYTE, px);
+        GLenum e = mgl_drain_errors();
+        CHECK_MSG(e == GL_INVALID_VALUE, "internal format %d: 0x%x", n, e);
+    }
+
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glDeleteTextures(1, &tex);
+}
+
+/*
+ * What a core context accepts though GL 4.6 core appendix E.2.2 removed it.
+ * Each is deliberate: old programs that make a core context call these and
+ * get on with it on other drivers, and the conformance baseline passes with
+ * them accepted. docs/ai/core-profile-leniency.md lists them, with the
+ * section and the reason, and what making a core context refuse them would
+ * take. These tests are guards: they hold today's behaviour, so neither the
+ * acceptance nor its removal happens by accident. Changing one is the
+ * owner's decision; update that table with it.
+ */
+
+// The removed names, by value: the core headers no longer carry them
+#define LGL_ALPHA_TEST          0x0BC0
+#define LGL_ALPHA_TEST_FUNC     0x0BC1
+#define LGL_CLAMP               0x2900
+#define LGL_LUMINANCE           0x1909
+#define LGL_LUMINANCE_ALPHA     0x190A
+#define LGL_LUMINANCE8          0x8040
+#define LGL_ALPHA8              0x803C
+#define LGL_INTENSITY8          0x804B
+
+extern void glAlphaFunc(GLenum func, GLfloat ref);
+
+static GLMContext core_was;
+
+// A core context of its own: its share group is new, so names bound in it
+// grow no table the rest of the suite uses
+static GLMContext openCore(void)
+{
+    GLMContext c;
+
+    core_was = MGLgetCurrentContext();
+    c = createGLMContextProfile(GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, GL_DEPTH_COMPONENT, GL_FLOAT,
+                                GL_STENCIL_INDEX8, GL_UNSIGNED_BYTE, NULL, GL_CONTEXT_CORE_PROFILE_BIT);
+    if (c == NULL)
+        return NULL;
+
+    MGLsetCurrentContext(c);
+    CppCreateMGLRendererHeadless(c);
+    mgl_drain_errors();
+    return c;
+}
+
+static void closeCore(GLMContext c)
+{
+    MGLsetCurrentContext(core_was);
+    destroyGLMContext(c);
+}
+
+// The alpha test (E.2.2 "Alpha test"): kept in every context for shipped
+// games, and the fixed-function texture enables ("Texture enables"), which
+// do nothing and read back off
+GPU_TEST(compat_profile, core_context_keeps_alpha_test_and_texture_enables)
+{
+    GLMContext c = openCore();
+    static const GLenum tex_caps[] = { GL_TEXTURE_2D, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP };
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+#ifndef MGL_NO_COMPAT_PROFILE
+    GLint func = 0;
+
+    glEnable(LGL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, 0.5f);
+    glGetIntegerv(LGL_ALPHA_TEST_FUNC, &func);
+    CHECK_EQ_INT(glIsEnabled(LGL_ALPHA_TEST), GL_TRUE);
+    glDisable(LGL_ALPHA_TEST);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_EQ_INT(func, GL_GREATER);
+#endif
+
+    for (unsigned i = 0; i < sizeof tex_caps / sizeof *tex_caps; i++)
+    {
+        GLint v = -1;
+
+        glEnable(tex_caps[i]);
+        GLenum e_enable = mgl_drain_errors();
+        // enabling did nothing, and it says so without an error
+        GLboolean on = glIsEnabled(tex_caps[i]);
+        GLenum e_ask = mgl_drain_errors();
+        glGetIntegerv(tex_caps[i], &v);
+        GLenum e_get = mgl_drain_errors();
+        glDisable(tex_caps[i]);
+        GLenum e_disable = mgl_drain_errors();
+
+        CHECK_MSG(e_enable == GL_NO_ERROR && e_disable == GL_NO_ERROR, "cap 0x%x: 0x%x 0x%x",
+                  tex_caps[i], e_enable, e_disable);
+        CHECK_MSG(on == GL_FALSE && e_ask == GL_NO_ERROR, "IsEnabled(0x%x): %d, 0x%x", tex_caps[i], on, e_ask);
+        CHECK_MSG(v == 0 && e_get == GL_NO_ERROR, "GetIntegerv(0x%x): %d, 0x%x", tex_caps[i], v, e_get);
+    }
+
+    closeCore(c);
+}
+
+// "Token names and queries" (E.2.2): the removed glGet names answer. The
+// *_BITS ones answer what the bound framebuffer has; they read 0.
+GPU_TEST(compat_profile, core_context_answers_removed_queries)
+{
+    static const GLenum gone[] = {
+        0x0BA0 /* MATRIX_MODE */, 0x0B32 /* LIST_BASE */, 0x0BB0 /* ATTRIB_STACK_DEPTH */,
+        0x0D58 /* ACCUM_RED_BITS */, 0x0C00 /* AUX_BUFFERS */, 0x0B54 /* SHADE_MODEL */,
+        0x0C40 /* RENDER_MODE */, 0x8192 /* GENERATE_MIPMAP_HINT */, 0x846D /* ALIASED_POINT_SIZE_RANGE */,
+    };
+    static const struct { GLenum bits, attachment, size; } bits[] = {
+        { 0x0D52 /* RED_BITS */, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE },
+        { 0x0D53 /* GREEN_BITS */, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE },
+        { 0x0D54 /* BLUE_BITS */, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE },
+        { 0x0D55 /* ALPHA_BITS */, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE },
+        { 0x0D56 /* DEPTH_BITS */, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE },
+        { 0x0D57 /* STENCIL_BITS */, GL_STENCIL_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE },
+    };
+    GLint v[16];
+    MGLTestTarget t;
+
+    mgl_drain_errors();
+
+    for (unsigned i = 0; i < sizeof gone / sizeof *gone; i++)
+    {
+        glGetIntegerv(gone[i], v);
+        GLenum e = mgl_drain_errors();
+        CHECK_MSG(e == GL_NO_ERROR, "glGetIntegerv(0x%x): 0x%x", gone[i], e);
+    }
+
+    CHECK(mgl_target_create(&t, 4, 4, GL_RGBA8, 1));
+    mgl_target_bind(&t);
+
+    for (unsigned i = 0; i < sizeof bits / sizeof *bits; i++)
+    {
+        GLint want = -1, got = -1;
+
+        glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, bits[i].attachment, bits[i].size, &want);
+        glGetIntegerv(bits[i].bits, &got);
+        CHECK_MSG(got == want && want > 0, "glGetIntegerv(0x%x) = %d, the attachment has %d", bits[i].bits, got, want);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    mgl_target_destroy(&t);
+}
+
+// E.2.1 (wide lines in a forward compatible context) and E.2.2 ("Clamp
+// wrap mode"): taken without an error. A core context draws the line one
+// pixel wide; only a compatibility context draws it wider.
+GPU_TEST(compat_profile, core_context_takes_wide_lines_and_clamp)
+{
+    GLMContext c = openCore();
+    GLuint tex = 0;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glLineWidth(2.0f);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glLineWidth(1.0f);
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, LGL_CLAMP);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+#ifndef MGL_NO_COMPAT_PROFILE
+    GLuint samp = 0;
+
+    glGenSamplers(1, &samp);
+    glSamplerParameteri(samp, GL_TEXTURE_WRAP_T, LGL_CLAMP);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteSamplers(1, &samp);
+#endif
+
+    glDeleteTextures(1, &tex);
+    closeCore(c);
+}
+
+// "Legacy pixel formats" (E.2.2): the luminance, alpha and intensity
+// formats are taken as internal and as external formats, and sample as the
+// compatibility profile says
+GPU_TEST(compat_profile, core_context_takes_legacy_pixel_formats)
+{
+    GLMContext c = openCore();
+    unsigned char px[16] = { 0x40, 0x80 }, back[16];
+    GLuint tex = 0, rbo = 0;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    static const GLint internals[] = { GL_ALPHA, LGL_LUMINANCE, LGL_LUMINANCE_ALPHA,
+                                       LGL_LUMINANCE8, LGL_ALPHA8, LGL_INTENSITY8 };
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+
+    for (unsigned i = 0; i < sizeof internals / sizeof *internals; i++)
+    {
+        glTexImage2D(GL_TEXTURE_2D, 0, internals[i], 1, 1, 0, GL_RED, GL_UNSIGNED_BYTE, px);
+        GLenum e = mgl_drain_errors();
+        CHECK_MSG(e == GL_NO_ERROR, "internal format 0x%x: 0x%x", internals[i], e);
+    }
+
+    // a luminance upload to RGBA8 is grey (compatibility 8.4.4.4)
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, LGL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, px);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    memset(back, 0, sizeof back);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, back);
+    CHECK_MSG(back[0] == 0x40 && back[1] == 0x40 && back[2] == 0x40 && back[3] == 0x80,
+              "LUMINANCE_ALPHA into RGBA8 reads back %u %u %u %u", back[0], back[1], back[2], back[3]);
+
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_ALPHA, GL_UNSIGNED_BYTE, px);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteTextures(1, &tex);
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, LGL_LUMINANCE8, 1, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteTextures(1, &tex);
+
+    glGenRenderbuffers(1, &rbo);
+    glBindRenderbuffer(GL_RENDERBUFFER, rbo);
+    glRenderbufferStorage(GL_RENDERBUFFER, LGL_LUMINANCE8, 1, 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glDeleteRenderbuffers(1, &rbo);
+
+    glReadPixels(0, 0, 1, 1, LGL_LUMINANCE, GL_UNSIGNED_BYTE, back);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    closeCore(c);
+}
+
+// "Application-generated object names" (E.2.2): textures, framebuffers,
+// renderbuffers and indexed buffer bindings take a name no Gen* returned.
+// glBindBuffer, samplers, vertex arrays, pipelines and transform feedback
+// objects refuse one, as core says.
+GPU_TEST(compat_profile, core_context_binds_some_names_it_never_generated)
+{
+    GLMContext c = openCore();
+    const GLuint never = 900;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glBindTexture(GL_TEXTURE_2D, never);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_EQ_INT(glIsTexture(never), GL_TRUE);
+    glBindFramebuffer(GL_FRAMEBUFFER, never + 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glBindRenderbuffer(GL_RENDERBUFFER, never + 2);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, never + 3);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindBuffer(GL_ARRAY_BUFFER, never + 4);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glBindSampler(0, never + 5);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glBindVertexArray(never + 6);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, 0);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    closeCore(c);
+}
+
+// "Shading language 1.10 and 1.20" (E.2.2): compiled as GLSL 3.30 core, so
+// what 1.10 and 1.20 share with it works (attributes, gl_FragColor,
+// gl_FragData). The fixed-function built-ins (gl_Vertex, ftransform,
+// gl_ModelViewMatrix) fail to compile, with a log saying so.
+GPU_TEST(compat_profile, core_context_compiles_old_glsl_it_can)
+{
+    static const char *kept[] = {
+        "#version 110\nvoid main() { gl_FragColor = vec4(1.0); }\n",
+        "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n",
+        "void main() { gl_FragColor = vec4(1.0); }\n",
+    };
+    GLMContext c = openCore();
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    for (unsigned i = 0; i < sizeof kept / sizeof *kept; i++)
+    {
+        GLuint sh = glCreateShader(GL_FRAGMENT_SHADER);
+        GLint ok = -1;
+
+        glShaderSource(sh, 1, &kept[i], NULL);
+        glCompileShader(sh);
+        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        CHECK_MSG(ok == GL_TRUE, "shader %u did not compile", i);
+        glDeleteShader(sh);
+    }
+
+    const char *fixed = "#version 110\nvoid main() { gl_Position = ftransform(); }\n";
+    GLuint vs = glCreateShader(GL_VERTEX_SHADER);
+    GLint ok = -1;
+
+    glShaderSource(vs, 1, &fixed, NULL);
+    glCompileShader(vs);
+    glGetShaderiv(vs, GL_COMPILE_STATUS, &ok);
+    CHECK_EQ_INT(ok, GL_FALSE);
+    glDeleteShader(vs);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    closeCore(c);
+}
+
 // A compatibility context, which a core-only library (make MGL_NO_COMPAT=1)
 // does not make: it has none of the code these tests reach
 #ifndef MGL_NO_COMPAT_PROFILE
@@ -4009,4 +4344,66 @@ GPU_TEST(compat_profile, wide_lines_take_the_texture_wrapper_when_needed)
     glDeleteTextures(1, &tex);
     closeCompat(c, &t);
 }
+
+// A compatibility context takes names it never generated where its spec has
+// no error for one: glBindBuffer ("Buffer objects created by binding an
+// unused name to any of the valid targets are formally equivalent") and
+// glBeginQuery ("If id is an unused query object name, the name is marked as
+// used and associated with a new query object"), GL 4.6 compatibility 6.1
+// and 4.2.2. Both refused one. Samplers, pipelines and transform feedback
+// objects refuse one in that spec too. It still takes the component counts
+// as internal formats.
+GPU_TEST(compat_profile, compat_context_binds_names_it_never_generated)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    // the context's tables are its own, and grow to the largest name bound
+    const GLuint never = 800;
+    unsigned char px[16] = {0};
+    GLuint tex = 0;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    mgl_drain_errors();
+    glBindBuffer(GL_ARRAY_BUFFER, never);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_EQ_INT(glIsBuffer(never), GL_TRUE);
+    glBufferData(GL_ARRAY_BUFFER, 16, NULL, GL_STATIC_DRAW);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    glBeginQuery(GL_SAMPLES_PASSED, never + 1);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    glEndQuery(GL_SAMPLES_PASSED);
+    CHECK_EQ_INT(glIsQuery(never + 1), GL_TRUE);
+    glQueryCounter(never + 2, GL_TIMESTAMP);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    glBindSampler(0, never + 3);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glBindProgramPipeline(never + 4);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, never + 5);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_INVALID_OPERATION);
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    for (GLint n = 1; n <= 4; n++)
+    {
+        glTexImage2D(GL_TEXTURE_2D, 0, n, 1, 1, 0, GL_RED, GL_UNSIGNED_BYTE, px);
+        GLenum e = mgl_drain_errors();
+        CHECK_MSG(e == GL_NO_ERROR, "internal format %d: 0x%x", n, e);
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glDeleteTextures(1, &tex);
+
+    GLuint names[3] = { never, never + 1, never + 2 };
+
+    glDeleteBuffers(1, &names[0]);
+    glDeleteQueries(2, &names[1]);
+    closeCompat(c, &t);
+}
+
 #endif /* MGL_NO_COMPAT_PROFILE */

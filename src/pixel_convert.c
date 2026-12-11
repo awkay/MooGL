@@ -1159,6 +1159,17 @@ static void scatter_components(MGLTexel *t, GLenum format,
             break;
     }
     #undef PUT
+
+    // GL 4.6 compatibility 8.4.4.4: a luminance group becomes R, G and B,
+    // each the luminance. A destination with only red (LUMINANCE8 is kept as
+    // R8 and swizzled) stores the same red as before.
+    if (format == GL_LUMINANCE || format == GL_LUMINANCE_ALPHA)
+    {
+        for (int c = 1; c < 3; c++)
+        {
+            t->f[c] = t->f[0]; t->i[c] = t->i[0]; t->u[c] = t->u[0];
+        }
+    }
 }
 
 static GLboolean decode_plain(const GLubyte *s, GLenum format, GLenum type, MGLTexel *t)

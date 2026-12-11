@@ -28,8 +28,9 @@
  * core profile removed (glBegin, the matrix stacks, fixed-function lighting
  * and texturing, display lists, selection, the raster position) answers only
  * in a compatibility profile context, so a core context keeps the errors the
- * conformance suite expects. Build with -DMGL_NO_COMPAT_PROFILE for a driver
- * with none of it.
+ * conformance suite expects. docs/ai/core-profile-leniency.md lists what a
+ * core context still accepts, these two included, and why. Build with
+ * -DMGL_NO_COMPAT_PROFILE for a driver with none of it.
  */
 
 #if !defined(MGL_NO_COMPAT_PROFILE) && !defined(MGL_COMPAT_PROFILE)

@@ -50,6 +50,42 @@ enum {
     kBool, kInt, kFloat, kDouble, kInt64
 };
 
+void mglGetFramebufferAttachmentParameteriv(GLMContext ctx, GLenum target, GLenum attachment, GLenum pname, GLint *params);
+
+// The legacy *_BITS queries, answered from the attachments of the bound draw
+// framebuffer. GL 4.6 core E.2.2 removed them; a core context answers them
+// anyway (docs/ai/core-profile-leniency.md), and answers what is there rather
+// than 0.
+GLint mglFramebufferBits(GLMContext ctx, GLenum pname)
+{
+    GLint v = 0;
+    GLenum attachment, what;
+    GLenum err = STATE(error);
+
+    switch (pname)
+    {
+        case 0x0D52: /* GL_RED_BITS */ what = GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE; break;
+        case 0x0D53: /* GL_GREEN_BITS */ what = GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE; break;
+        case 0x0D54: /* GL_BLUE_BITS */ what = GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE; break;
+        case 0x0D55: /* GL_ALPHA_BITS */ what = GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE; break;
+        case 0x0D56: /* GL_DEPTH_BITS */ what = GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE; break;
+        default: what = GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE; break;
+    }
+
+    if (STATE(framebuffer))
+        attachment = pname == 0x0D56 /* GL_DEPTH_BITS */ ? GL_DEPTH_ATTACHMENT :
+                     pname == 0x0D57 /* GL_STENCIL_BITS */ ? GL_STENCIL_ATTACHMENT : GL_COLOR_ATTACHMENT0;
+    else
+        attachment = pname == 0x0D56 /* GL_DEPTH_BITS */ ? GL_DEPTH : pname == 0x0D57 /* GL_STENCIL_BITS */ ? GL_STENCIL : GL_BACK_LEFT;
+
+    ctx->error_suppress++;
+    mglGetFramebufferAttachmentParameteriv(ctx, GL_DRAW_FRAMEBUFFER, attachment, what, &v);
+    ctx->error_suppress--;
+    STATE(error) = err;
+
+    return v;
+}
+
 // set value based on type from ctx->state.var
 #define RET_TYPE_VAR(__TYPE__, __VALUE__) \
 switch(type) {  \
@@ -532,12 +568,12 @@ static void mglGet(GLMContext ctx, GLenum pname, GLuint type, void *data)
         case 0x0D38: RET_TYPE_VAR(type, max_projection_stack_depth); break; // GL_MAX_PROJECTION_STACK_DEPTH
         case 0x0D39: RET_TYPE_VAR(type, max_texture_stack_depth); break; // GL_MAX_TEXTURE_STACK_DEPTH
         case 0x0D51: RET_TYPE_VAR(type, index_bits); break; // GL_INDEX_BITS
-        case 0x0D52: RET_TYPE_VAR(type, red_bits); break; // GL_RED_BITS
-        case 0x0D53: RET_TYPE_VAR(type, green_bits); break; // GL_GREEN_BITS
-        case 0x0D54: RET_TYPE_VAR(type, blue_bits); break; // GL_BLUE_BITS
-        case 0x0D55: RET_TYPE_VAR(type, alpha_bits); break; // GL_ALPHA_BITS
-        case 0x0D56: RET_TYPE_VAR(type, depth_bits); break; // GL_DEPTH_BITS
-        case 0x0D57: RET_TYPE_VAR(type, stencil_bits); break; // GL_STENCIL_BITS
+        case 0x0D52: RET_TYPE_CONST(type, mglFramebufferBits(ctx, pname)); break; // GL_RED_BITS
+        case 0x0D53: RET_TYPE_CONST(type, mglFramebufferBits(ctx, pname)); break; // GL_GREEN_BITS
+        case 0x0D54: RET_TYPE_CONST(type, mglFramebufferBits(ctx, pname)); break; // GL_BLUE_BITS
+        case 0x0D55: RET_TYPE_CONST(type, mglFramebufferBits(ctx, pname)); break; // GL_ALPHA_BITS
+        case 0x0D56: RET_TYPE_CONST(type, mglFramebufferBits(ctx, pname)); break; // GL_DEPTH_BITS
+        case 0x0D57: RET_TYPE_CONST(type, mglFramebufferBits(ctx, pname)); break; // GL_STENCIL_BITS
         case 0x0D58: RET_TYPE_VAR(type, accum_red_bits); break; // GL_ACCUM_RED_BITS
         case 0x0D59: RET_TYPE_VAR(type, accum_green_bits); break; // GL_ACCUM_GREEN_BITS
         case 0x0D5A: RET_TYPE_VAR(type, accum_blue_bits); break; // GL_ACCUM_BLUE_BITS

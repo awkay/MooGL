@@ -1461,7 +1461,8 @@ static int depthOf(MGLMatrixStack *s)
     return s->depth + 1;
 }
 
-static GLint framebufferBits(GLMContext ctx, GLenum pname);
+// get.c: what the bound draw framebuffer has, for the legacy *_BITS queries
+GLint mglFramebufferBits(GLMContext ctx, GLenum pname);
 
 // Fills out with a legacy query's values. Returns how many, or 0 when the
 // name is not a legacy one.
@@ -1589,7 +1590,7 @@ static int legacyGet(GLMContext ctx, GLenum pname, GLdouble *out)
             out[0] = 1.0; out[1] = 64.0; return 2;
         case GL_RED_BITS: case GL_GREEN_BITS: case GL_BLUE_BITS: case GL_ALPHA_BITS:
         case GL_DEPTH_BITS: case GL_STENCIL_BITS:
-            out[0] = framebufferBits(ctx, pname); return 1;
+            out[0] = mglFramebufferBits(ctx, pname); return 1;
         case GL_ACCUM_RED_BITS: case GL_ACCUM_GREEN_BITS: case GL_ACCUM_BLUE_BITS: case GL_ACCUM_ALPHA_BITS:
         case GL_INDEX_BITS: case GL_AUX_BUFFERS:
             out[0] = 0; return 1;
@@ -1623,38 +1624,6 @@ static int legacyGet(GLMContext ctx, GLenum pname, GLdouble *out)
     }
 
     return mglCompatArrayQuery(ctx, pname, out);
-}
-
-void mglGetFramebufferAttachmentParameteriv(GLMContext ctx, GLenum target, GLenum attachment, GLenum pname, GLint *params);
-
-static GLint framebufferBits(GLMContext ctx, GLenum pname)
-{
-    GLint v = 0;
-    GLenum attachment, what;
-    GLenum err = STATE(error);
-
-    switch (pname)
-    {
-        case GL_RED_BITS: what = GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE; break;
-        case GL_GREEN_BITS: what = GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE; break;
-        case GL_BLUE_BITS: what = GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE; break;
-        case GL_ALPHA_BITS: what = GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE; break;
-        case GL_DEPTH_BITS: what = GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE; break;
-        default: what = GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE; break;
-    }
-
-    if (STATE(framebuffer))
-        attachment = pname == GL_DEPTH_BITS ? GL_DEPTH_ATTACHMENT :
-                     pname == GL_STENCIL_BITS ? GL_STENCIL_ATTACHMENT : GL_COLOR_ATTACHMENT0;
-    else
-        attachment = pname == GL_DEPTH_BITS ? GL_DEPTH : pname == GL_STENCIL_BITS ? GL_STENCIL : GL_BACK_LEFT;
-
-    ctx->error_suppress++;
-    mglGetFramebufferAttachmentParameteriv(ctx, GL_DRAW_FRAMEBUFFER, attachment, what, &v);
-    ctx->error_suppress--;
-    STATE(error) = err;
-
-    return v;
 }
 
 static void cGetDoublev(GLMContext ctx, GLenum pname, GLdouble *data)

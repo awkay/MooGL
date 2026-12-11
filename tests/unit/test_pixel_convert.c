@@ -680,6 +680,28 @@ TEST(convert, packed_bgra_upload_keeps_channel_order)
     CHECK_EQ_UINT(0xAA, out[3]);    /* alpha */
 }
 
+/* GL 4.6 compatibility 8.4.4.4: luminance unpacks to grey, L in each of R, G
+   and B. Into an RGBA8 texture it came out red: only R took L. */
+TEST(convert, luminance_upload_is_grey)
+{
+    GLubyte l = 0x40, la[2] = { 0x40, 0x80 };
+    GLubyte out[4] = {0};
+
+    CHECK(mglConvertPixelsToNative(&l, 1, GL_LUMINANCE, GL_UNSIGNED_BYTE,
+                                   out, 4, MGL_NF_RGBA8_UNORM, 1, 1) == GL_TRUE);
+    CHECK_EQ_UINT(0x40, out[0]);
+    CHECK_EQ_UINT(0x40, out[1]);
+    CHECK_EQ_UINT(0x40, out[2]);
+    CHECK_EQ_UINT(0xFF, out[3]);
+
+    CHECK(mglConvertPixelsToNative(la, 2, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE,
+                                   out, 4, MGL_NF_RGBA8_UNORM, 1, 1) == GL_TRUE);
+    CHECK_EQ_UINT(0x40, out[0]);
+    CHECK_EQ_UINT(0x40, out[1]);
+    CHECK_EQ_UINT(0x40, out[2]);
+    CHECK_EQ_UINT(0x80, out[3]);
+}
+
 /* An integer format takes the packed fields as integers, not as 0 or 1. */
 TEST(convert, packed_integer_upload_keeps_raw_fields)
 {

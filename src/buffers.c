@@ -1835,10 +1835,16 @@ void mglBindBuffer(GLMContext ctx, GLenum target, GLuint buffer)
 
     if (buffer)
     {
-        // core GL binds only names glGenBuffers handed out; ES binds any
+        // core GL binds only names glGenBuffers handed out (GL 4.6 core 6.1,
+        // E.2.2). The compatibility profile has no such error: "Buffer objects
+        // created by binding an unused name to any of the valid targets are
+        // formally equivalent" (GL 4.6 compatibility 6.1). ES binds any name.
         bool any_name = false;
+#ifdef MGL_COMPAT_CONTEXTS
+        any_name = ctx->compat != NULL;
+#endif
 #ifdef MGL_OGL_ES
-        any_name = ctx->es != NULL;
+        any_name = any_name || ctx->es != NULL;
 #endif
         ERROR_CHECK_RETURN(any_name || isBuffer(ctx, buffer) ||
                            (buffer < SHARED(buffer_table.current_name) && !isFreeName(&SHARED(buffer_table), buffer)),

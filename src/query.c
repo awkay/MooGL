@@ -41,6 +41,28 @@ bool isQueryName(GLMContext ctx, GLuint name)
     return searchHashTable(&ctx->state.query_table, name) != NULL;
 }
 
+// The query object BeginQuery or QueryCounter uses for id. Core GL takes
+// only names GenQueries or CreateQueries returned (GL 4.6 core 4.2.2). The
+// compatibility profile has no such error: "If id is an unused query object
+// name, the name is marked as used and associated with a new query object"
+// (GL 4.6 compatibility 4.2.2), so there an unused name makes one. ES, which
+// also runs on a compatibility context, keeps the core rule.
+static Query *queryToUse(GLMContext ctx, GLuint id)
+{
+    Query *q = findQuery(ctx, id);
+
+#ifdef MGL_COMPAT_CONTEXTS
+    bool any_name = ctx->compat != NULL;
+#ifdef MGL_OGL_ES
+    any_name = any_name && ctx->es == NULL;
+#endif
+    if (q == NULL && id && any_name)
+        q = newQuery(ctx, id);
+#endif
+
+    return q;
+}
+
 static int queryTargetIndex(GLenum target)
 {
     switch (target)
@@ -254,9 +276,9 @@ void mglBeginQueryIndexed(GLMContext ctx, GLenum target, GLuint index, GLuint id
             if (ctx->state.active_query[i][j] && ctx->state.active_query[i][j]->name == id)
                 ERROR_RETURN(GL_INVALID_OPERATION);
 
-    q = findQuery(ctx, id);
+    q = queryToUse(ctx, id);
 
-    // zero, a name glGenQueries never gave, or one since deleted
+    // zero, a name glGenQueries never gave (core), or one since deleted
     ERROR_CHECK_RETURN(q, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(q->target == 0 || q->target == target, GL_INVALID_OPERATION);
 
@@ -323,7 +345,7 @@ void mglQueryCounter(GLMContext ctx, GLuint id, GLenum target)
 
     ERROR_CHECK_RETURN(target == GL_TIMESTAMP, GL_INVALID_ENUM);
 
-    q = findQuery(ctx, id);
+    q = queryToUse(ctx, id);
 
     ERROR_CHECK_RETURN(q, GL_INVALID_OPERATION);
     ERROR_CHECK_RETURN(q->active == GL_FALSE, GL_INVALID_OPERATION);
