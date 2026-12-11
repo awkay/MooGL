@@ -128,9 +128,6 @@ static MGLShareGroup *joinShareGroup(GLMContext ctx, GLMContext share)
 
     // a context on its own skips the locking; from the second one on, the
     // tables can be used from several threads at once
-    if (g->context_count >= 2)
-        __atomic_store_n(&g->has_had_company, true, __ATOMIC_RELAXED);
-
     if (g->context_count == 2)
     {
         HashTable *tables[] = { &g->buffer_table, &g->texture_table, &g->shader_table,
@@ -145,9 +142,16 @@ static MGLShareGroup *joinShareGroup(GLMContext ctx, GLMContext share)
     // every draw takes the checking path for the CPU copies it reads. Only
     // ever raised (every writer stores UINT64_MAX or does an atomic max), so a
     // store racing a draw or a staged write on another thread is harmless.
+    // Likewise, from the second context on, a bind in any context of the
+    // group may have to show another's changes (mglNoteBind). Set here, under
+    // the lock that every shared lookup takes from now on, so a bind ordered
+    // after another context's change sees it; never cleared.
     if (g->context_count >= 2)
         for (GLuint i = 0; i < g->context_count; i++)
+        {
             __atomic_store_n(&g->contexts[i]->cpu_lag_epoch, UINT64_MAX, __ATOMIC_RELAXED);
+            __atomic_store_n(&g->contexts[i]->bind_stamps, true, __ATOMIC_RELAXED);
+        }
 
     pthread_mutex_unlock(&g->lock);
 

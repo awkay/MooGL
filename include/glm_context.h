@@ -2036,8 +2036,6 @@ typedef struct MGLShareGroup_t {
     pthread_mutex_t lock;
     GLMContext *contexts;
     GLuint context_count;
-    // has had two contexts at once: binds stamp objects from then on (mglNoteBind)
-    bool has_had_company;
     // buffers with a busy record: draws skip the range bookkeeping when 0
     GLuint busy_buffers;
 
@@ -2306,6 +2304,10 @@ typedef struct GLMContextRec_t {
     // UINT64_MAX in every context of a group of two or more, where another
     // context can stage a write or make a buffer shader-writable.
     uint64_t    cpu_lag_epoch;
+    // In a share group that has had two contexts at once: binds stamp what
+    // they bind (mglNoteBind). Kept here, in memory only this context's
+    // thread touches per bind, rather than read from the share group.
+    bool        bind_stamps;
 
     struct {
         GLuint pipelines_built;
@@ -2351,9 +2353,10 @@ typedef struct GLMContextRec_t {
 // stamps the object from one clock for the whole process, so stamps compare
 // across the contexts that share a texture; a waiting invalidation spares an
 // attachment stamped after it was made. Only in a share group that has had a
-// second context: before that there is no other context's change to show, so
-// a context on its own keeps its invalidations whatever it binds. A test and
-// a store per bind call, nothing per draw.
+// second context (ctx->bind_stamps): before that there is no other context's
+// change to show, so a context on its own keeps its invalidations whatever it
+// binds. A test and a store per bind call, nothing per draw. Stamps are
+// stored and read as relaxed atomics: two threads may bind one texture.
 extern GLuint64 mgl_bind_clock;
 
 static inline GLuint64 mglBindClockNow(void)
@@ -2363,8 +2366,13 @@ static inline GLuint64 mglBindClockNow(void)
 
 static inline void mglNoteBind(GLMContext ctx, GLuint64 *bound_at)
 {
-    if (ctx->state.share && __atomic_load_n(&ctx->state.share->has_had_company, __ATOMIC_RELAXED))
-        *bound_at = __atomic_add_fetch(&mgl_bind_clock, 1, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&ctx->bind_stamps, __ATOMIC_RELAXED))
+        __atomic_store_n(bound_at, __atomic_add_fetch(&mgl_bind_clock, 1, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+}
+
+static inline GLuint64 mglBoundAt(const GLuint64 *bound_at)
+{
+    return __atomic_load_n(bound_at, __ATOMIC_RELAXED);
 }
 
 

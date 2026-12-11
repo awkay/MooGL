@@ -15878,9 +15878,10 @@ static bool unitTakesAtomics(GLMContext ctx, int unit)
 static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
 {
     if (a->textarget == GL_RENDERBUFFER)
-        return a->buf.rbo && (a->buf.rbo->bound_at > since || (a->buf.rbo->tex && a->buf.rbo->tex->bound_at > since));
+        return a->buf.rbo && (mglBoundAt(&a->buf.rbo->bound_at) > since ||
+                              (a->buf.rbo->tex && mglBoundAt(&a->buf.rbo->tex->bound_at) > since));
 
-    return a->buf.tex && a->buf.tex->bound_at > since;
+    return a->buf.tex && mglBoundAt(&a->buf.tex->bound_at) > since;
 }
 
 // The attachments of the pass _renderPassDescriptor describes on fb whose
@@ -15889,7 +15890,7 @@ static bool attachmentBoundSince(const FBOAttachment *a, GLuint64 since)
 {
     uint32_t bits = 0;
 
-    if (fb->bound_at > since)
+    if (mglBoundAt(&fb->bound_at) > since)
         return ~0u;
 
     for (int i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
