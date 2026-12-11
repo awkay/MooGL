@@ -279,13 +279,15 @@ Set these when starting a program. Variables starting `MTL_` are Apple's Metal s
 
 For programs limited by fill rate, `MGL_RENDER_SCALE=0.67` (any factor from 0.5 to 1) makes MooGL draw the window's default framebuffer at that fraction of the window's size in pixels. Each frame is upscaled into the window with MetalFX's spatial scaler. The program is told the smaller size (`glfwGetFramebufferSize` and the framebuffer-size callback), so programs that size their own render targets from the window shrink the whole frame. At 0.67 that is 0.44 times the pixels.
 
+It works only for programs that size their drawing from that reported size, `glfwGetFramebufferSize` or the framebuffer-size callback. A program that takes its size from the window, the content scale, its own resolution setting or the display mode sets a viewport larger than the framebuffer. Only the lower-left part of each frame then reaches the window, so its picture and menus come out enlarged, misplaced and partly off screen. Project Zomboid is one such program: do not set `MGL_RENDER_SCALE` for it.
+
 `MGL_RENDER_SCALE_FILTER=linear` upscales with bilinear filtering instead. It is cheaper and softer, and it is also used where MetalFX is missing.
 
 Limits:
 - **Supported windowing layers.** Only programs that open their window through MooGL's GLFW (and raylib) can use it. SDL, SFML, GLUT, CGL and the drop-in framework ignore the variable.
 - **Text and UI.** These are drawn small and upscaled with everything else, so they are softer than at full resolution.
 - **Reading the window.** `glReadPixels`, `glBlitFramebuffer` and `glCopyTexImage` from the window see the smaller framebuffer.
-- **Coordinates.** Window coordinates (cursor position, window size, content scale) stay in points. A program that converts the cursor to framebuffer pixels with the content scale rather than the framebuffer-to-window ratio picks the wrong pixel. A program that sizes its UI from the content scale draws it larger.
+- **Coordinates.** Window coordinates (cursor position, window size, content scale) stay in points, so they no longer match the framebuffer. A program that converts the cursor to framebuffer pixels with the content scale rather than the framebuffer-to-window ratio picks the wrong pixel.
 - **Cost.** The scaler costs about 0.8 ms of GPU a frame at 2560x1600 on an M1 Pro. A program whose GPU frame at full size is short gains little or loses.
 - **Exactness and transparency.** MetalFX writes alpha 1 and can shift a saturated colour by 1/255. A window that asked for a transparent surface is upscaled with bilinear filtering instead, which keeps its alpha.
 - **Factor format.** Write the factor with a decimal point whatever the locale (`0.67`, never `0,67`). A value that is refused is reported on stderr, and the window is not scaled.
