@@ -347,18 +347,16 @@ void mglFreeProgram(GLMContext ctx, Program *ptr)
     free(ptr->log);
     ptr->log = NULL;
 
-    // the buffers plain uniforms keep their values in
+    // the buffers plain uniforms keep their values in, one a uniform, at its
+    // first location
     for (int l = 0; l < MAX_UNIFORM_LOCATIONS; l++)
     {
-        Buffer *buf = ptr->uniform_constants.buffers[l].buf;
+        Buffer *buf = ptr->uniform_constants.buf[l];
 
         if (buf == NULL)
             continue;
 
-        for (int k = l; k < MAX_UNIFORM_LOCATIONS; k++)
-            if (ptr->uniform_constants.buffers[k].buf == buf)
-                ptr->uniform_constants.buffers[k].buf = NULL;
-
+        ptr->uniform_constants.buf[l] = NULL;
         mglReleaseBufferStorage(ctx, buf);
         free(buf);
     }

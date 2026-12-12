@@ -173,20 +173,20 @@ GPU_TEST(plain_uniforms, an_array_of_structs_reads_each_element)
 // and the draw found nothing bound for them.
 GPU_TEST(plain_uniforms, an_explicit_location_at_the_top_leaves_room_below)
 {
-    static const char *fs =
-        "#version 430 core\n"
-        "layout(location = 1023) uniform float top;\n"
-        "uniform float a;\n"
-        "uniform vec2 b[2];\n"
-        "out vec4 o;\n"
-        "void main() { o = vec4(top, a, b[1].x, 1.0); }\n";
-    GLint max_loc = 0, la, lb;
+    GLint max_loc = 0, la, lb, top;
     GLuint prog;
     unsigned char c[4] = { 0 };
-    char log[2048];
+    char fs[512], log[2048];
 
     glGetIntegerv(GL_MAX_UNIFORM_LOCATIONS, &max_loc);
-    if (max_loc != 1024) SKIP("the shader is written for 1024 locations");
+    top = max_loc - 1;
+    snprintf(fs, sizeof fs,
+             "#version 430 core\n"
+             "layout(location = %d) uniform float top;\n"
+             "uniform float a;\n"
+             "uniform vec2 b[2];\n"
+             "out vec4 o;\n"
+             "void main() { o = vec4(top, a, b[1].x, 1.0); }\n", top);
 
     prog = mgl_build_program(VS, fs, log, sizeof log);
     CHECK_MSG(prog != 0, "program did not build: %s", log);
@@ -195,13 +195,72 @@ GPU_TEST(plain_uniforms, an_explicit_location_at_the_top_leaves_room_below)
 
     la = glGetUniformLocation(prog, "a");
     lb = glGetUniformLocation(prog, "b");
-    CHECK_MSG(la >= 0 && la < 1023 && lb >= 0 && lb + 1 < 1023 && (la < lb || la > lb + 1),
-              "a at %d and b at %d do not fit below 1023 apart", la, lb);
+    CHECK_MSG(la >= 0 && la < top && lb >= 0 && lb + 1 < top && (la < lb || la > lb + 1),
+              "a at %d and b at %d do not fit below %d apart", la, lb, top);
 
     glUseProgram(prog);
-    glUniform1f(1023, 1.0f);
+    glUniform1f(top, 1.0f);
     glUniform1f(la, 0.5f);
     glUniform2f(lb + 1, 0.25f, 0.0f);
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK(drawCentre(prog, c));
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+    CHECK_MSG(c[0] > 250 && abs(c[1] - 128) <= 2 && abs(c[2] - 64) <= 2,
+              "drew %d,%d,%d, want 255,128,64", c[0], c[1], c[2]);
+
+    glUseProgram(0);
+    glDeleteProgram(prog);
+}
+
+// Viewpoint's atmospheric_light pack's light program needs up to about 1,060
+// locations and failed to link at 1024, the GL 4.6 minimum, which was all
+// MooGL offered.
+// The locations here run to 3,001: two arrays of 1,000, one a stage so
+// neither stage holds more than its 1,024 components (GL 4.6 section 7.6),
+// and a uniform at location 3000, and every one reaches the draw.
+GPU_TEST(plain_uniforms, a_program_using_more_than_1024_locations_links_and_draws)
+{
+    static const char *vs =
+        "#version 430 core\n"
+        "layout(location = 0) in vec2 p;\n"
+        "uniform float va[1000];\n"
+        "out float v;\n"
+        "void main() { v = va[0] + va[999]; gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *fs =
+        "#version 430 core\n"
+        "uniform float fa[1000];\n"
+        "layout(location = 3000) uniform float far;\n"
+        "in float v;\n"
+        "out vec4 o;\n"
+        "void main() { o = vec4(far, fa[0] + fa[999], v, 1.0); }\n";
+    GLint max_loc = 0, lva, lfa;
+    GLuint prog;
+    unsigned char c[4] = { 0 };
+    char log[2048] = "";
+
+    glGetIntegerv(GL_MAX_UNIFORM_LOCATIONS, &max_loc);
+    CHECK_MSG(max_loc > 3000, "GL_MAX_UNIFORM_LOCATIONS is %d", max_loc);
+
+    prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+
+    if (!prog) return;
+
+    lva = glGetUniformLocation(prog, "va");
+    lfa = glGetUniformLocation(prog, "fa");
+    CHECK_EQ_INT(glGetUniformLocation(prog, "far"), 3000);
+    CHECK_MSG(lva >= 0 && lfa >= 0 && (lva + 1000 <= lfa || lfa + 1000 <= lva) &&
+              lva + 1000 <= 3000 && lfa + 1000 <= 3000,
+              "va at %d and fa at %d overlap or reach 3000", lva, lfa);
+    CHECK_EQ_INT(glGetUniformLocation(prog, "va[999]"), lva + 999);
+    CHECK_EQ_INT(glGetUniformLocation(prog, "fa[999]"), lfa + 999);
+
+    glUseProgram(prog);
+    glUniform1f(lva, 0.125f);
+    glUniform1f(lva + 999, 0.125f);
+    glUniform1f(lfa, 0.25f);
+    glUniform1f(lfa + 999, 0.25f);
+    glUniform1f(3000, 1.0f);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
     CHECK(drawCentre(prog, c));
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);

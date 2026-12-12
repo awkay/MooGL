@@ -927,8 +927,8 @@ GPU_TEST(geometry_shader, pipeline_without_a_vertex_stage_is_an_error)
     glDeleteProgram(fs);
 }
 
-// A geometry stage may use every one of the GL_MAX_UNIFORM_LOCATIONS
-// locations. The link counted one too many and refused it.
+// A geometry stage may use all 1024 locations GL 4.6 guarantees. The link
+// counted one too many and refused it.
 GPU_TEST(geometry_shader, uniforms_fill_every_location)
 {
     static const char *VS =

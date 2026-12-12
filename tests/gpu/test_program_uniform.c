@@ -983,20 +983,20 @@ GPU_TEST(program_uniform, running_out_of_locations_fails_the_link)
     static const char *VS =
         "#version 430 core\n"
         "void main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n";
-    static const char *FS =
-        "#version 430 core\n"
-        "layout(location = 0) uniform float all_of_them[1024];\n"
-        "uniform float one_more;\n"
-        "out vec4 o;\n"
-        "void main() { o = vec4(all_of_them[1023] + one_more); }\n";
-    char log[2048] = { 0 };
+    char fs[512], log[2048] = { 0 };
     GLint max = 0;
     GLuint prog;
 
     glGetIntegerv(GL_MAX_UNIFORM_LOCATIONS, &max);
-    CHECK_EQ_INT(max, 1024);
+    CHECK_MSG(max >= 1024, "GL_MAX_UNIFORM_LOCATIONS is %d, below GL 4.6's 1024", max);
+    snprintf(fs, sizeof fs,
+             "#version 430 core\n"
+             "layout(location = 0) uniform float all_of_them[%d];\n"
+             "uniform float one_more;\n"
+             "out vec4 o;\n"
+             "void main() { o = vec4(all_of_them[%d] + one_more); }\n", max, max - 1);
 
-    prog = mgl_build_program(VS, FS, log, sizeof log);
+    prog = mgl_build_program(VS, fs, log, sizeof log);
     CHECK_MSG(prog == 0, "linked although no location was left");
     if (prog)
         glDeleteProgram(prog);

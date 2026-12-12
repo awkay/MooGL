@@ -1693,7 +1693,7 @@ static bool writeStructLeaf(GLMContext ctx, Program *pptr, SpirvResource *res,
     if (owner < 0 || owner >= MAX_UNIFORM_LOCATIONS || res->block_size <= 0)
         return false;
 
-    buf = pptr->uniform_constants.buffers[owner].buf;
+    buf = pptr->uniform_constants.buf[owner];
 
     if (buf == NULL)
     {
@@ -1702,7 +1702,7 @@ static bool writeStructLeaf(GLMContext ctx, Program *pptr, SpirvResource *res,
         if (buf == NULL)
             return false;
 
-        pptr->uniform_constants.buffers[owner].buf = buf;
+        pptr->uniform_constants.buf[owner] = buf;
     }
 
     // the whole struct has to be there before a member lands in the middle
@@ -1919,7 +1919,7 @@ static bool driverUniformHolds(Program *pptr, GLint location, const void *value,
     if (res->array_size <= 1 && size > glTypeSizeBytes(res->gl_type))
         return false;
 
-    buf = pptr->uniform_constants.buffers[location].buf;
+    buf = pptr->uniform_constants.buf[location];
 
     return buf && buf->data.buffer_data && (size_t)size <= (size_t)buf->size &&
            !memcmp((const void *)buf->data.buffer_data, value, (size_t)size);
@@ -2132,13 +2132,13 @@ static void programUniformWritePlain(GLMContext ctx, Program *pptr, GLint locati
         location = (GLint)res->location;
     }
 
-    buf = pptr->uniform_constants.buffers[location].buf;
+    buf = pptr->uniform_constants.buf[location];
 
     if (buf == NULL)
     {
         buf = newBuffer(ctx, GL_UNIFORM_BUFFER, location);
         ERROR_CHECK_RETURN(buf, GL_OUT_OF_MEMORY);
-        pptr->uniform_constants.buffers[location].buf = buf;
+        pptr->uniform_constants.buf[location] = buf;
     }
 
     {
@@ -2262,16 +2262,12 @@ void mglResetProgramUniforms(GLMContext ctx, Program *pptr)
 {
     for (int l = 0; l < MAX_UNIFORM_LOCATIONS; l++)
     {
-        Buffer *buf = pptr->uniform_constants.buffers[l].buf;
-        bool first = true;
+        Buffer *buf = pptr->uniform_constants.buf[l];
 
         pptr->uniform_constants.elem_size[l] = 0;
 
-        // an array's buffer is shared by the locations of its elements
-        for (int k = 0; buf && k < l && first; k++)
-            first = pptr->uniform_constants.buffers[k].buf != buf;
-
-        if (buf == NULL || !first || buf->data.buffer_data == 0 || buf->size <= 0)
+        // an array's buffer is at its first element's location only
+        if (buf == NULL || buf->data.buffer_data == 0 || buf->size <= 0)
             continue;
 
         void *zeros = calloc(1, (size_t)buf->size);
@@ -2306,7 +2302,7 @@ Buffer *programUniformDefaultBuffer(GLMContext ctx, Program *pptr, GLint locatio
     if (location < 0 || location >= MAX_UNIFORM_LOCATIONS)
         return NULL;
 
-    buf = pptr->uniform_constants.buffers[location].buf;
+    buf = pptr->uniform_constants.buf[location];
 
     if (buf)
         return buf;
@@ -2316,7 +2312,7 @@ Buffer *programUniformDefaultBuffer(GLMContext ctx, Program *pptr, GLint locatio
     if (buf == NULL)
         return NULL;
 
-    pptr->uniform_constants.buffers[location].buf = buf;
+    pptr->uniform_constants.buf[location] = buf;
 
     bytes = defaultUniformBytes(pptr, location);
     zeros = calloc(1, bytes);
@@ -3481,7 +3477,7 @@ static void getUniformFrom(GLMContext ctx, Program *pp, GLint location,
     GLint element = 0;
     SpirvResource *res = plainUniformByLocation(pp, location, &element);
     GLint base = res ? (GLint)res->location : location;
-    const Buffer *buf = pp->uniform_constants.buffers[base].buf;
+    const Buffer *buf = pp->uniform_constants.buf[base];
     size_t stored = pp->uniform_constants.elem_size[base] ? pp->uniform_constants.elem_size[base]
                                                          : sizeof(GLfloat);
     size_t per = res ? storedElementSize(pp, res) : 0;
@@ -3501,7 +3497,7 @@ static void getUniformFrom(GLMContext ctx, Program *pp, GLint location,
         {
             GLint owner = (GLint)res->binding;
 
-            buf = (owner >= 0 && owner < MAX_UNIFORM_LOCATIONS) ? pp->uniform_constants.buffers[owner].buf : NULL;
+            buf = (owner >= 0 && owner < MAX_UNIFORM_LOCATIONS) ? pp->uniform_constants.buf[owner] : NULL;
             have = (buf && buf->data.buffer_data) ? (size_t)buf->size : 0;
             at = (size_t)res->offset + (size_t)element * (size_t)res->array_stride;
             width = 2;
@@ -3540,7 +3536,7 @@ static void getUniformFrom(GLMContext ctx, Program *pp, GLint location,
     {
         GLint owner = (GLint)res->binding;
 
-        buf = (owner >= 0 && owner < MAX_UNIFORM_LOCATIONS) ? pp->uniform_constants.buffers[owner].buf : NULL;
+        buf = (owner >= 0 && owner < MAX_UNIFORM_LOCATIONS) ? pp->uniform_constants.buf[owner] : NULL;
         have = (buf && buf->data.buffer_data) ? (size_t)buf->size : 0;
         per = (size_t)glTypeSizeBytes(res->gl_type);
         offset = (size_t)res->offset + (size_t)element * (size_t)res->array_stride;

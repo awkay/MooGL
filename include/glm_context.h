@@ -466,11 +466,17 @@ typedef struct BufferBase_t {
 // plain uniforms are stored by their layout location, which GL lets run well
 // past the number of buffer binding points
 // what GL_MAX_UNIFORM_LOCATIONS reports; the table holds more, and MGL's
-// own uniforms live past it so they never take one the application can use
-#define MGL_GL_UNIFORM_LOCATIONS 1024
+// own uniforms live past it so they never take one the application can use.
+// glslang keeps a location in 12 bits, 4095 meaning none, and numbers MGL's
+// own uniforms after the application's, so all of them, the 128 included,
+// have to fit below 4095: past it a number wraps onto location 0 and the link
+// fails. Every program holds the table, 9 bytes a location (36 KB).
+#define MGL_GL_UNIFORM_LOCATIONS 3967
 #define MAX_UNIFORM_LOCATIONS   (MGL_GL_UNIFORM_LOCATIONS + 128)
 typedef struct UniformConstants_t {
-    BufferBaseTarget    buffers[MAX_UNIFORM_LOCATIONS];
+    // the buffer a location's value lives in; an array's or a struct's lives
+    // at its first location only, so no buffer is in two places
+    Buffer             *buf[MAX_UNIFORM_LOCATIONS];
     // 4 for float/int uniforms, 8 for double ones. Without this a readback
     // cannot tell stored doubles from stored floats.
     GLubyte             elem_size[MAX_UNIFORM_LOCATIONS];

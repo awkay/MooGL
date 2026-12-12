@@ -2449,13 +2449,15 @@ static void runBytes(id<MTLComputeCommandEncoder> enc, NSUInteger n)
         if (count)
         {
             BufferBaseTarget *buffers;
+            Buffer **plain = NULL;
             int buffers_to_be_mapped = count;
 
             buffers = ctx->state.buffer_base[gl_buffer_type].buffers;
 
-            // plain uniform values belong to the program
+            // plain uniform values belong to the program, a buffer a location
+            // with no offset or size
             if (gl_buffer_type == _UNIFORM_CONSTANT && ctx->state.program)
-                buffers = ctx->state.program->uniform_constants.buffers;
+                plain = ctx->state.program->uniform_constants.buf;
             
             for (int i=0; buffers_to_be_mapped; i++)
             {
@@ -2516,7 +2518,7 @@ static void runBytes(id<MTLComputeCommandEncoder> enc, NSUInteger n)
                         GLuint slot_binding = per_element ? res->element_binding[e] : spirv_binding;
                         bool stand_in = false;
 
-                        buf = buffers[slot_binding].buf;
+                        buf = plain ? plain[slot_binding] : buffers[slot_binding].buf;
 
                         // a uniform the app never set is not an error in GL
                         if (buf == NULL && spvc_type == SPVC_RESOURCE_TYPE_UNIFORM_CONSTANT)
@@ -2550,8 +2552,8 @@ static void runBytes(id<MTLComputeCommandEncoder> enc, NSUInteger n)
                         buffer_map->buffers[buffer_map->count].attribute_mask = 0; // non attribute.. no bits set
                         buffer_map->buffers[buffer_map->count].buffer_base_index = base_slot + (GLuint)e;
                         buffer_map->buffers[buffer_map->count].buf = buf;
-                        buffer_map->buffers[buffer_map->count].offset = stand_in ? 0 : buffers[slot_binding].offset;
-                        buffer_map->buffers[buffer_map->count].size = stand_in ? 0 : buffers[slot_binding].size;
+                        buffer_map->buffers[buffer_map->count].offset = stand_in || plain ? 0 : buffers[slot_binding].offset;
+                        buffer_map->buffers[buffer_map->count].size = stand_in || plain ? 0 : buffers[slot_binding].size;
                         buffer_map->buffers[buffer_map->count].stand_in = stand_in;
                         buffer_map->buffers[buffer_map->count].read_only = res->read_only;
                         // a storage block's unrounded size, which is where
