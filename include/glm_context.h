@@ -1189,15 +1189,12 @@ typedef struct Shader_t {
 #define MGL_FN_PAGE_CHECKS       0x1    // gl_MGLPageChecks: storage images' sparse-page checks (mglFenceMsl)
 #define MGL_FN_CLIP_ZERO_TO_ONE  0x2    // gl_MGLClipZeroToOne: SPIRV-Cross's depth fix-up left out (glClipControl)
 #define MGL_FN_TEX_WRAP          0x4    // gl_MGLTexWrap: the texture-parameter wrapper around sampling (mglFenceTexWrap)
-// gl_MGLCoverageVariant: the fragment stage's sample mask and alpha test
-// (coverageGuards in program.c); per draw, outside the pipeline key
-// (fragmentDrawMacros in MGLRenderer.m)
-#define MGL_FN_COVERAGE          0x8
+// Reserved, defined by the branch that brings it, so it cannot collide:
+//   0x8 MGL_FN_COVERAGE  gl_MGLCoverageVariant  alpha-test coverage (per draw, outside the key)
 // That is all four bits; a fifth macro needs MGL_MSL_FENCES widened first.
-#define MGL_FN_MACRO_COUNT       4      // at most 4: the MGL_MSL_FENCES flags take 4 bits
+#define MGL_FN_MACRO_COUNT       3      // at most 4: the MGL_MSL_FENCES flags take 4 bits
 #define MGL_FN_MACROS            ((1u << MGL_FN_MACRO_COUNT) - 1)
-#define MGL_COVERAGE_MACRO       "gl_MGLCoverageVariant"
-#define MGL_FN_MACRO_NAMES       { "gl_MGLPageChecks", "gl_MGLClipZeroToOne", "gl_MGLTexWrap", MGL_COVERAGE_MACRO }
+#define MGL_FN_MACRO_NAMES       { "gl_MGLPageChecks", "gl_MGLClipZeroToOne", "gl_MGLTexWrap" }
 #define MGL_FN_MACRO_PREFIX      "gl_MGL"   // every fence macro's, see above
 // the KHR_debug id of the report of a variant that could not be compiled
 // (functionFor:macros:): told once per function and macro set
@@ -1217,7 +1214,6 @@ void mglDebugEmit(struct GLMContextRec_t *ctx, GLenum source, GLenum type, GLuin
 #define MGL_MSL_PAGE_CHECKS      MGL_MSL_FENCES(MGL_FN_PAGE_CHECKS)        // 0x10
 #define MGL_MSL_CLIP_ZERO_TO_ONE MGL_MSL_FENCES(MGL_FN_CLIP_ZERO_TO_ONE)   // 0x20
 #define MGL_MSL_TEX_WRAP         MGL_MSL_FENCES(MGL_FN_TEX_WRAP)           // 0x40
-#define MGL_MSL_COVERAGE         MGL_MSL_FENCES(MGL_FN_COVERAGE)           // 0x80
 
 typedef struct Spirv_t {
     GLuint stage;
@@ -2083,7 +2079,6 @@ enum {
     dirtyAlphaState,
     dirtyImageUnit,
     dirtyBufferBase,
-    dirtyCoverage,
     maxDirtyState,
     dirtyAllBit = 31
 };
@@ -2103,9 +2098,6 @@ enum {
 #define DIRTY_ALPHA_STATE   (0x1 << dirtyAlphaState)
 #define DIRTY_IMAGE_UNIT_STATE   (0x1 << dirtyImageUnit)
 #define DIRTY_BUFFER_BASE_STATE   (0x1 << dirtyBufferBase)
-// the alpha test alone changed: the fragment function's coverage variant may
-// be needed or not, and nothing else the pipeline is made from moved
-#define DIRTY_COVERAGE  (0x1 << dirtyCoverage)
 #define DIRTY_ALL_BIT   ((unsigned)0x1 << dirtyAllBit)    // so we know the dirty all was set.
 #define DIRTY_ALL       (0xFFFFFFFF)
 
@@ -2575,7 +2567,6 @@ typedef struct GLMContextRec_t {
         GLuint atomic_orderings;
         GLuint fn_variant_compiles;
         GLuint image_buffer_stand_ins;  // kept for reuse now (imageBufferStandIn:)
-        GLuint coverage_swaps;
     } stats;
 
 
@@ -2714,7 +2705,6 @@ enum {
     MGL_STAT_FN_VARIANT_COMPILES,   // stage functions compiled again with a macro set (functionFor:macros:), failures included
     MGL_STAT_FN_VARIANTS_LIVE,      // of those, the ones alive now, in every context of the process (not a running count)
     MGL_STAT_IMAGE_BUFFER_STAND_INS, // stand-ins for empty imageBuffer units this context keeps for reuse (not a running count)
-    MGL_STAT_COVERAGE_SWAPS,        // draws that took the other of their memo entry's two pipelines (plain, coverage variant)
 
     // test-only switches, for MGLset. A fixed base, so that a counter added
     // above does not move them: a test or tool built against an older header
