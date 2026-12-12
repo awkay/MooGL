@@ -4406,4 +4406,246 @@ GPU_TEST(compat_profile, compat_context_binds_names_it_never_generated)
     closeCompat(c, &t);
 }
 
+// --- fixed-function flat shading: the provoking vertex (compatibility 13.6) ---
+
+// One shape per mode, in pixels of the W x H target, and per primitive a
+// pixel inside it with the vertex Table 13.2 makes provoking under each
+// convention (vertices counted from 0). Quads follow the last-vertex rule
+// whatever the convention (QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION is FALSE),
+// and a polygon's is its first.
+typedef struct {
+    int x, y, first, last;
+} FlatPrim;
+
+typedef struct {
+    GLenum mode;
+    const char *name;
+    int n;
+    GLfloat v[10][2];
+    int prims;
+    FlatPrim p[4];
+} FlatShape;
+
+static const FlatShape FLAT_SHAPES[] = {
+    { GL_TRIANGLES, "triangles", 6, { { 2, 2 }, { 14, 2 }, { 2, 14 }, { 18, 18 }, { 30, 18 }, { 18, 30 } },
+      2, { { 6, 6, 0, 2 }, { 22, 22, 3, 5 } } },
+    { GL_TRIANGLE_STRIP, "a triangle strip", 5, { { 2, 4 }, { 2, 28 }, { 14, 4 }, { 14, 28 }, { 26, 4 } },
+      3, { { 6, 12, 0, 2 }, { 10, 20, 1, 3 }, { 18, 12, 2, 4 } } },
+    { GL_TRIANGLE_FAN, "a triangle fan", 5, { { 16, 2 }, { 2, 20 }, { 10, 30 }, { 22, 30 }, { 30, 20 } },
+      3, { { 9, 17, 1, 2 }, { 16, 20, 2, 3 }, { 22, 17, 3, 4 } } },
+    { GL_QUADS, "quads", 8,
+      { { 2, 2 }, { 14, 2 }, { 14, 14 }, { 2, 14 }, { 18, 18 }, { 30, 18 }, { 30, 30 }, { 18, 30 } },
+      2, { { 8, 8, 3, 3 }, { 24, 24, 7, 7 } } },
+    { GL_QUAD_STRIP, "a quad strip", 6, { { 2, 2 }, { 2, 30 }, { 14, 2 }, { 14, 30 }, { 28, 2 }, { 28, 30 } },
+      2, { { 8, 16, 3, 3 }, { 21, 16, 5, 5 } } },
+    { GL_POLYGON, "a polygon", 5, { { 16, 2 }, { 30, 12 }, { 24, 30 }, { 8, 30 }, { 2, 12 } },
+      1, { { 16, 17, 0, 0 } } },
+    { GL_LINES, "lines", 4, { { 2.5f, 8.5f }, { 29.5f, 8.5f }, { 2.5f, 24.5f }, { 29.5f, 24.5f } },
+      2, { { 15, 8, 0, 1 }, { 15, 24, 2, 3 } } },
+    { GL_LINE_STRIP, "a line strip", 3, { { 4.5f, 6.5f }, { 27.5f, 6.5f }, { 27.5f, 27.5f } },
+      2, { { 15, 6, 0, 1 }, { 27, 16, 1, 2 } } },
+    { GL_LINE_LOOP, "a line loop", 4, { { 4.5f, 4.5f }, { 27.5f, 4.5f }, { 27.5f, 27.5f }, { 4.5f, 27.5f } },
+      4, { { 15, 4, 0, 1 }, { 27, 15, 1, 2 }, { 15, 27, 2, 3 }, { 4, 15, 3, 0 } } },
+};
+
+static void flatColour(int k, GLubyte c[4])
+{
+    c[0] = (GLubyte)(20 + 25 * k);
+    c[1] = (GLubyte)(230 - 20 * k);
+    c[2] = (GLubyte)(60 + 17 * k);
+    c[3] = 255;
+}
+
+// how: 0 glDrawArrays from a buffer, 1 glDrawElements with an element buffer,
+// 2 glMultiDrawArrays, 3 glBegin and glEnd
+static void flatDraw(const FlatShape *s, int how)
+{
+    MdVertex v[10];
+    GLushort ix[10];
+    GLuint vbo, ibo;
+    const GLint first = 0;
+    const GLsizei count = s->n;
+
+    for (int k = 0; k < s->n; k++)
+    {
+        v[k].x = s->v[k][0] / (W / 2) - 1.0f;
+        v[k].y = s->v[k][1] / (H / 2) - 1.0f;
+        flatColour(k, v[k].c);
+        ix[k] = (GLushort)k;
+    }
+
+    if (how == 3)
+    {
+        glBegin(s->mode);
+        for (int k = 0; k < s->n; k++)
+        {
+            glColor4ub(v[k].c[0], v[k].c[1], v[k].c[2], v[k].c[3]);
+            glVertex2f(v[k].x, v[k].y);
+        }
+        glEnd();
+        return;
+    }
+
+    vbo = mdBuffer(v, (GLsizeiptr)(sizeof v[0] * (size_t)s->n));
+    if (how == 1)
+    {
+        glGenBuffers(1, &ibo);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(sizeof ix[0] * (size_t)s->n), ix, GL_STATIC_DRAW);
+        glDrawElements(s->mode, s->n, GL_UNSIGNED_SHORT, NULL);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        glDeleteBuffers(1, &ibo);
+    }
+    else if (how == 2)
+        glMultiDrawArrays(s->mode, &first, &count, 1);
+    else
+        glDrawArrays(s->mode, 0, s->n);
+    glDisableClientState(GL_VERTEX_ARRAY);
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDeleteBuffers(1, &vbo);
+}
+
+// GL_FLAT gives every primitive the colour of its provoking vertex: by default
+// the last (GL_LAST_VERTEX_CONVENTION), with glProvokingVertex the first
+// (Table 13.2). Metal takes a primitive's first, so the last-vertex rule, and
+// a fan under the first-vertex rule, need the vertices put in another order.
+GPU_TEST(compat_profile, fixed_function_flat_shading_takes_each_primitives_provoking_vertex)
+{
+    static const char *path[4] = { "glDrawArrays", "glDrawElements", "glMultiDrawArrays", "glBegin" };
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glShadeModel(GL_FLAT);
+    for (int conv = 0; conv < 2; conv++)
+    {
+        glProvokingVertex(conv ? GL_FIRST_VERTEX_CONVENTION : GL_LAST_VERTEX_CONVENTION);
+        for (size_t m = 0; m < sizeof FLAT_SHAPES / sizeof FLAT_SHAPES[0]; m++)
+        {
+            const FlatShape *s = &FLAT_SHAPES[m];
+
+            for (int how = 0; how < 4; how++)
+            {
+                unsigned char *px;
+
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                flatDraw(s, how);
+                px = mgl_read_rgba8(&t);
+                for (int i = 0; px && i < s->prims; i++)
+                {
+                    const FlatPrim *p = &s->p[i];
+                    int want = conv ? p->first : p->last;
+                    GLubyte w[4];
+                    unsigned char got[4];
+
+                    flatColour(want, w);
+                    mgl_pixel_at(px, &t, p->x, p->y, got);
+                    CHECK_MSG(abs(got[0] - w[0]) <= 2 && abs(got[1] - w[1]) <= 2 && abs(got[2] - w[2]) <= 2,
+                              "%s, %s convention, %s: primitive %d is %d,%d,%d, want vertex %d's %d,%d,%d",
+                              s->name, conv ? "first" : "last", path[how], i, got[0], got[1], got[2], want,
+                              w[0], w[1], w[2]);
+                }
+                free(px);
+            }
+        }
+    }
+    glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+    glShadeModel(GL_SMOOTH);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    closeCompat(c, &t);
+}
+
+// A program's flat input takes the provoking vertex's value the same way. glEnd
+// hands quads, quad strips, polygons and fans over already as triangles in
+// provoking order, and they were put in that order a second time: in glBegin
+// quads the program read vertex 2 instead of 3.
+GPU_TEST(compat_profile, a_programs_flat_input_takes_each_primitives_provoking_vertex)
+{
+    static const char *vs =
+        "#version 330 compatibility\n"
+        "flat out vec4 c;\n"
+        "void main() { c = gl_Color; gl_Position = gl_Vertex; }\n";
+    static const char *fs =
+        "#version 330 compatibility\n"
+        "flat in vec4 c;\n"
+        "out vec4 o;\n"
+        "void main() { o = c; }\n";
+    static const char *path[4] = { "glDrawArrays", "glDrawElements", "glMultiDrawArrays", "glBegin" };
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    char log[2048] = "";
+    GLuint prog;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    prog = mgl_build_program(vs, fs, log, sizeof log);
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    if (!prog)
+    {
+        closeCompat(c, &t);
+        return;
+    }
+
+    glUseProgram(prog);
+    for (int conv = 0; conv < 2; conv++)
+    {
+        glProvokingVertex(conv ? GL_FIRST_VERTEX_CONVENTION : GL_LAST_VERTEX_CONVENTION);
+        for (size_t m = 0; m < sizeof FLAT_SHAPES / sizeof FLAT_SHAPES[0]; m++)
+        {
+            const FlatShape *s = &FLAT_SHAPES[m];
+
+            for (int how = 0; how < 4; how++)
+            {
+                unsigned char *px;
+
+                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                flatDraw(s, how);
+                px = mgl_read_rgba8(&t);
+                for (int i = 0; px && i < s->prims; i++)
+                {
+                    const FlatPrim *p = &s->p[i];
+                    int want = conv ? p->first : p->last;
+                    GLubyte w[4];
+                    unsigned char got[4];
+
+                    flatColour(want, w);
+                    mgl_pixel_at(px, &t, p->x, p->y, got);
+                    CHECK_MSG(abs(got[0] - w[0]) <= 2 && abs(got[1] - w[1]) <= 2 && abs(got[2] - w[2]) <= 2,
+                              "%s, %s convention, %s: primitive %d is %d,%d,%d, want vertex %d's %d,%d,%d",
+                              s->name, conv ? "first" : "last", path[how], i, got[0], got[1], got[2], want,
+                              w[0], w[1], w[2]);
+                }
+                free(px);
+            }
+        }
+    }
+    glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+    glUseProgram(0);
+    glDeleteProgram(prog);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    closeCompat(c, &t);
+}
+
+// Quads keep the last-vertex rule under either convention, which the query
+// QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION answers with FALSE (13.6)
+GPU_TEST(compat_profile, quads_say_they_do_not_follow_the_provoking_vertex_convention)
+{
+    MGLTestTarget t;
+    GLMContext c = openCompat(&t);
+    GLboolean follows = GL_TRUE;
+
+    CHECK(c != NULL);
+    if (!c)
+        return;
+
+    glGetBooleanv(GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION, &follows);
+    CHECK_EQ_UINT(glGetError(), GL_NO_ERROR);
+    CHECK_EQ_INT(follows, GL_FALSE);
+    closeCompat(c, &t);
+}
 #endif /* MGL_NO_COMPAT_PROFILE */

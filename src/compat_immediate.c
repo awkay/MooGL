@@ -108,8 +108,11 @@ void mglCompatEmitVertex(GLMContext ctx, GLfloat x, GLfloat y, GLfloat z, GLfloa
 
 // The order GL makes triangles of a quad, quad strip, polygon or fan in, as
 // vertex numbers. Each triangle starts at GL's provoking vertex, since Metal
-// takes the first. Returns how many, or 0 when mode is not one of them.
-static GLsizei triangleOrder(GLenum mode, GLsizei n, GLuint *out)
+// takes the first: quads keep the last-vertex rule (QUADS_FOLLOW_PROVOKING_-
+// VERTEX_CONVENTION is FALSE), a polygon's is its first, and a fan's follows
+// the convention, first (its second vertex) or last (Table 13.2). Returns how
+// many, or 0 when mode is not one of them.
+static GLsizei triangleOrder(GLenum mode, GLsizei n, bool first, GLuint *out)
 {
     GLsizei k = 0;
 
@@ -135,9 +138,12 @@ static GLsizei triangleOrder(GLenum mode, GLsizei n, GLuint *out)
         case GL_TRIANGLE_FAN:
             for (GLsizei i = 1; i + 1 < n; i++)
             {
-                out[k++] = mode == GL_POLYGON ? 0 : i + 1;
-                out[k++] = mode == GL_POLYGON ? i : 0;
-                out[k++] = mode == GL_POLYGON ? i + 1 : i;
+                if (mode == GL_POLYGON)
+                { out[k++] = 0; out[k++] = i; out[k++] = i + 1; }
+                else if (first)
+                { out[k++] = i; out[k++] = i + 1; out[k++] = 0; }
+                else
+                { out[k++] = i + 1; out[k++] = 0; out[k++] = i; }
             }
             return k;
     }
@@ -200,7 +206,7 @@ void mglCompatDrawRecords(GLMContext ctx, GLenum mode, const GLfloat *records, c
     if (mode == GL_QUADS || mode == GL_QUAD_STRIP || mode == GL_POLYGON || mode == GL_TRIANGLE_FAN)
     {
         order = (GLuint *)malloc((size_t)count * 6 * sizeof(GLuint));
-        n = order ? triangleOrder(mode, count, order) : 0;
+        n = order ? triangleOrder(mode, count, STATE_VAR(provoking_vertex) == GL_FIRST_VERTEX_CONVENTION, order) : 0;
 
         if (n == 0)
         {

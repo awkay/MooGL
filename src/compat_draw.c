@@ -522,44 +522,58 @@ static void issue(GLMContext ctx, GLenum mode, GLint first, GLsizei count, GLenu
     }
 }
 
-// Whether flat inputs need GL's last-vertex rule, which Metal does not have.
-// Inline in every draw, as it was before drawsWhole called it too.
-static inline __attribute__((always_inline)) bool wantsLastProvoking(GLMContext ctx, GLenum mode)
+// Whether flat values need the vertices in another order (compatibility 13.6,
+// Table 13.2): Metal takes a primitive's first vertex, GL by default its last,
+// and under the first-vertex rule a fan's second (Metal's fans start at the
+// hub). The flat values are a program's flat inputs, or fixed function's
+// colours under GL_FLAT. Quads, quad strips and polygons are put in order where
+// they become triangles. Inline in every draw, as it was before drawsWhole
+// called it too.
+static inline __attribute__((always_inline)) bool wantsProvokingOrder(GLMContext ctx, GLenum mode)
 {
     Program *p = ctx->state.program;
     bool flat = false;
 
-    // with a pipeline bound, the fragment stage's own program
-    if (p == NULL && ctx->state.program_pipeline)
+    if (p == NULL)
     {
         ProgramPipeline *pp = ctx->state.program_pipeline;
 
-        if (pp->stage_programs[_GEOMETRY_SHADER] || pp->stage_programs[_TESS_EVALUATION_SHADER])
+        // fixed function
+        if (pp == NULL && C->shade_model != GL_FLAT)
             return false;
 
-        p = pp->stage_programs[_FRAGMENT_SHADER];
+        // with a pipeline bound, the fragment stage's own program
+        if (pp && (pp->stage_programs[_GEOMETRY_SHADER] || pp->stage_programs[_TESS_EVALUATION_SHADER]))
+            return false;
+
+        p = pp ? pp->stage_programs[_FRAGMENT_SHADER] : NULL;
+        flat = pp == NULL;
     }
 
-    if (STATE_VAR(provoking_vertex) != GL_LAST_VERTEX_CONVENTION || p == NULL || mglProgramHasGeometry(p) ||
-        p->tess.active)
+    if (STATE_VAR(provoking_vertex) == GL_LAST_VERTEX_CONVENTION ?
+        !(mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN ||
+          mode == GL_LINES || mode == GL_LINE_STRIP || mode == GL_LINE_LOOP) :
+        mode != GL_TRIANGLE_FAN)
         return false;
 
+    if (flat)
+        return true;
+
+    if (p == NULL || mglProgramHasGeometry(p) || p->tess.active)
+        return false;
 
     for (GLuint i = 0; i < p->spirv_resources_list[_FRAGMENT_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT].count; i++)
         flat |= p->spirv_resources_list[_FRAGMENT_SHADER][SPVC_RESOURCE_TYPE_STAGE_INPUT].list[i].flat;
 
-    if (!flat)
-        return false;
-
-    return mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN ||
-           mode == GL_LINES || mode == GL_LINE_STRIP || mode == GL_LINE_LOOP;
+    return flat;
 }
 
 // The vertices v as a list of triangles or lines, each starting with the
 // vertex GL makes provoking: Metal's flat inputs come from a primitive's first.
-// Points just lose their restarts, which Metal would draw.
-static GLuint *lastProvoking(GLenum mode, const GLuint *v, GLsizei n, bool restart, GLuint restart_value,
-                             GLsizei *out_n, GLenum *out_mode)
+// Under the first-vertex rule only a fan comes here. Points just lose their
+// restarts, which Metal would draw.
+static GLuint *provokingOrder(GLenum mode, const GLuint *v, GLsizei n, bool restart, GLuint restart_value,
+                              bool first, GLsizei *out_n, GLenum *out_mode)
 {
     GLuint *ix = (GLuint *)malloc(((size_t)n * 3 + 2) * sizeof(GLuint));
     GLsizei k = 0;
@@ -597,7 +611,12 @@ static GLuint *lastProvoking(GLenum mode, const GLuint *v, GLsizei n, bool resta
                 break;
             case GL_TRIANGLE_FAN:
                 for (GLsizei i = 1; i + 1 < m; i++)
-                { ix[k++] = r[i + 1]; ix[k++] = r[0]; ix[k++] = r[i]; }
+                {
+                    if (first)
+                    { ix[k++] = r[i]; ix[k++] = r[i + 1]; ix[k++] = r[0]; }
+                    else
+                    { ix[k++] = r[i + 1]; ix[k++] = r[0]; ix[k++] = r[i]; }
+                }
                 break;
             case GL_LINES:
                 for (GLsizei i = 0; i + 1 < m; i += 2)
@@ -737,7 +756,8 @@ static void drawOnce(GLMContext ctx, GLenum mode, GLint first, GLsizei count, GL
             STATE(vao)->element_array.buffer = NULL;
         }
     }
-    else if (wantsLastProvoking(ctx, mode) ||
+    // glEnd's quads, polygons and fans come already in order, as triangles
+    else if (((C->source_mode == 0 || C->source_mode == mode) && wantsProvokingOrder(ctx, mode)) ||
              (mode == GL_POINTS && type &&
               (ctx->state.caps.primitive_restart_fixed_index || ctx->state.caps.primitive_restart)))
     {
@@ -757,7 +777,8 @@ static void drawOnce(GLMContext ctx, GLenum mode, GLint first, GLsizei count, GL
         for (GLsizei i = 0; i < count; i++)
             v[i] = type ? indexAt(src, type, i) : (GLuint)(first + i);
 
-        expanded = lastProvoking(mode, v, count, restart, restart_value, &n, &mode);
+        expanded = provokingOrder(mode, v, count, restart, restart_value,
+                                  STATE_VAR(provoking_vertex) == GL_FIRST_VERTEX_CONVENTION, &n, &mode);
         free(v);
         rotated = true;
 
@@ -1105,7 +1126,7 @@ static bool drawsWhole(GLMContext ctx, GLenum mode, GLenum type)
     if (type && (STATE(vao) == NULL || STATE(vao)->element_array.buffer == NULL))
         return false;
 
-    if (wantsLastProvoking(ctx, mode))
+    if (wantsProvokingOrder(ctx, mode))
         return false;
 
     if (mode == GL_POINTS && type && (ctx->state.caps.primitive_restart_fixed_index || ctx->state.caps.primitive_restart))

@@ -1521,6 +1521,8 @@ static int legacyGet(GLMContext ctx, GLenum pname, GLdouble *out)
         case GL_LIST_INDEX: out[0] = C->compiling ? C->compiling_name : 0; return 1;
         case GL_LIST_MODE: out[0] = C->compiling ? C->list_mode : 0; return 1;
         case GL_SHADE_MODEL: out[0] = C->shade_model; return 1;
+        // quads keep the last-vertex rule (compatibility 13.6)
+        case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION: out[0] = GL_FALSE; return 1;
         case GL_COLOR_MATERIAL_FACE: out[0] = C->color_material_face; return 1;
         case GL_COLOR_MATERIAL_PARAMETER: out[0] = C->color_material_mode; return 1;
         case GL_LIGHT_MODEL_AMBIENT:
