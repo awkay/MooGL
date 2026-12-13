@@ -5,6 +5,7 @@
  * glProgramUniform* DSA uniform entry points: all 47 forms.
  */
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1095,6 +1096,337 @@ GPU_TEST(program_uniform, fragment_samplers_up_to_the_limit_link)
     if (prog)
         glDeleteProgram(prog);
     CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+}
+
+// Past 16 samplers a fragment stage reads its textures through one argument
+// buffer, a slot per sampler it reads, in the order main first reads them. A
+// sampler only a function main never calls reads has no slot, but it took
+// the first one (its binding, 0, as the table's index): binding its unit put
+// that unit's texture over the first sampler's. Viewpoint's far shell declares eleven such samplers and
+// reads its atlas pages through uAtlases[0..7], so page 0 drew from another
+// texture. Every sampler GL lets the application set is still settable.
+GPU_TEST(program_uniform, a_sampler_no_called_function_reads_takes_no_texture_table_slot)
+{
+    static const char *VS =
+        "#version 330\n"
+        "layout(location = 0) in vec2 p;\n"
+        "void main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    static const char *FS =
+        "#version 330\n"
+        "uniform sampler2D pages[8];\n"
+        "uniform sampler2D s0, s1, s2, s3, s4, s5, s6, s7, s8;\n"
+        "uniform sampler2D unread;\n"
+        "uniform int slot;\n"
+        "out vec4 o;\n"
+        "vec4 never() { return texture(unread, vec2(0.5)); }\n"
+        "void main() {\n"
+        "  vec4 c = slot == 0 ? texture(pages[0], vec2(0.5)) : texture(pages[7], vec2(0.5));\n"
+        "  vec4 k = texture(s0, vec2(0.5)) + texture(s1, vec2(0.5)) + texture(s2, vec2(0.5)) +\n"
+        "           texture(s3, vec2(0.5)) + texture(s4, vec2(0.5)) + texture(s5, vec2(0.5)) +\n"
+        "           texture(s6, vec2(0.5)) + texture(s7, vec2(0.5)) + texture(s8, vec2(0.5));\n"
+        "  o = c + k * 0.0;\n"
+        "}\n";
+    static const unsigned char colours[3][4] = { { 255, 0, 0, 255 }, { 0, 255, 0, 255 }, { 0, 0, 255, 255 } };
+    char log[2048] = { 0 };
+    GLuint prog = mgl_build_program(VS, FS, log, sizeof log);
+    GLuint tex[3], vbo = 0, vao;
+    MGLTestTarget t;
+    unsigned char *px, got[4] = { 0 };
+
+    CHECK_MSG(prog != 0, "link: %s", log);
+    if (!prog || !mgl_target_create(&t, 4, 4, GL_RGBA8, 0))
+        return;
+
+    // pages[0] and pages[7] red, every other sampler black, unread green
+    glGenTextures(3, tex);
+    for (int i = 0; i < 3; i++)
+    {
+        static const unsigned char black[4] = { 0, 0, 0, 255 };
+
+        glBindTexture(GL_TEXTURE_2D, tex[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, i == 2 ? black : colours[i]);
+    }
+    glUseProgram(prog);
+    glUniform1i(glGetUniformLocation(prog, "pages[0]"), 3);
+    glUniform1i(glGetUniformLocation(prog, "pages[7]"), 3);
+    glUniform1i(glGetUniformLocation(prog, "unread"), 5);
+    for (int i = 0; i < 9; i++)
+    {
+        char name[8];
+
+        snprintf(name, sizeof name, "s%d", i);
+        glUniform1i(glGetUniformLocation(prog, name), 6);
+    }
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, tex[0]);
+    glActiveTexture(GL_TEXTURE5);
+    glBindTexture(GL_TEXTURE_2D, tex[1]);
+    glActiveTexture(GL_TEXTURE6);
+    glBindTexture(GL_TEXTURE_2D, tex[2]);
+    glActiveTexture(GL_TEXTURE0);
+
+    vao = mgl_fullscreen_quad(&vbo);
+    mgl_target_bind(&t);
+    for (int slot = 0; slot < 2; slot++)
+    {
+        glUniform1i(glGetUniformLocation(prog, "slot"), slot);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        px = mgl_read_rgba8(&t);
+        if (px)
+            mgl_pixel_at(px, &t, 1, 1, got);
+        free(px);
+        CHECK_MSG(got[0] == 255 && got[1] == 0 && got[2] == 0,
+                  "pages[%d] read %u %u %u, want its own red", slot ? 7 : 0, got[0], got[1], got[2]);
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    for (int u = 3; u <= 6; u++)
+    {
+        glActiveTexture(GL_TEXTURE0 + u);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    glActiveTexture(GL_TEXTURE0);
+    glUseProgram(0);
+    glDeleteTextures(3, tex);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    glDeleteProgram(prog);
+    mgl_target_destroy(&t);
+}
+
+/* ---------- alpha-cut atlas sprites (Viewpoint's far scenery) ---------- */
+
+// An 8x8 atlas of 2x2 blocks: opaque red, and fully transparent texels whose
+// colour is green, as the space between sprites of a real atlas holds other
+// sprites' bleed. A draw that keeps a transparent texel shows green.
+static GLuint cutoutAtlas(void)
+{
+    unsigned char texels[8 * 8 * 4];
+    GLuint tex;
+
+    for (int y = 0; y < 8; y++)
+        for (int x = 0; x < 8; x++)
+        {
+            unsigned char *q = texels + 4 * (y * 8 + x);
+            int opaque = ((x / 2 + y / 2) & 1) == 0;
+
+            q[0] = opaque ? 255 : 0;
+            q[1] = opaque ? 0 : 255;
+            q[2] = 0;
+            q[3] = opaque ? 255 : 0;
+        }
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return tex;
+}
+
+// A 1x1 texture of one colour
+static GLuint solidTexture(unsigned char r, unsigned char g, unsigned char b, unsigned char a)
+{
+    unsigned char c[4] = { r, g, b, a };
+    GLuint tex;
+
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, c);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return tex;
+}
+
+static const char *ATLAS_VS =
+    "#version 330\n"
+    "layout(location = 0) in vec2 p;\n"
+    "out vec2 uv;\n"
+    "void main() { uv = p * 0.5 + 0.5; gl_Position = vec4(p, 0.0, 1.0); }\n";
+
+// One draw of `prog` over an 8x8 blue clear, single-sampled or through a 4x
+// target resolved into one, one pixel a texel. Counts the pixels of opaque
+// texels that are red, those of transparent texels still blue, and any green
+// (a transparent texel drawn). want_cut: transparent texels must be cut.
+static void atlasDraw(GLuint prog, GLsizei samples, bool want_cut, int *red, int *kept, int *green)
+{
+    MGLTestTarget target;
+    GLuint fbo = 0, rb = 0, vbo = 0, vao;
+    unsigned char *px;
+
+    *red = *kept = *green = -1;
+    if (!mgl_target_create(&target, 8, 8, GL_RGBA8, 0))
+        return;
+
+    vao = mgl_fullscreen_quad(&vbo);
+    if (samples > 1)
+    {
+        glGenRenderbuffers(1, &rb);
+        glBindRenderbuffer(GL_RENDERBUFFER, rb);
+        glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples, GL_RGBA8, 8, 8);
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+    }
+    else
+        mgl_target_bind(&target);
+    glViewport(0, 0, 8, 8);
+    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glUseProgram(prog);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    if (samples > 1)
+    {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
+        glBlitFramebuffer(0, 0, 8, 8, 0, 0, 8, 8, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
+
+    px = mgl_read_rgba8(&target);
+    if (px)
+    {
+        *red = *kept = *green = 0;
+        for (int y = 0; y < 8; y++)
+            for (int x = 0; x < 8; x++)
+            {
+                unsigned char c[4];
+                int opaque = ((x / 2 + y / 2) & 1) == 0;
+
+                mgl_pixel_at(px, &target, x, y, c);
+                if (opaque && c[0] == 255 && c[1] == 0 && c[2] == 0)
+                    (*red)++;
+                if (!opaque && want_cut && c[0] == 0 && c[1] == 0 && c[2] == 255)
+                    (*kept)++;
+                if (c[1] > 128)
+                    (*green)++;
+            }
+        free(px);
+    }
+
+    glUseProgram(0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteRenderbuffers(1, &rb);
+    glDeleteVertexArrays(1, &vao);
+    glDeleteBuffers(1, &vbo);
+    mgl_target_destroy(&target);
+}
+
+// Viewpoint draws its far scenery (trees and buildings past the loaded
+// world) as alpha-cut sprites from the game's atlas pages: its far shell
+// shader picks a page from uAtlases[8] with a switch and discards below an
+// alpha range in its own GLSL (sampleSprite, lib/sample_sprite_body.glsl).
+// It reads over 16 textures, so MooGL reads them through one argument
+// buffer, and it declares samplers that only functions main never calls read
+// (uFloorSurfaces, uNoiseTex and nine more in the "far shell" program), which
+// the game binds to units of their own (uNoiseTex on 84). This is that shape:
+// every transparent texel keeps the blue clear and every opaque one draws,
+// page 0 and page 3, at 1x and 4x. Page 0 drew as a solid rectangle of the
+// unread sampler's texture (here opaque green): the unread sampler took the
+// argument buffer's first slot, page 0's
+// (program_uniform.a_sampler_no_called_function_reads_takes_no_texture_table_slot).
+GPU_TEST(program_uniform, a_far_sprite_cut_from_its_atlas_page_keeps_the_clear_beside_an_unread_sampler)
+{
+    static const char *FS =
+        "#version 330\n"
+        "in vec2 uv;\n"
+        "uniform sampler2D uAtlases[8];\n"
+        "uniform sampler2D uA, uB, uC, uD, uE, uF, uG, uH, uI;\n"
+        "uniform sampler2D uNoiseTex;\n"
+        "uniform int uSlot;\n"
+        "uniform vec2 uAlphaRange = vec2(0.3, 2.0);\n"
+        "out vec4 fragColor;\n"
+        "vec4 noise() { return texture(uNoiseTex, uv); }\n"
+        "vec4 sampleSprite(sampler2D tex, vec2 at) {\n"
+        "  vec4 c = texture(tex, at);\n"
+        "  if (c.a < uAlphaRange.x || c.a >= uAlphaRange.y) discard;\n"
+        "  return c;\n"
+        "}\n"
+        "vec4 atlasSprite(int slot, vec2 at) {\n"
+        "  switch (slot) {\n"
+        "    case 0: return sampleSprite(uAtlases[0], at);\n"
+        "    case 1: return sampleSprite(uAtlases[1], at);\n"
+        "    case 2: return sampleSprite(uAtlases[2], at);\n"
+        "    case 3: return sampleSprite(uAtlases[3], at);\n"
+        "    case 4: return sampleSprite(uAtlases[4], at);\n"
+        "    case 5: return sampleSprite(uAtlases[5], at);\n"
+        "    case 6: return sampleSprite(uAtlases[6], at);\n"
+        "    default: return sampleSprite(uAtlases[7], at);\n"
+        "  }\n"
+        "}\n"
+        "void main() {\n"
+        "  vec4 light = texture(uA, uv) + texture(uB, uv) + texture(uC, uv) + texture(uD, uv) + texture(uE, uv) +\n"
+        "               texture(uF, uv) + texture(uG, uv) + texture(uH, uv) + texture(uI, uv);\n"
+        "  vec4 c = atlasSprite(uSlot, uv);\n"
+        "  fragColor = vec4(c.rgb + light.rgb * 0.0, 1.0);\n"
+        "}\n";
+    static const char *names[9] = { "uA", "uB", "uC", "uD", "uE", "uF", "uG", "uH", "uI" };
+    char log[4096] = "", name[32];
+    GLuint prog = mgl_build_program(ATLAS_VS, FS, log, sizeof log);
+    GLuint atlas, black, garbage;
+
+    CHECK_MSG(prog != 0, "program did not build: %s", log);
+    if (!prog)
+        return;
+
+    atlas = cutoutAtlas();
+    black = solidTexture(0, 0, 0, 255);
+    garbage = solidTexture(0, 255, 0, 255);
+
+    // the game's units: pages on 64 to 71, the frame's textures above
+    glUseProgram(prog);
+    for (int i = 0; i < 8; i++)
+    {
+        snprintf(name, sizeof name, "uAtlases[%d]", i);
+        glUniform1i(glGetUniformLocation(prog, name), 64 + i);
+    }
+    for (int i = 0; i < 9; i++)
+        glUniform1i(glGetUniformLocation(prog, names[i]), 72 + i);
+    glUniform1i(glGetUniformLocation(prog, "uNoiseTex"), 84);
+    for (int i = 0; i < 9; i++)
+    {
+        glActiveTexture(GL_TEXTURE0 + 72 + i);
+        glBindTexture(GL_TEXTURE_2D, black);
+    }
+    glActiveTexture(GL_TEXTURE0 + 84);
+    glBindTexture(GL_TEXTURE_2D, garbage);
+
+    for (int slot = 0; slot < 8; slot += 3)
+    {
+        for (int i = 0; i < 8; i++)
+        {
+            glActiveTexture(GL_TEXTURE0 + 64 + i);
+            glBindTexture(GL_TEXTURE_2D, i == slot ? atlas : black);
+        }
+        glActiveTexture(GL_TEXTURE0);
+        glUseProgram(prog);
+        glUniform1i(glGetUniformLocation(prog, "uSlot"), slot);
+
+        for (GLsizei samples = 1; samples <= 4; samples += 3)
+        {
+            int red, kept, green;
+
+            atlasDraw(prog, samples, true, &red, &kept, &green);
+            CHECK_MSG(red == 32 && kept == 32 && green == 0,
+                      "page %d, %dx: %d of 32 opaque texels red, %d of 32 transparent ones left the clear, %d green",
+                      slot, (int)samples, red, kept, green);
+        }
+    }
+    CHECK_EQ_UINT(mgl_drain_errors(), GL_NO_ERROR);
+
+    for (int u = 64; u <= 84; u++)
+    {
+        glActiveTexture(GL_TEXTURE0 + u);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    glActiveTexture(GL_TEXTURE0);
+    glDeleteTextures(1, &atlas);
+    glDeleteTextures(1, &black);
+    glDeleteTextures(1, &garbage);
+    glDeleteProgram(prog);
 }
 
 // Two uniform block arrays may start at the same binding and then read the

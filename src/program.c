@@ -3250,6 +3250,9 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
     // more sampled textures than Metal has sampler slots: one argument buffer
     ptr->tex_table[stage] = 0;
     GLuint table_tex_id[MGL_TEX_PARAM_SLOTS], table_smp_id[MGL_TEX_PARAM_SLOTS];
+    // the variables the table holds, by binding: only these have a slot in it
+    spvc_variable_id table_var[MGL_TEX_PARAM_SLOTS];
+    size_t table_vars = 0;
     if (ptr->bindless[stage].count == 0)
     {
         spvc_resources tr = NULL;
@@ -3286,6 +3289,8 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
 
                 table_tex_id[r] = next;
                 table_smp_id[r] = next + total;
+                table_var[r] = list[r].id;
+                table_vars = r + 1;
                 next += sizes[r];
 
                 // an array in an argument buffer is as long as count says
@@ -3916,15 +3921,23 @@ static char *spirvToMetal(GLMContext ctx, Program *ptr, int stage, Spirv *sp, co
                 rlist->list[i].msl_sampler_index = (sidx == (unsigned)-1) ? rlist->list[i].msl_index : sidx;
             }
 
+            // A sampler the table holds reads the table's slot for its
+            // binding. One the stage never reads (declared, or read only in
+            // a function main does not call) is not in the table: its
+            // binding is whatever the SPIR-V gave it, often 0, and taking
+            // that slot made binding its unit overwrite the texture of the
+            // table's first sampler.
             if (res_type == SPVC_RESOURCE_TYPE_SAMPLED_IMAGE && ptr->tex_table[stage])
             {
                 unsigned b = spvc_compiler_get_decoration(compiler_msl, rlist->list[i]._id, SpvDecorationBinding);
 
-                if (b < MGL_TEX_PARAM_SLOTS)
+                if (b < table_vars && table_var[b] == rlist->list[i]._id)
                 {
                     rlist->list[i].msl_index = table_tex_id[b];
                     rlist->list[i].msl_sampler_index = table_smp_id[b];
                 }
+                else
+                    rlist->list[i].msl_index = rlist->list[i].msl_sampler_index = (GLuint)-1;
             }
 
             rlist->list[i].gl_type = glTypeFromSpirv(compiler_msl, rlist->list[i].type_id,
